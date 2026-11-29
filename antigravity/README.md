@@ -33,10 +33,19 @@ Run from the repository root:
 
 `build-antigravity.sh` stages files cleanly into `$HOME/.gemini/config/plugins/appsec-cockpit/` (or the `--install DIR` target), enforces `0755` executable mode on `bin/*` and `scripts/*` (`0644` on source files) without modifying `~/.gemini/config/config.json`, and uses `FIXED_ZIP_TIME` (`2026-01-01 00:00:00`) for byte-reproducible `.zip` archives.
 
-### Validating & Installing from GitHub Release (`marketplace.json`)
+### Validating & Installing from GitHub or Release Archive
 
 ```bash
+agy plugin validate --strict ./antigravity/marketplace.json --json
 agy plugin validate --strict ./antigravity/appsec-cockpit --json
 agy plugin validate --strict ./dist/appsec-cockpit-antigravity.zip --json
-agy plugin install https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/appsec-cockpit-antigravity.zip
+
+# Option 1: Install directly from GitHub tree (auto-downloads verified v0.1.0 binaries on first use)
+agy plugin install https://github.com/Alex-Caepio/appsec-plugins/tree/main/antigravity/appsec-cockpit
+
+# Option 2: Extract self-contained offline release archive (includes bundled bin/appsec-cockpit & bin/infra-engine)
+curl -fsSLO https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/appsec-cockpit-antigravity.zip
+echo "ef25fceffd4969229003f2fd6eefb554dcc3f5bdd78d0ffad33b516b5fbf649b  appsec-cockpit-antigravity.zip" | sha256sum -c -
+mkdir -p ~/.gemini/config/plugins/appsec-cockpit
+unzip -q appsec-cockpit-antigravity.zip -d ~/.gemini/config/plugins/appsec-cockpit
 ```

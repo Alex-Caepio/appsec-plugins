@@ -123,10 +123,21 @@ codex plugin add appsec-cockpit@appsec-plugins
 
 ### 3. Google Antigravity
 
-Install the self-contained signed extension bundle directly from GitHub Releases (includes prebuilt `appsec-cockpit` and `infra-engine` binaries inside `bin/`, `11` skills, `11` read-only subagents, rules, hooks, and MCP config):
+Install directly from GitHub (auto-provisions SHA-256-verified Release binaries on first use):
 
 ```bash
-agy plugin install https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/appsec-cockpit-antigravity.zip
+agy plugin install https://github.com/Alex-Caepio/appsec-plugins/tree/main/antigravity/appsec-cockpit
+agy plugin list --json
+```
+
+Or install the self-contained offline `.zip` bundle from GitHub Release `v0.1.0` (prebuilt `appsec-cockpit` and `infra-engine` binaries already inside `bin/`):
+
+```bash
+curl -fsSLO https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/appsec-cockpit-antigravity.zip
+echo "ef25fceffd4969229003f2fd6eefb554dcc3f5bdd78d0ffad33b516b5fbf649b  appsec-cockpit-antigravity.zip" | sha256sum -c -
+mkdir -p ~/.gemini/config/plugins/appsec-cockpit
+unzip -q appsec-cockpit-antigravity.zip -d ~/.gemini/config/plugins/appsec-cockpit
+agy plugin list --json
 ```
 
 Validate or build from a local clone:
@@ -134,6 +145,7 @@ Validate or build from a local clone:
 ```bash
 agy plugin validate --strict ./antigravity/marketplace.json --json
 ./antigravity/build-antigravity.sh --install --dist-dir ./dist
+agy plugin install ./antigravity/appsec-cockpit
 agy plugin list --json
 ```
 
