@@ -62,6 +62,22 @@ fn write_executable(path: &Path, content: &str) {
     }
 }
 
+/// Runs `cmd.output()` retrying transient Linux `ETXTBSY` (`os error 26`) races
+/// caused by parallel test threads `fork()`ing while another thread briefly held
+/// a newly written script file descriptor open.
+fn output_retrying_busy(cmd: &mut Command) -> std::process::Output {
+    for attempt in 0..20 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err) if err.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => panic!("failed executing command after {attempt} retries: {err}"),
+        }
+    }
+    unreachable!()
+}
+
 fn make_sample_vuln_repo(dir: &Path) {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(
@@ -1041,7 +1057,7 @@ fn launcher_script_resolves_bundled_cached_and_verified_release_downloads() {
     assert!(launcher.is_file());
 
     // 1. Live bundled `scripts/run-appsec-cockpit --version` works cleanly.
-    let bundled_ver = Command::new(&launcher).arg("--version").output().unwrap();
+    let bundled_ver = output_retrying_busy(Command::new(&launcher).arg("--version"));
     assert!(
         bundled_ver.status.success(),
         "bundled launcher failed: {}",
@@ -1074,15 +1090,15 @@ fn launcher_script_resolves_bundled_cached_and_verified_release_downloads() {
     let bad_tar = tmp.path().join("bad-cockpit.tar.gz");
     fs::write(&bad_tar, b"tampered").unwrap();
     let bad_url = format!("file://{}", bad_tar.display());
-    let mismatch = Command::new(&iso_launcher)
-        .arg("--version")
-        .env("HOME", &home)
-        .env("XDG_DATA_HOME", &xdg_data)
-        .env("APPSEC_COCKPIT_URL", &bad_url)
-        .env_remove("APPSEC_COCKPIT_BIN")
-        .env_remove("APPSEC_OFFLINE")
-        .output()
-        .unwrap();
+    let mismatch = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_COCKPIT_URL", &bad_url)
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_OFFLINE"),
+    );
     assert!(!mismatch.status.success());
     assert!(
         String::from_utf8_lossy(&mismatch.stderr).contains("SHA-256 verification failed"),
@@ -1093,15 +1109,15 @@ fn launcher_script_resolves_bundled_cached_and_verified_release_downloads() {
     let cockpit_tar = repo_root().join("dist/appsec-cockpit-v0.1.0-linux-x86_64.tar.gz");
     if cockpit_tar.is_file() {
         let good_url = format!("file://{}", cockpit_tar.display());
-        let ok = Command::new(&iso_launcher)
-            .arg("--version")
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", &xdg_data)
-            .env("APPSEC_COCKPIT_URL", &good_url)
-            .env_remove("APPSEC_COCKPIT_BIN")
-            .env_remove("APPSEC_OFFLINE")
-            .output()
-            .unwrap();
+        let ok = output_retrying_busy(
+            Command::new(&iso_launcher)
+                .arg("--version")
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &xdg_data)
+                .env("APPSEC_COCKPIT_URL", &good_url)
+                .env_remove("APPSEC_COCKPIT_BIN")
+                .env_remove("APPSEC_OFFLINE"),
+        );
         assert!(
             ok.status.success(),
             "verified download failed: {}",
