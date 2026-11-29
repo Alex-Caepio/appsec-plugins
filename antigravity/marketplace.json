@@ -6,13 +6,13 @@
   "plugins": [
     {
       "name": "appsec-cockpit",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Read-only polyglot AppSec workbench (14 MCP tools, 11 skills, 11 read-only subagents): deterministic SAST, redacted secrets & SBOM scans, OWASP Top 10 & ASVS 5.0 verification, MCP red-teaming, closed-loop sandbox remediation with DSSE attestations, PR diff gates, and Cockpit Web UI.",
       "category": "security",
       "source": {
         "source": "url",
-        "url": "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/appsec-cockpit-antigravity.zip",
-        "sha256": "ef25fceffd4969229003f2fd6eefb554dcc3f5bdd78d0ffad33b516b5fbf649b"
+        "url": "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/appsec-cockpit-antigravity.zip",
+        "sha256": "1d2353b964430f1c9265c41be9bbdf51d55238a66a84968127899503eaf41c9e"
       }
     }
   ]

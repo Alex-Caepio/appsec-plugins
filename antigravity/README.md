@@ -6,7 +6,7 @@ Native **Google Antigravity** extension bundle for **AppSec Cockpit**, built fro
 
 | Extension | Version | Default State | MCP Tools (`mcp_config.json`) | Hooks (`hooks.json`) | Skills | Subagents |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`appsec-cockpit`** | `0.1.0` | Enabled (`disabled: false`) | `14` (`./scripts/run-appsec-cockpit mcp`) | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop` | `11` | `11` (`read_file`, `run_command`, `manage_task`, `search_web`) |
+| **`appsec-cockpit`** | `0.1.1` | Enabled (`disabled: false`) | `14` (`./scripts/run-appsec-cockpit mcp`) | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop` | `11` | `11` (`read_file`, `run_command`, `manage_task`, `search_web`) |
 
 ## Anatomy of the Extension
 
@@ -40,12 +40,12 @@ agy plugin validate --strict ./antigravity/marketplace.json --json
 agy plugin validate --strict ./antigravity/appsec-cockpit --json
 agy plugin validate --strict ./dist/appsec-cockpit-antigravity.zip --json
 
-# Option 1: Install directly from GitHub tree (auto-downloads verified v0.1.0 binaries on first use)
+# Option 1: Install directly from GitHub tree (auto-downloads verified v0.1.1 binaries on first use)
 agy plugin install https://github.com/Alex-Caepio/appsec-plugins/tree/main/antigravity/appsec-cockpit
 
 # Option 2: Extract self-contained offline release archive (includes bundled bin/appsec-cockpit & bin/infra-engine)
-curl -fsSLO https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/appsec-cockpit-antigravity.zip
-echo "ef25fceffd4969229003f2fd6eefb554dcc3f5bdd78d0ffad33b516b5fbf649b  appsec-cockpit-antigravity.zip" | sha256sum -c -
+curl -fsSLO https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/appsec-cockpit-antigravity.zip
+echo "1d2353b964430f1c9265c41be9bbdf51d55238a66a84968127899503eaf41c9e  appsec-cockpit-antigravity.zip" | sha256sum -c -
 mkdir -p ~/.gemini/config/plugins/appsec-cockpit
 unzip -q appsec-cockpit-antigravity.zip -d ~/.gemini/config/plugins/appsec-cockpit
 ```

@@ -256,7 +256,11 @@ fn is_subagent_tool(name: &str) -> bool {
 
 fn extract_commands(payload: &Value) -> Vec<String> {
     let mut cmds = Vec::new();
-    collect_strings_for_keys(payload, &["command", "cmd", "CommandLine", "command_line"], &mut cmds);
+    collect_strings_for_keys(
+        payload,
+        &["command", "cmd", "CommandLine", "command_line", "Command"],
+        &mut cmds,
+    );
     cmds
 }
 
@@ -264,7 +268,19 @@ fn extract_paths(payload: &Value) -> Vec<String> {
     let mut paths = Vec::new();
     collect_strings_for_keys(
         payload,
-        &["file_path", "path", "TargetFile", "AbsolutePath", "TargetFiles"],
+        &[
+            "file_path",
+            "filePath",
+            "path",
+            "Path",
+            "TargetFile",
+            "target_file",
+            "targetFile",
+            "AbsolutePath",
+            "TargetFiles",
+            "paths",
+            "Paths",
+        ],
         &mut paths,
     );
     paths
@@ -508,6 +524,7 @@ fn is_secret_dump_or_exfil_verb(verb: &str) -> bool {
             | "less"
             | "more"
             | "bat"
+            | "dd"
             | "base64"
             | "xxd"
             | "hexdump"
@@ -521,6 +538,16 @@ fn is_secret_dump_or_exfil_verb(verb: &str) -> bool {
             | "rg"
             | "tr"
             | "cut"
+            | "fold"
+            | "fmt"
+            | "rev"
+            | "paste"
+            | "diff"
+            | "cmp"
+            | "sort"
+            | "uniq"
+            | "jq"
+            | "yq"
             | "tee"
             | "cp"
             | "scp"
@@ -532,10 +559,19 @@ fn is_secret_dump_or_exfil_verb(verb: &str) -> bool {
             | "socat"
             | "xclip"
             | "pbcopy"
+            | "source"
+            | "."
     )
 }
 
 fn check_bash_command(command: &str, root: &Path) -> Option<String> {
+    check_bash_command_depth(command, root, 0)
+}
+
+fn check_bash_command_depth(command: &str, root: &Path, depth: u8) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
     for segment in split_shell_segments(command) {
         let tokens = tokenize_shell_words(&segment);
         if tokens.is_empty() {
@@ -546,7 +582,22 @@ fn check_bash_command(command: &str, root: &Path) -> Option<String> {
             && (is_env_assignment(&tokens[idx])
                 || matches!(
                     tokens[idx].as_str(),
-                    "sudo" | "env" | "command" | "nohup" | "time"
+                    "sudo"
+                        | "env"
+                        | "command"
+                        | "builtin"
+                        | "nohup"
+                        | "time"
+                        | "if"
+                        | "then"
+                        | "elif"
+                        | "else"
+                        | "do"
+                        | "while"
+                        | "until"
+                        | "!"
+                        | "{"
+                        | "("
                 ))
         {
             idx += 1;
@@ -554,11 +605,39 @@ fn check_bash_command(command: &str, root: &Path) -> Option<String> {
         if idx >= tokens.len() {
             continue;
         }
-        let verb = tokens[idx].as_str();
-        let verb_base = verb.rsplit('/').next().unwrap_or(verb);
+        let raw_verb = tokens[idx].as_str().trim_start_matches(['(', '{']);
+        if raw_verb.is_empty() {
+            continue;
+        }
+        let verb_base = raw_verb.rsplit('/').next().unwrap_or(raw_verb);
+
+        // Unwrap nested `sh -c`, `bash -lc`, and `eval` invocations recursively.
+        if matches!(verb_base, "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash") {
+            let args = &tokens[idx + 1..];
+            for (offset, flag) in args.iter().enumerate() {
+                if flag == "--" {
+                    break;
+                }
+                let is_c_flag = flag == "-c"
+                    || (flag.starts_with('-')
+                        && !flag.starts_with("--")
+                        && flag.chars().skip(1).any(|ch| ch == 'c'));
+                if is_c_flag && let Some(nested) = args.get(offset + 1)
+                    && let Some(reason) = check_bash_command_depth(nested, root, depth + 1)
+                {
+                    return Some(reason);
+                }
+            }
+        }
+        if verb_base == "eval" && idx + 1 < tokens.len() {
+            let nested = tokens[idx + 1..].join(" ");
+            if let Some(reason) = check_bash_command_depth(&nested, root, depth + 1) {
+                return Some(reason);
+            }
+        }
 
         // 1. Block destructive raw secret exfiltration / private key dumps.
-        if is_secret_dump_or_exfil_verb(verb) {
+        if is_secret_dump_or_exfil_verb(raw_verb) {
             for arg in &tokens[idx + 1..] {
                 let candidate = if let Some((_, rhs)) = arg.split_once('=') {
                     rhs
@@ -581,8 +660,21 @@ fn check_bash_command(command: &str, root: &Path) -> Option<String> {
             }
         }
         // Catch inline scripting (`python -c "...open('.env')..."`) touching sensitive secrets.
-        if matches!(verb_base, "python" | "python3" | "ruby" | "perl" | "node" | "php") {
+        if matches!(
+            verb_base,
+            "python" | "python3" | "ruby" | "perl" | "node" | "php" | "pwsh"
+        ) {
             let joined = tokens[idx + 1..].join(" ");
+            for frag in joined.split(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(ch, '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+            }) {
+                if !frag.is_empty() && is_sensitive_secret_path(frag, true) {
+                    return Some(format!(
+                        "Inline `{verb_base}` access to sensitive secret material (`{frag}`) is blocked."
+                    ));
+                }
+            }
             for hint in [
                 "'.env'",
                 "\".env\"",
@@ -809,9 +901,10 @@ pub fn evaluate_hook(
     let tool_name = extract_tool_name(&payload);
 
     match event {
-        HookEvent::SessionStart | HookEvent::UserPrompt | HookEvent::Stop => {
+        HookEvent::SessionStart | HookEvent::UserPrompt => {
             Ok(context_output(host, event, build_boundary_context(&root)))
         }
+        HookEvent::Stop => Ok(empty_object_output(host)),
         HookEvent::PreBash => {
             if let Some(ref name) = tool_name
                 && !is_shell_tool(name)

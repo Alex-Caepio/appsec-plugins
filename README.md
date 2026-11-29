@@ -4,7 +4,7 @@ A standalone, multi-platform **AppSec Cockpit** plugin marketplace and native ex
 
 **AppSec Cockpit** turns any target repository into a **strictly read-only audit target** while delivering end-to-end application security workflows through **14 stdio JSON-RPC 2.0 MCP tools**, **13 headless CLI subcommands**, **11 security audit skills**, **11 slash commands**, **11 read-only subagents**, **tri-host lifecycle safety hooks**, and the local **AppSec Cockpit Web UI**.
 
-> **Thin Repository Policy**: No compiled ELF binaries or release archives are committed to Git (`target/`, `dist/`, `*.tar.gz`, `*.zip`, `plugins/*/bin/`, `antigravity/*/bin/` are gitignored). Prebuilt Linux `x86_64` binaries and the self-contained Antigravity extension archive are distributed via [**GitHub Release `v0.1.0`**](https://github.com/Alex-Caepio/appsec-plugins/releases/tag/v0.1.0) and verified by **SHA-256** at runtime.
+> **Thin Repository Policy**: No compiled ELF binaries or release archives are committed to Git (`target/`, `dist/`, `*.tar.gz`, `*.zip`, `plugins/*/bin/`, `antigravity/*/bin/` are gitignored). Prebuilt Linux `x86_64` binaries and the self-contained Antigravity extension archive are distributed via [**GitHub Release `v0.1.1`**](https://github.com/Alex-Caepio/appsec-plugins/releases/tag/v0.1.1) and verified by **SHA-256** at runtime.
 
 ---
 
@@ -22,7 +22,7 @@ A standalone, multi-platform **AppSec Cockpit** plugin marketplace and native ex
 - [Headless CLI Reference](#headless-cli-reference)
 - [Skills, Slash Commands & Read-Only Subagents (`11` Each)](#skills-slash-commands--read-only-subagents-11-each)
 - [Tri-Host Lifecycle Hooks](#tri-host-lifecycle-hooks)
-- [Release Checksums (`v0.1.0`)](#release-checksums-v010)
+- [Release Checksums (`v0.1.1`)](#release-checksums-v010)
 - [Repository Layout & Validation](#repository-layout--validation)
 - [License](#license)
 
@@ -114,6 +114,8 @@ codex plugin add appsec-cockpit@appsec-plugins
 codex plugin list --json
 ```
 
+> Enable `[features].hooks = true` in `~/.codex/config.toml` (or pass `--enable hooks`) to activate lifecycle secret-read and custody guardrails in Codex CLI (`[features].codex_hooks` is deprecated).
+
 Or register a local clone:
 
 ```bash
@@ -130,11 +132,11 @@ agy plugin install https://github.com/Alex-Caepio/appsec-plugins/tree/main/antig
 agy plugin list --json
 ```
 
-Or install the self-contained offline `.zip` bundle from GitHub Release `v0.1.0` (prebuilt `appsec-cockpit` and `infra-engine` binaries already inside `bin/`):
+Or install the self-contained offline `.zip` bundle from GitHub Release `v0.1.1` (prebuilt `appsec-cockpit` and `infra-engine` binaries already inside `bin/`):
 
 ```bash
-curl -fsSLO https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/appsec-cockpit-antigravity.zip
-echo "ef25fceffd4969229003f2fd6eefb554dcc3f5bdd78d0ffad33b516b5fbf649b  appsec-cockpit-antigravity.zip" | sha256sum -c -
+curl -fsSLO https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/appsec-cockpit-antigravity.zip
+echo "1d2353b964430f1c9265c41be9bbdf51d55238a66a84968127899503eaf41c9e  appsec-cockpit-antigravity.zip" | sha256sum -c -
 mkdir -p ~/.gemini/config/plugins/appsec-cockpit
 unzip -q appsec-cockpit-antigravity.zip -d ~/.gemini/config/plugins/appsec-cockpit
 agy plugin list --json
@@ -156,15 +158,15 @@ When installed from Git (Claude Code / Codex CLI thin checkout), [plugins/appsec
 | Order | Binary / Override | Behavior |
 | :---: | --- | --- |
 | 1 | `APPSEC_COCKPIT_BIN` / bundled `./bin/` | Uses explicit override or bundled archive binary (`Antigravity .zip` ships both binaries in `bin/`). |
-| 2 | `$XDG_DATA_HOME/appsec-cockpit/v0.1.0/bin/` | Reuses verified cached binaries (`~/.local/share/appsec-cockpit/v0.1.0/bin/`). |
+| 2 | `$XDG_DATA_HOME/appsec-cockpit/v0.1.1/bin/` | Reuses verified cached binaries (`~/.local/share/appsec-cockpit/v0.1.1/bin/`). |
 | 3 | `APPSEC_INFRA_ENGINE` / `$PATH` | Resolves explicit `infra-engine` override or an existing `infra-engine` binary supporting `appsec`. |
-| 4 | Verified GitHub Release `v0.1.0` download | Fetches `appsec-cockpit-v0.1.0-linux-x86_64.tar.gz` and `infra-engine-v0.1.0-linux-x86_64.tar.gz`, verifies exact **SHA-256** checksums (fail-closed if digest mismatches or `APPSEC_OFFLINE=1`), with `--offline --locked` `cargo` source fallback for `appsec-cockpit`. |
+| 4 | Verified GitHub Release `v0.1.1` download | Fetches `appsec-cockpit-v0.1.1-linux-x86_64.tar.gz` and `infra-engine-v0.1.1-linux-x86_64.tar.gz`, verifies exact **SHA-256** checksums (fail-closed if digest mismatches or `APPSEC_OFFLINE=1`), with `--offline --locked` `cargo` source fallback for `appsec-cockpit`. |
 
 Useful environment overrides:
 
 - `APPSEC_STATE_DIR` — override the external AppSec storage root (must resolve outside `--project`).
 - `APPSEC_INFRA_ENGINE` — path to an existing `infra-engine` executable.
-- `APPSEC_INFRA_SOURCE` — path to an `AI-Infrastructure` checkout containing `harness/web` assets when serving the Cockpit Web UI (`infra-engine serve`) from a standalone binary install.
+- `APPSEC_INFRA_SOURCE` — optional path to a custom `AI-Infrastructure` checkout containing `harness/web` assets when overriding the Cockpit Web UI assets embedded inside `infra-engine`.
 - `APPSEC_OFFLINE=1` — enforce strictly offline mode (disables GitHub Release downloads and fails closed if binaries are not already cached locally).
 
 ---
@@ -195,7 +197,7 @@ Run via `run-appsec-cockpit mcp` (stdio JSON-RPC 2.0, protocol `2024-11-05`). `a
 | # | MCP Tool | Read-Only | Key Parameters & Behavior |
 | --- | --- | :---: | --- |
 | 1 | `appsec_status` | Yes | Returns `appsec-cockpit` version, resolved `infra-engine` path & SHA-256, external `$APPSEC_STATE_DIR`, Cockpit URL status, and project posture (`project?`, `state_dir?`). |
-| 2 | `appsec_ensure_engine` | No | Verifies local `infra-engine` availability or downloads & SHA-256-verifies Release `v0.1.0` (`check_only?`). |
+| 2 | `appsec_ensure_engine` | No | Verifies local `infra-engine` availability or downloads & SHA-256-verifies Release `v0.1.1` (`check_only?`). |
 | 3 | `appsec_scan` | Yes | Deterministic 13-language code-graph, taint sink, redacted secret, SBOM/SPDX, VEX, and preset scan (`project`, `state_dir?`, `base?`, `target?`, `baseline?`, `new_only?`, `presets?`, `vex?`, `ignore_vex_not_affected?`, `standard?`, `format?`). |
 | 4 | `appsec_domain_audit` | Yes | Audits AI/MCP configs (`LLM01`–`LLM10`), CI/CD pipelines, IaC, and OCI/ELF targets (`project`, `state_dir?`, `mode?: ai_mcp\|iac_cicd\|all`). |
 | 5 | `appsec_redteam` | Yes | Runs sandboxed 5-family MCP adversarial probes (`project`, `state_dir?`, `probe_live?`, `stdio_allowlist?`, `families?`, `target_servers?`, `timeout?`). |
@@ -247,7 +249,7 @@ appsec-cockpit serve [start|serve|status|stop|update|relaunch] [OPTIONS]
 Example headless workflow:
 
 ```bash
-# 1. Verify or auto-provision verified Release binaries into ~/.local/share/appsec-cockpit/v0.1.0/bin/
+# 1. Verify or auto-provision verified Release binaries into ~/.local/share/appsec-cockpit/v0.1.1/bin/
 ./plugins/appsec-cockpit/scripts/run-appsec-cockpit ensure-engine
 
 # 2. Scan with OWASP ASVS 5.0 taxonomy and external state directory
@@ -300,14 +302,14 @@ Hook manifests ([plugins/appsec-cockpit/hooks/hooks.json](plugins/appsec-cockpit
 
 ---
 
-## Release Checksums (`v0.1.0`)
+## Release Checksums (`v0.1.1`)
 
-Verify downloaded release assets against [SHA256SUMS.txt](https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/SHA256SUMS.txt):
+Verify downloaded release assets against [SHA256SUMS.txt](https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/SHA256SUMS.txt):
 
 ```text
-ef25fceffd4969229003f2fd6eefb554dcc3f5bdd78d0ffad33b516b5fbf649b  appsec-cockpit-antigravity.zip
-3097b771e680a05ddf166f4a01da22496270cad61d62cef07c4ae731517e2aa5  appsec-cockpit-v0.1.0-linux-x86_64.tar.gz
-a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a  infra-engine-v0.1.0-linux-x86_64.tar.gz
+1d2353b964430f1c9265c41be9bbdf51d55238a66a84968127899503eaf41c9e  appsec-cockpit-antigravity.zip
+775de0f3025b9b43d8e92bbea342bc61b51a5c6149746b2b0481178b33a199e7  appsec-cockpit-v0.1.1-linux-x86_64.tar.gz
+a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a  infra-engine-v0.1.1-linux-x86_64.tar.gz
 ```
 
 ---

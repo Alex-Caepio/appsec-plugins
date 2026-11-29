@@ -1,6 +1,6 @@
 # AppSec Cockpit Antigravity Extension (`appsec-cockpit`)
 
-Native **Google Antigravity** extension (`v0.1.0`, enabled by default) delivering strictly read-only polyglot AppSec scanning, OWASP Top 10 & ASVS 5.0 verification, MCP red-teaming, closed-loop sandbox remediation with DSSE `in-toto` attestations, PR differential gating, and the interactive AppSec Cockpit Web UI.
+Native **Google Antigravity** extension (`v0.1.1`, enabled by default) delivering strictly read-only polyglot AppSec scanning, OWASP Top 10 & ASVS 5.0 verification, MCP red-teaming, closed-loop sandbox remediation with DSSE `in-toto` attestations, PR differential gating, and the interactive AppSec Cockpit Web UI.
 
 ## Included Capabilities
 
@@ -17,7 +17,7 @@ Native **Google Antigravity** extension (`v0.1.0`, enabled by default) deliverin
 
 ## External State & Binary Resolution
 
-All SQLite state, snapshots, SARIF/VEX reports, and Cockpit PID/log files live outside the inspected repository under `$APPSEC_STATE_DIR` (defaulting to `$XDG_STATE_HOME/appsec-cockpit/projects/<sha256_prefix16>` or `~/.local/share/appsec-cockpit/state/<sha256_prefix16>`). `./scripts/run-appsec-cockpit` resolves bundled `./bin/appsec-cockpit` and `./bin/infra-engine` (or SHA-256-verified release binaries under `~/.local/share/appsec-cockpit/v0.1.0/bin/`).
+All SQLite state, snapshots, SARIF/VEX reports, and Cockpit PID/log files live outside the inspected repository under `$APPSEC_STATE_DIR` (defaulting to `$XDG_STATE_HOME/appsec-cockpit/projects/<sha256_prefix16>` or `~/.local/share/appsec-cockpit/state/<sha256_prefix16>`). `./scripts/run-appsec-cockpit` resolves bundled `./bin/appsec-cockpit` and `./bin/infra-engine` (or SHA-256-verified release binaries under `~/.local/share/appsec-cockpit/v0.1.1/bin/`).
 
 ## License
 

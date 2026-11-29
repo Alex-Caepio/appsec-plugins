@@ -43,9 +43,9 @@ codex plugin list --json
 This repository stays lightweight (no compiled ELF binaries committed in Git). On first invocation, `./scripts/run-appsec-cockpit` resolves `appsec-cockpit` and `infra-engine` in order:
 
 1. Explicit overrides (`APPSEC_INFRA_ENGINE` for `infra-engine`, or bundled `./bin/` in release archives)
-2. User cache (`~/.local/share/appsec-cockpit/v0.1.0/bin/`)
+2. User cache (`~/.local/share/appsec-cockpit/v0.1.1/bin/`)
 3. `PATH` lookup (`infra-engine --help` supporting `appsec`)
-4. SHA-256-verified download from GitHub Releases (`v0.1.0`, fail-closed when `APPSEC_OFFLINE=1` or on digest mismatch)
+4. SHA-256-verified download from GitHub Releases (`v0.1.1`, fail-closed when `APPSEC_OFFLINE=1` or on digest mismatch)
 
 ## MCP Tools (14)
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.1.0"
-APPSEC_COCKPIT_SHA256="3097b771e680a05ddf166f4a01da22496270cad61d62cef07c4ae731517e2aa5"
+VERSION="0.1.1"
+APPSEC_COCKPIT_SHA256="775de0f3025b9b43d8e92bbea342bc61b51a5c6149746b2b0481178b33a199e7"
 INFRA_ENGINE_SHA256="a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a"
 RELEASE_URL_DEFAULT="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-linux-x86_64.tar.gz"
 
@@ -29,7 +29,7 @@ if [[ -x "${BUNDLED_BIN}" ]]; then
   exec "${BUNDLED_BIN}" "$@"
 fi
 
-# 3. Cached Release binary (`~/.local/share/appsec-cockpit/v0.1.0/bin/appsec-cockpit`).
+# 3. Cached Release binary (`~/.local/share/appsec-cockpit/v0.1.1/bin/appsec-cockpit`).
 if [[ -x "${CACHE_BIN}" ]]; then
   exec "${CACHE_BIN}" "$@"
 fi

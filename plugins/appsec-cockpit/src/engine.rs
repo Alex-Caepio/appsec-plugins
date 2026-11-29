@@ -12,7 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const INFRA_ENGINE_SHA256: &str =
     "a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a";
 pub const INFRA_ENGINE_RELEASE_URL: &str =
-    "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.0/infra-engine-v0.1.0-linux-x86_64.tar.gz";
+    "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-linux-x86_64.tar.gz";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineSource {
@@ -677,7 +677,7 @@ fn download_and_verify_release() -> Result<ResolvedEngine, String> {
             "infra-engine was not found locally and APPSEC_OFFLINE=1 forbids downloading Release archive ({INFRA_ENGINE_RELEASE_URL}). Set APPSEC_INFRA_ENGINE or install infra-engine into `{}`.",
             cache_engine_path()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "~/.local/share/appsec-cockpit/v0.1.0/bin/infra-engine".into())
+                .unwrap_or_else(|_| "~/.local/share/appsec-cockpit/v0.1.1/bin/infra-engine".into())
         ));
     }
     if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
