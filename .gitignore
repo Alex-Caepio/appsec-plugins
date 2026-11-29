@@ -1,0 +1,12 @@
+.build/
+.build-local/
+target/
+runtime-rust/
+dist/
+*.tar.gz
+*.zip
+*.swp
+.DS_Store
+.appsec-audit/
+plugins/*/bin/
+antigravity/*/bin/

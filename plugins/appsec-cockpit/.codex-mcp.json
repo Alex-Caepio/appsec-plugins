@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "appsec-cockpit": {
+      "command": "./scripts/run-appsec-cockpit",
+      "cwd": ".",
+      "args": ["mcp"],
+      "tool_timeout_sec": 900
+    }
+  }
+}

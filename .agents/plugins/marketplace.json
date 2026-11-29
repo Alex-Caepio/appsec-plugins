@@ -1,0 +1,20 @@
+{
+  "name": "appsec-plugins",
+  "interface": {
+    "displayName": "AppSec Plugins"
+  },
+  "plugins": [
+    {
+      "name": "appsec-cockpit",
+      "source": {
+        "source": "local",
+        "path": "./plugins/appsec-cockpit"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Security"
+    }
+  ]
+}

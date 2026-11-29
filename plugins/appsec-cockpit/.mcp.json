@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "appsec-cockpit": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/run-appsec-cockpit",
+      "args": ["mcp"]
+    }
+  }
+}

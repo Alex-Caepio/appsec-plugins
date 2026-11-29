@@ -1,0 +1,22 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "appsec-plugins",
+  "description": "Standalone dual-compatible AppSec Cockpit plugin suite for Claude Code, Codex CLI, and Antigravity extracted from AI-Infrastructure.",
+  "owner": {
+    "name": "Alex-Caepio",
+    "url": "https://github.com/Alex-Caepio/appsec-plugins"
+  },
+  "plugins": [
+    {
+      "name": "appsec-cockpit",
+      "description": "Read-only polyglot AppSec Cockpit for Claude Code, Codex CLI, and Antigravity: OWASP ASVS 4.0/5.0, Top 10:2021, API Top 10:2023, LLM Top 10, 5-family MCP red-team, OCI/ELF & IaC/CI-CD audits, Loopback DAST, KEV/EPSS/VEX PR differential gate, sandboxed remediation with DSSE closure attestations, multi-repo portfolio rollup, and Cockpit Web UI.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Alex-Caepio",
+        "url": "https://github.com/Alex-Caepio/appsec-plugins"
+      },
+      "source": "./plugins/appsec-cockpit",
+      "category": "security"
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "appsec-cockpit-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/run-appsec-cockpit hook antigravity session-start",
+        "timeout": 12
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/run-appsec-cockpit hook antigravity pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-appsec-cockpit hook antigravity pre-bash",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-appsec-cockpit hook antigravity pre-read-edit",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "write_to_file|write_file|replace_file_content|edit_file|multi_replace_file_content|notebook_edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-appsec-cockpit hook antigravity pre-write-edit",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-appsec-cockpit hook antigravity pre-subagent",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_to_file|write_file|replace_file_content|edit_file|multi_replace_file_content|notebook_edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-appsec-cockpit hook antigravity post-write-edit",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-appsec-cockpit hook antigravity post-subagent",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/run-appsec-cockpit hook antigravity stop",
+        "timeout": 12
+      }
+    ]
+  }
+}

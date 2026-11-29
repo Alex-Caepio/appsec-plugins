@@ -1,0 +1,100 @@
+{
+  "description": "AppSec Cockpit lifecycle hooks for Codex CLI enforcing read-only target custody and secret-safe inspection.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex session-start",
+            "timeout": 12,
+            "additionalContextLimit": 6000
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex user-prompt",
+            "timeout": 10,
+            "additionalContextLimit": 4000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-bash",
+            "timeout": 10,
+            "statusMessage": "Checking AppSec shell custody and secret boundaries"
+          },
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-read-edit",
+            "timeout": 10,
+            "statusMessage": "Checking AppSec secret-read guardrails"
+          },
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-write-edit",
+            "timeout": 10,
+            "statusMessage": "Checking external $APPSEC_STATE_DIR write custody"
+          },
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-subagent",
+            "timeout": 10,
+            "statusMessage": "Checking AppSec subagent guardrails"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex post-write-edit",
+            "timeout": 10,
+            "statusMessage": "Auditing post-tool AppSec loop and custody state"
+          },
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex post-subagent",
+            "timeout": 10,
+            "statusMessage": "Recording AppSec subagent audit output"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex subagent-stop",
+            "timeout": 10,
+            "statusMessage": "Finalizing AppSec subagent boundary check"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex stop",
+            "timeout": 12
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "appsec-cockpit",
+  "version": "0.1.0",
+  "description": "Read-only polyglot AppSec Cockpit for Claude Code, Codex CLI, and Antigravity: OWASP ASVS 4.0/5.0, Top 10:2021, API Top 10:2023, LLM Top 10 & 5-family MCP red-team, OCI/ELF & IaC/CI-CD audits, Loopback DAST, KEV/EPSS/VEX PR gate, sandboxed remediation with DSSE attestations, portfolio rollup, and Cockpit Web UI.",
+  "author": {
+    "name": "Alex-Caepio",
+    "url": "https://github.com/Alex-Caepio/appsec-plugins"
+  },
+  "homepage": "https://github.com/Alex-Caepio/appsec-plugins",
+  "repository": "https://github.com/Alex-Caepio/appsec-plugins",
+  "license": "Apache-2.0",
+  "keywords": [
+    "appsec",
+    "security",
+    "owasp",
+    "asvs",
+    "mcp-redteam",
+    "sarif",
+    "dsse",
+    "dast",
+    "devsecops",
+    "sbom"
+  ]
+}

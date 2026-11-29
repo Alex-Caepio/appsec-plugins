@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.1.0"
+APPSEC_COCKPIT_SHA256="3097b771e680a05ddf166f4a01da22496270cad61d62cef07c4ae731517e2aa5"
+INFRA_ENGINE_SHA256="a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a"
+RELEASE_URL_DEFAULT="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-linux-x86_64.tar.gz"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+export APPSEC_PLUGIN_ROOT="${PLUGIN_ROOT}"
+
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+CACHE_BIN_DIR="${DATA_HOME}/appsec-cockpit/v${VERSION}/bin"
+CACHE_BIN="${CACHE_BIN_DIR}/appsec-cockpit"
+BUNDLED_BIN="${PLUGIN_ROOT}/bin/appsec-cockpit"
+
+# 1. Explicit binary override (if provided).
+if [[ -n "${APPSEC_COCKPIT_BIN:-}" ]]; then
+  if [[ -x "${APPSEC_COCKPIT_BIN}" ]]; then
+    exec "${APPSEC_COCKPIT_BIN}" "$@"
+  fi
+  echo "error: APPSEC_COCKPIT_BIN '${APPSEC_COCKPIT_BIN}' is missing or not executable." >&2
+  exit 1
+fi
+
+# 2. Bundled plugin binary (`bin/appsec-cockpit`).
+if [[ -x "${BUNDLED_BIN}" ]]; then
+  exec "${BUNDLED_BIN}" "$@"
+fi
+
+# 3. Cached Release binary (`~/.local/share/appsec-cockpit/v0.1.0/bin/appsec-cockpit`).
+if [[ -x "${CACHE_BIN}" ]]; then
+  exec "${CACHE_BIN}" "$@"
+fi
+
+# 4. Verified Release download (Linux x86_64) unless offline.
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+OFFLINE_LC="$(printf '%s' "${APPSEC_OFFLINE:-}" | tr '[:upper:]' '[:lower:]')"
+IS_OFFLINE=0
+case "${OFFLINE_LC}" in
+  1|true|yes|on) IS_OFFLINE=1 ;;
+esac
+
+if [[ "${IS_OFFLINE}" -eq 0 && "${OS_NAME}" == "Linux" && "${ARCH_NAME}" == "x86_64" ]] && command -v curl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+  DL_URL="${APPSEC_COCKPIT_URL:-${RELEASE_URL_DEFAULT}}"
+  PROTO_FLAG="=https"
+  TLS_ARGS=(--tlsv1.2)
+  if [[ "${DL_URL}" == file://* ]]; then
+    PROTO_FLAG="=file,https"
+    TLS_ARGS=()
+  fi
+
+  mkdir -p "${CACHE_BIN_DIR}"
+  TMP_DIR="$(mktemp -d "${CACHE_BIN_DIR}/.dl.XXXXXX")"
+  TMP_TAR="${TMP_DIR}/appsec-cockpit.tar.gz"
+  cleanup_dl() {
+    rm -rf "${TMP_DIR}"
+  }
+  trap cleanup_dl EXIT
+
+  if curl -fsSL --proto "${PROTO_FLAG}" "${TLS_ARGS[@]}" --retry 2 --connect-timeout 15 --max-time 120 -o "${TMP_TAR}" "${DL_URL}" >&2; then
+    ACTUAL_SHA256="$(sha256sum "${TMP_TAR}" | awk '{print tolower($1)}')"
+    if [[ "${ACTUAL_SHA256}" != "${APPSEC_COCKPIT_SHA256}" ]]; then
+      echo "error: appsec-cockpit SHA-256 verification failed: expected ${APPSEC_COCKPIT_SHA256}, got ${ACTUAL_SHA256}" >&2
+      exit 1
+    fi
+    tar -xzf "${TMP_TAR}" -C "${TMP_DIR}"
+    EXTRACTED=""
+    if [[ -f "${TMP_DIR}/appsec-cockpit" ]]; then
+      EXTRACTED="${TMP_DIR}/appsec-cockpit"
+    elif [[ -f "${TMP_DIR}/bin/appsec-cockpit" ]]; then
+      EXTRACTED="${TMP_DIR}/bin/appsec-cockpit"
+    fi
+    if [[ -z "${EXTRACTED}" ]]; then
+      echo "error: downloaded archive did not contain appsec-cockpit binary." >&2
+      exit 1
+    fi
+    chmod 0755 "${EXTRACTED}"
+    mv -f "${EXTRACTED}" "${CACHE_BIN}"
+    rm -rf "${TMP_DIR}"
+    trap - EXIT
+    exec "${CACHE_BIN}" "$@"
+  fi
+  rm -rf "${TMP_DIR}"
+  trap - EXIT
+fi
+
+# 5. Local Cargo offline release build fallback (for thin git checkouts).
+CARGO_MANIFEST=""
+RELEASE_BIN=""
+if [[ -f "${PLUGIN_ROOT}/Cargo.toml" ]]; then
+  CARGO_MANIFEST="${PLUGIN_ROOT}/Cargo.toml"
+  RELEASE_BIN="${PLUGIN_ROOT}/target/release/appsec-cockpit"
+elif [[ -f "${PLUGIN_ROOT}/../../plugins/appsec-cockpit/Cargo.toml" ]]; then
+  CARGO_MANIFEST="${PLUGIN_ROOT}/../../plugins/appsec-cockpit/Cargo.toml"
+  RELEASE_BIN="${PLUGIN_ROOT}/../../plugins/appsec-cockpit/target/release/appsec-cockpit"
+fi
+
+if [[ -x "${RELEASE_BIN}" ]]; then
+  exec "${RELEASE_BIN}" "$@"
+fi
+
+if [[ -n "${CARGO_MANIFEST}" ]] && command -v cargo >/dev/null 2>&1; then
+  cargo build --manifest-path "${CARGO_MANIFEST}" --release --offline --locked >&2
+  if [[ -x "${RELEASE_BIN}" ]]; then
+    exec "${RELEASE_BIN}" "$@"
+  fi
+fi
+
+echo "error: unable to locate or build appsec-cockpit v${VERSION} (INFRA_ENGINE_SHA256=${INFRA_ENGINE_SHA256}, APPSEC_COCKPIT_SHA256=${APPSEC_COCKPIT_SHA256})." >&2
+exit 1
