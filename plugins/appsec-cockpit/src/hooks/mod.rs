@@ -2,6 +2,7 @@
 
 pub mod codec;
 pub mod lexer;
+pub mod paths;
 pub mod policy;
 
 use crate::engine::env::{Env, SystemEnv};
@@ -115,6 +116,14 @@ pub fn evaluate_hook_with_env(
                 if let Some(reason) = check_write_inside_repo_audit_state(&p, &roots) {
                     return Ok(deny_output(host, &reason));
                 }
+                if is_sensitive_secret_path_with_roots(&p, &roots, true) {
+                    return Ok(deny_output(
+                        host,
+                        &format!(
+                            "Direct write/edit of sensitive secret file `{p}` is blocked. Use `appsec_scan` for secret-redacted findings."
+                        ),
+                    ));
+                }
             }
             Ok(allow_output(host))
         }
@@ -186,24 +195,28 @@ fn parse_hook_cli_args(args: &[String]) -> Result<(Option<String>, String, Vec<S
         i += 1;
     }
 
-    let (pos_host, raw_event) = match positionals.as_slice() {
-        [] => return Err("Missing hook event argument.".to_string()),
-        [single] => {
+    let (pos_host, raw_event) = match (host_flag.is_some(), positionals.as_slice()) {
+        (_, []) => return Err("Missing hook event argument.".to_string()),
+        (_, [single]) => {
             if Host::parse(single).is_some() && HookEvent::parse(single).is_none() {
                 return Err("Missing hook event argument.".to_string());
             }
             (None, single.clone())
         }
-        [first, second, ..] => {
+        (true, [_, extra_pos, ..]) => {
+            return Err(format!("Unexpected extra argument `{extra_pos}`."));
+        }
+        (false, [first, second]) => {
             if Host::parse(first).is_some() {
                 (Some(first.clone()), second.clone())
-            } else if host_flag.is_some() {
-                (None, first.clone())
             } else {
                 return Err(format!(
                     "Unsupported hook host `{first}` (expected claude, codex, or antigravity)."
                 ));
             }
+        }
+        (false, [_, _, extra_pos, ..]) => {
+            return Err(format!("Unexpected extra argument `{extra_pos}`."));
         }
     };
 
@@ -485,5 +498,115 @@ mod tests {
             serde_json::from_str::<Value>(&resp_list.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
             "deny"
         );
+    }
+
+    #[test]
+    fn pre_write_edit_blocks_secrets_allows_code_and_parses_cli_strictly() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(repo.join(".env.example"), "SECRET=placeholder\n").unwrap();
+        let env = MockEnv::new(&repo, &tmp.path().join("bin/appsec-cockpit"));
+
+        // Direct write/edit on `.env` or `notebook_path` -> deny.
+        for payload in [
+            json!({
+                "cwd": repo,
+                "tool_name": "Write",
+                "tool_input": { "file_path": repo.join(".env"), "content": "x=1" }
+            }),
+            json!({
+                "cwd": repo,
+                "tool_name": "NotebookEdit",
+                "tool_input": { "notebook_path": repo.join(".env"), "new_source": "x" }
+            }),
+            json!({
+                "cwd": repo,
+                "tool_name": "apply_patch",
+                "tool_input": { "patch": "*** Begin Patch\n*** Update File: .env\n@@\n-A\n+B\n*** End Patch\n" }
+            }),
+        ] {
+            let raw = payload.to_string();
+            let resp =
+                evaluate_hook_with_env(Some("claude"), "pre-write-edit", &[], raw.as_bytes(), &env)
+                    .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&resp.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+                "deny",
+                "expected deny for {raw}"
+            );
+        }
+
+        // Symlink to `.env` via `file://` URI blocked on both `PreReadEdit` and `PreWriteEdit`.
+        #[cfg(unix)]
+        {
+            let link = repo.join("docs/innocent.txt");
+            std::os::unix::fs::symlink(repo.join(".env"), &link).unwrap();
+            let uri = format!("file://localhost{}", link.display());
+            let write_uri = json!({
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [&repo],
+                "toolCall": { "name": "write_to_file", "args": { "TargetFile": uri } }
+            })
+            .to_string();
+            let resp = evaluate_hook_with_env(
+                Some("antigravity"),
+                "pre-write-edit",
+                &[],
+                write_uri.as_bytes(),
+                &env,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&resp.stdout).unwrap()["decision"],
+                "deny"
+            );
+        }
+
+        // Benign writes (`.env.example` and normal source files) allowed.
+        for ok_path in [".env.example", "src/app.rs"] {
+            let raw = json!({
+                "cwd": repo,
+                "tool_name": "Edit",
+                "tool_input": { "file_path": repo.join(ok_path), "old_string": "a", "new_string": "b" }
+            })
+            .to_string();
+            let resp =
+                evaluate_hook_with_env(Some("claude"), "pre-write-edit", &[], raw.as_bytes(), &env)
+                    .unwrap();
+            assert_eq!(resp.exit_code, 0);
+            assert!(
+                resp.stdout.trim().is_empty(),
+                "unexpected output for {ok_path}: {}",
+                resp.stdout
+            );
+        }
+
+        // Antigravity `send_command_input` (`Input`/`input`) blocked on `PreBash`.
+        for key in ["Input", "input"] {
+            let raw = json!({
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [&repo],
+                "toolCall": { "name": "send_command_input", "args": { key: "cat .env\n" } }
+            })
+            .to_string();
+            let resp =
+                evaluate_hook_with_env(Some("antigravity"), "pre-bash", &[], raw.as_bytes(), &env)
+                    .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&resp.stdout).unwrap()["decision"],
+                "deny"
+            );
+        }
+
+        // Strict hook CLI positional validation rejects extra trailing positional arguments.
+        let mk = |vals: &[&str]| vals.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(parse_hook_cli_args(&mk(&["claude", "pre-bash"])).is_ok());
+        assert!(parse_hook_cli_args(&mk(&["--host", "codex", "pre-bash"])).is_ok());
+        assert!(parse_hook_cli_args(&mk(&["claude", "pre-bash", "extra"])).is_err());
+        assert!(parse_hook_cli_args(&mk(&["--host", "claude", "pre-bash", "extra"])).is_err());
+        assert!(parse_hook_cli_args(&mk(&["claude"])).is_err());
     }
 }

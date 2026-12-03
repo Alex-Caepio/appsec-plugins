@@ -23,7 +23,34 @@ struct ToolMetaCfg<'a> {
     ui_visibility: Option<&'a [&'a str]>,
 }
 
-fn tool_spec(cfg: ToolMetaCfg<'_>) -> Value {
+fn apply_string_min_length(props: &mut Value) {
+    let Some(map) = props.as_object_mut() else {
+        return;
+    };
+    for (key, prop) in map.iter_mut() {
+        if key == "search" {
+            continue;
+        }
+        if let Some(obj) = prop.as_object_mut() {
+            if obj.get("type").and_then(Value::as_str) == Some("string")
+                && !obj.contains_key("enum")
+                && !obj.contains_key("minLength")
+            {
+                obj.insert("minLength".to_string(), json!(1));
+            } else if obj.get("type").and_then(Value::as_str) == Some("array")
+                && let Some(items) = obj.get_mut("items").and_then(Value::as_object_mut)
+                && items.get("type").and_then(Value::as_str) == Some("string")
+                && !items.contains_key("enum")
+                && !items.contains_key("minLength")
+            {
+                items.insert("minLength".to_string(), json!(1));
+            }
+        }
+    }
+}
+
+fn tool_spec(mut cfg: ToolMetaCfg<'_>) -> Value {
+    apply_string_min_length(&mut cfg.properties);
     let mut obj = json!({
         "name": cfg.name,
         "title": cfg.title,
@@ -219,13 +246,13 @@ pub fn tools_list() -> Vec<Value> {
         tool_spec(ToolMetaCfg {
             name: "appsec_verify_fix",
             title: "Verify Fix Closure",
-            description: "Verify structural closure and regression status for a rule, file, or persisted finding.",
+            description: "Verify structural closure and regression status by persisted finding_id, OR by specifying both rule_id and file.",
             properties: json!({
                 "project": {"type": "string", "description": "Existing target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
-                "finding_id": {"type": "string", "description": "Optional persisted finding ID (auto-resolves rule_id/file if omitted)."},
-                "rule_id": {"type": "string", "description": "Rule identifier or CWE tag to verify."},
-                "file": {"type": "string", "description": "Repository-relative file path to verify."},
+                "finding_id": {"type": "string", "description": "Persisted finding ID (required unless both `rule_id` and `file` are provided)."},
+                "rule_id": {"type": "string", "description": "Rule identifier or CWE tag to verify (must be paired with `file` when `finding_id` is omitted)."},
+                "file": {"type": "string", "description": "Repository-relative file path to verify (must be paired with `rule_id` when `finding_id` is omitted)."},
                 "target": {"type": "string", "description": "Verification target: work, pr:N, or commit:<sha>."},
                 "commit": {"type": "string", "description": "Git commit SHA shorthand."},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Check timeout in seconds (1-600)."}
@@ -454,7 +481,8 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
             let s = val
                 .as_str()
                 .ok_or_else(|| format!("Argument `{key}` must be a string."))?;
-            if s.trim().is_empty() {
+            let min_len = prop.get("minLength").and_then(Value::as_u64).unwrap_or(0);
+            if (min_len > 0 || prop.get("enum").is_some()) && s.trim().is_empty() {
                 return Err(format!("Argument `{key}` must be a non-empty string."));
             }
             if s.contains('\0') || s.contains('\n') || s.contains('\r') {
@@ -673,10 +701,26 @@ mod tests {
         assert!(
             validate_args(
                 ui_page,
-                &json!({"kind": "findings", "severity": "high", "offset": 0, "limit": 50})
+                &json!({"kind": "findings", "severity": "high", "search": "", "offset": 0, "limit": 50})
             )
             .is_ok()
         );
+        assert!(validate_args(scan, &json!({"project": ""})).is_err());
+        assert_eq!(
+            scan["inputSchema"]["properties"]["project"]["minLength"],
+            json!(1)
+        );
+        assert!(
+            ui_page["inputSchema"]["properties"]["search"]
+                .get("minLength")
+                .is_none()
+        );
+        let vf = list
+            .iter()
+            .find(|t| t["name"] == "appsec_verify_fix")
+            .unwrap();
+        assert!(vf["description"].as_str().unwrap().contains("finding_id"));
+        assert!(vf["description"].as_str().unwrap().contains("rule_id"));
         assert!(validate_args(ui_page, &json!({"kind": "unknown"})).is_err());
     }
 }

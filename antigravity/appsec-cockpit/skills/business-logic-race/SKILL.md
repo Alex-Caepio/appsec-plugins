@@ -9,12 +9,12 @@ Analyze multi-step workflows, financial/quota mutations, state machines, and web
 
 ## Custody & Evidence Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `business-logic-race-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or execute load/exploit scripts.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`; if `!engine_ready`, call `appsec_ensure_engine` `check_only: false`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `business-logic-race-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or execute load/exploit scripts.
 
 ## Procedure
 
 1. **Map Critical Invariants & Baseline Posture**:
-   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`) to load entry points and baseline findings.
+   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos) to load entry points and baseline findings.
    - Inventory balances, credits, coupons/redemptions, seat/rate quotas, approval state transitions, password-reset/MFA flows, and webhook handlers (`file:line`).
 2. **Audit Check-Then-Act (TOCTOU) & Locking**:
    - Locate `read -> validate -> compute -> write` sequences outside an atomic transaction or row lock (`SELECT ... FOR UPDATE`, atomic `UPDATE ... WHERE balance >= amount`, Redis `SET NX` with ownership token, optimistic `version` compare-and-swap).
@@ -46,4 +46,4 @@ Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/re
 
 ## Final Output
 
-Stop after saving `<state_dir>/artifacts/business-logic-race-<scope>.md`. Output a concise Context Summary and Next Steps (`crypto-secrets-audit` or `variant-rule-author`).
+Stop after saving `<state_dir>/artifacts/business-logic-race-<scope>.md`. Output a concise Context Summary and Next Steps (`crypto-secrets-audit` primary; `authz-idor-matrix`, `variant-rule-author` alternatives).

@@ -47,6 +47,20 @@ ONLINE_INTEL_AGENTS: frozenset[str] = frozenset()
 
 SKILL_SUBDIRS_TO_SYNC = ("references", "scripts", "examples", "resources")
 
+# Exact relative files synced 1:1 from plugins/appsec-cockpit/ -> antigravity/appsec-cockpit/.
+SHARED_FILES_TO_SYNC: tuple[tuple[str, int], ...] = (
+    ("scripts/run-appsec-cockpit", 0o755),
+    ("assets/logo.svg", 0o644),
+    ("LICENSE", 0o644),
+    (".gitignore", 0o644),
+)
+
+ANTIGRAVITY_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unset `${PLUGIN_ROOT}/scripts/run-appsec-cockpit` in Antigravity docs", re.compile(r"\$\{PLUGIN_ROOT\}/scripts/run-appsec-cockpit")),
+    ("nonexistent Antigravity subagent tool `grep_search`", re.compile(r"`grep_search`")),
+    ("nonexistent Antigravity subagent tool `replace_file_content`", re.compile(r"`replace_file_content`")),
+)
+
 DOC_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("leaked `<target>/tasks/` jargon", re.compile(r"<target>/tasks/")),
     ("leaked `<target>/specs/` jargon", re.compile(r"<target>/specs/")),
@@ -220,12 +234,11 @@ def adapt_body_for_antigravity(body: str) -> str:
     adapted = body
     replacements = (
         ("(`Edit` / `Write`)", "(`edit_file` / `write_file`)"),
-        ("(`Edit` / `edit_file`", "(`edit_file` / `replace_file_content`"),
-        ("`Grep` / `rg`", "`grep_search` / `rg`"),
-        ("<plugin-root>/scripts/run-appsec-cockpit", "${PLUGIN_ROOT}/scripts/run-appsec-cockpit"),
+        ("(`Edit` / `edit_file`", "(`edit_file` / `write_file`"),
+        ("`Grep` / `rg`", "`rg` via `run_command`"),
         (
             "Open interactive governance, Loopback DAST, or DSSE verification via `appsec_cockpit_url`",
-            "Open the built-in Antigravity MCP App (`ui://appsec-cockpit/cockpit.html` via `appsec_scan`/`appsec_gate`/`appsec_crosswalk`/`appsec_remediate`/`appsec_portfolio`, or `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set)",
+            "Open the built-in Antigravity MCP App (`ui://appsec-cockpit/cockpit.html` via `appsec_status`/`appsec_scan`/`appsec_domain_audit`/`appsec_redteam`/`appsec_crosswalk`/`appsec_verify_fix`/`appsec_remediate`/`appsec_gate`/`appsec_portfolio`, or `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set)",
         ),
     )
     for old, new in replacements:
@@ -491,8 +504,42 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
     return expected_outputs, errors
 
 
-def validate_antigravity_live_outputs(
+def validate_sources_shared_files(
     repo_root: Path, expected_outputs: dict[Path, bytes], errors: list[str]
+) -> dict[Path, int]:
+    """Validate and include shared non-skill files synced 1:1 to antigravity/."""
+    plugins_base = repo_root / "plugins" / "appsec-cockpit"
+    agy_base = repo_root / "antigravity" / "appsec-cockpit"
+    mode_map: dict[Path, int] = {}
+
+    root_license = repo_root / "LICENSE"
+    plugin_license = plugins_base / "LICENSE"
+    if not root_license.is_file():
+        errors.append("Missing root LICENSE")
+    elif not plugin_license.is_file():
+        errors.append("Missing plugins/appsec-cockpit/LICENSE")
+    elif root_license.read_bytes() != plugin_license.read_bytes():
+        errors.append("plugins/appsec-cockpit/LICENSE differs from root LICENSE")
+
+    for rel_str, mode in SHARED_FILES_TO_SYNC:
+        src = plugins_base / rel_str
+        dst = agy_base / rel_str
+        if not src.is_file():
+            errors.append(f"Missing canonical shared file: {src.relative_to(repo_root)}")
+            continue
+        if (mode & 0o111) and not os.access(src, os.X_OK):
+            errors.append(f"Canonical shared script is not executable: {src.relative_to(repo_root)}")
+        expected_outputs[dst] = src.read_bytes()
+        mode_map[dst] = mode
+
+    return mode_map
+
+
+def validate_antigravity_live_outputs(
+    repo_root: Path,
+    expected_outputs: dict[Path, bytes],
+    mode_map: dict[Path, int],
+    errors: list[str],
 ) -> None:
     """Validate derived Antigravity files on disk against schema + parity expectations."""
     agy_base = repo_root / "antigravity" / "appsec-cockpit"
@@ -505,7 +552,9 @@ def validate_antigravity_live_outputs(
                     existing_files.add(p)
 
     expected_set = set(expected_outputs.keys())
-    stale_files = sorted(existing_files - expected_set)
+    stale_files = sorted(
+        p for p in (existing_files - expected_set) if p.is_relative_to(agy_base / "skills") or p.is_relative_to(agy_base / "agents")
+    )
     for stale in stale_files:
         errors.append(f"Stale Antigravity file not present in canonical source: {stale.relative_to(repo_root)}")
 
@@ -529,6 +578,20 @@ def validate_antigravity_live_outputs(
             errors.append(f"Parity drift in {rel}:\n{diff}")
             continue
 
+        req_mode = mode_map.get(path)
+        if req_mode is not None and (req_mode & 0o111) and not os.access(path, os.X_OK):
+            errors.append(f"{rel}: expected executable permission mode")
+
+        if path.suffix == ".md" and (
+            path.is_relative_to(agy_base / "skills") or path.is_relative_to(agy_base / "agents")
+        ):
+            validate_forbidden_content(
+                actual_bytes.decode("utf-8"),
+                str(rel),
+                errors,
+                patterns=ANTIGRAVITY_FORBIDDEN_PATTERNS,
+            )
+
         # Extra sanity check on Antigravity agent frontmatter contract.
         if path.parent.name == "agents":
             fm, body = split_frontmatter(actual_bytes.decode("utf-8"), path)
@@ -549,8 +612,10 @@ def validate_antigravity_live_outputs(
                 errors.append(f"{rel}: Antigravity agent must link `{skill_ptr}`")
 
 
-def apply_sync(repo_root: Path, expected_outputs: dict[Path, bytes]) -> tuple[int, int]:
-    """Write expected Antigravity files and prune stale files."""
+def apply_sync(
+    repo_root: Path, expected_outputs: dict[Path, bytes], mode_map: dict[Path, int]
+) -> tuple[int, int]:
+    """Write expected Antigravity files and prune stale files in skills/ and agents/."""
     agy_base = repo_root / "antigravity" / "appsec-cockpit"
     written = 0
     removed = 0
@@ -577,9 +642,17 @@ def apply_sync(repo_root: Path, expected_outputs: dict[Path, bytes]) -> tuple[in
 
     for path, content in sorted(expected_outputs.items()):
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.is_file() or path.read_bytes() != content:
+        changed = not path.is_file() or path.read_bytes() != content
+        if changed:
             path.write_bytes(content)
             written += 1
+        req_mode = mode_map.get(path)
+        if req_mode is not None:
+            current_mode = path.stat().st_mode & 0o777
+            if current_mode != req_mode:
+                os.chmod(path, req_mode)
+                if not changed:
+                    written += 1
 
     return written, removed
 
@@ -601,20 +674,21 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = args.root.resolve()
 
     expected_outputs, errors = validate_sources(repo_root)
+    mode_map = validate_sources_shared_files(repo_root, expected_outputs, errors)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
     if args.sync:
-        written, removed = apply_sync(repo_root, expected_outputs)
+        written, removed = apply_sync(repo_root, expected_outputs, mode_map)
         print(
             f"sync-skills: synced {len(expected_outputs)} Antigravity files "
             f"(updated={written}, removed={removed})."
         )
         return 0
 
-    validate_antigravity_live_outputs(repo_root, expected_outputs, errors)
+    validate_antigravity_live_outputs(repo_root, expected_outputs, mode_map, errors)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

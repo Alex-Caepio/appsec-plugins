@@ -14,11 +14,20 @@ Avoid context exhaustion and noisy whole-tree scans when auditing monorepos or m
    - **Tier B (Internal Workers / Data Pipelines / Shared Auth Libraries)**: Shared RBAC/JWT/sanitizer packages (high leverage—one flaw affects all services!), queue consumers, webhooks.
    - **Tier C (Build/Dev Tooling, Docs, Examples, Test Fixtures)**: Exclude test/fixture/benchmark directories from production severity unless shipped in runtime images.
 
-## 2. Scoping AppSec Cockpit Calls
+## 2. Scoping AppSec Cockpit Calls (Context-Budget Safe)
 
-- **Targeted PR/branch reviews**: Always pass `base` and `target` (plus `baseline` + `new_only: true`) to `appsec_scan`, `appsec_sarif`, and `appsec_gate` so only touched paths and regressions block velocity.
-- **Per-package sub-projects**: If sub-services have independent git checkouts or large isolated roots, pass `projects: ["<repo>/services/auth", "<repo>/services/billing"]` to `appsec_portfolio` (`cve`, `deny_license`, `sort: "risk_desc"`).
-- **Large single-repo root**: Call `appsec_scan` on `<repo-root>`, then filter findings in `<state_dir>` by service directory prefix (`services/auth/`, `apps/api/`) and execute specialized skills (`authz-idor-matrix`, `taint-sink-audit`, `iac-cicd-supply-chain`) **one service/subsystem per run**, writing scoped artifacts (`<skill>-<service-name>.md`) under `<state_dir>/artifacts/`.
+- **Summary-first pagination pattern (always on large repos)**:
+  1. Call `appsec_scan` with `project: "<repo-root>"`, `summary_only: true` (or `min_severity: "high"`) to inspect totals and severity breakdown without flooding context.
+  2. Page through high-priority findings incrementally using `limit` (1–500, e.g., `50`) and `offset` (`0`, `50`, ...). The same `summary_only`/`min_severity`/`limit`/`offset` flags work on `appsec_gate`, `appsec_crosswalk`, and `appsec_portfolio`.
+- **Targeted PR/branch reviews**: Always pass `base` and `target` (plus `baseline` + `new_only: true` when baselined) to `appsec_scan`, `appsec_sarif`, and `appsec_gate` so only touched paths and regressions block velocity.
+- **Per-package sub-projects**: If sub-services have independent git checkouts or large isolated roots, pass `projects: ["<repo>/services/auth", "<repo>/services/billing"]` and `scan: true` (when sub-projects lack prior scans) to `appsec_portfolio` (`cve`, `deny_license`, `sort: "risk_desc"`, `summary_only` / `limit` / `offset`).
+- **Large single-repo root (filtering by service directory)**:
+  1. Export a redacted SARIF artifact to external state: `appsec_sarif` (`project: "<repo-root>"`, `out: "<state_dir>/artifacts/full.sarif"`).
+  2. Filter `<state_dir>/artifacts/full.sarif` by service directory prefix using `jq` before running a specialized skill (`authz-idor-matrix`, `taint-sink-audit`, `iac-cicd-supply-chain`) **one service/subsystem per run**:
+     ```bash
+     jq '[.runs[].results[] | select((.locations[0].physicalLocation.artifactLocation.uri // "") | startswith("services/auth/")) | {ruleId, level, uri: .locations[0].physicalLocation.artifactLocation.uri, line: .locations[0].physicalLocation.region.startLine, msg: .message.text}]' "<state_dir>/artifacts/full.sarif"
+     ```
+  3. Write service-scoped reports (`<skill>-<service-name>.md`) under `<state_dir>/artifacts/`.
 
 ## 3. Context-Budget Hygiene
 

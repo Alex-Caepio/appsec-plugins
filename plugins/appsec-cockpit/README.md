@@ -51,16 +51,22 @@ codex plugin add appsec-cockpit@appsec-plugins
 codex plugin list --json
 ```
 
-> Enable `[features].hooks = true` in `~/.codex/config.toml` (or pass `--enable hooks`) to activate Codex lifecycle hooks.
+> Enable `[features].hooks = true` in `~/.codex/config.toml` (or pass `--enable hooks`), and trust the plugin's hooks via `/hooks` in an interactive Codex session (or pass `--dangerously-bypass-hook-trust` in non-interactive runs) to activate lifecycle secret-read and custody guardrails. `.codex-mcp.json` launches `"./scripts/run-appsec-cockpit"` with `"cwd": "."` from the installed plugin root.
 
 ### Release Binaries & Thin-Repository Launcher
 
-This repository stays lightweight (no compiled binaries committed in Git). On first invocation, `./scripts/run-appsec-cockpit` checks host OS/architecture (`uname -s`/`uname -m`), uses PID-aware locking around downloads, verifies SHA-256 digests (`sha256sum` or `shasum -a 256`, plus pure-Rust verification inside `appsec-cockpit`), and resolves `appsec-cockpit` and `infra-engine` in order:
+This repository stays lightweight (no compiled binaries committed in Git). On first invocation, `./scripts/run-appsec-cockpit` (inside the installed plugin root) checks host OS/architecture (`uname -s`/`uname -m`), rejects symlinked binaries (`! -L`), uses PID/mtime-aware `.dl.lock` locking around downloads, verifies SHA-256 digests (`sha256sum` or `shasum -a 256`, plus pure-Rust verification inside `appsec-cockpit`), and fails closed on `PreToolUse` (`hook <host> pre-*`) by emitting host-native deny JSON (`exit 0`) rather than failing open.
 
-1. Explicit overrides (`APPSEC_COCKPIT_BIN` / `APPSEC_INFRA_ENGINE`, or bundled non-symlink `./bin/`, verified against host OS/architecture) and local `target/release/appsec-cockpit` (rebuilt via `cargo build --release --locked` when stale against `Cargo.toml`, `Cargo.lock`, or `src/`)
-2. User cache (`$XDG_DATA_HOME/appsec-cockpit/v0.1.1/bin/` or `~/.local/share/appsec-cockpit/v0.1.1/bin/`)
-3. `PATH` lookup (`infra-engine --help` supporting `appsec`)
-4. SHA-256-verified download from GitHub Releases (`v0.1.1` publishes prebuilt `linux-x86_64` tarballs; unpublished targets require a local `cargo` build, `APPSEC_COCKPIT_BIN` / `APPSEC_INFRA_ENGINE`, or a digest-verified `file://` URL override, failing closed when `APPSEC_OFFLINE=1` or on digest mismatch), with `cargo build --release --locked` fallback for `appsec-cockpit` (`--offline` when `APPSEC_OFFLINE=1`, probing `$CARGO_HOME/bin/cargo` too)
+`./scripts/run-appsec-cockpit` resolves `appsec-cockpit` in order:
+
+1. Explicit override (`APPSEC_COCKPIT_BIN`, executed directly if executable)
+2. Bundled non-symlink `./bin/appsec-cockpit` inside the plugin root (verified against host OS/architecture and sidecar `.sha256` / `bin/SHA256SUMS.txt` when present)
+3. Source-checkout `target/release/appsec-cockpit` when `Cargo.toml` is present and the non-symlink binary matches host OS/architecture (auto-rebuilt via `cargo build --release --locked` when stale on non-hook runs with `CARGO_PKG_NAME` unset)
+4. User cache (`$XDG_DATA_HOME/appsec-cockpit/v0.1.1/bin/appsec-cockpit` or `~/.local/share/appsec-cockpit/v0.1.1/bin/appsec-cockpit`, non-symlink with mandatory `.sha256` sidecar verification)
+5. SHA-256-verified download from GitHub Releases (`v0.1.1` publishes prebuilt `linux-x86_64` tarballs; unpublished targets require `APPSEC_COCKPIT_BIN`, a local `cargo` build, or a digest-verified `file://` `APPSEC_COCKPIT_URL` override; fails closed on `APPSEC_OFFLINE=1` or digest mismatch)
+6. Local Cargo release build fallback (`cargo build --release --locked`, passing `--offline` when `APPSEC_OFFLINE=1` and probing `$CARGO_HOME/bin/cargo`) when `Cargo.toml` is present on non-hook runs
+
+Once `appsec-cockpit` runs, `src/engine/locator.rs` independently resolves `infra-engine` in order: (1) `APPSEC_INFRA_ENGINE`, (2) non-symlink trusted sibling/plugin-root paths (`exe_dir`, `../bin`, plugin-root env vars; never target repo `./bin`), (3) non-symlink cached `~/.local/share/appsec-cockpit/v0.1.1/bin/infra-engine` with mandatory SHA-256 verification, (4) `$PATH` (`infra-engine --help` advertising `appsec`), and (5) SHA-256-verified Release download via `appsec_ensure_engine` / `ensure-engine`.
 
 ## MCP Tools (15 + UI Helper)
 
@@ -68,14 +74,14 @@ This repository stays lightweight (no compiled binaries committed in Git). On fi
 | --- | --- |
 | `appsec_status` | Report `appsec-cockpit` version, resolved `infra-engine`, external `$APPSEC_STATE_DIR`, Cockpit URL status, and project posture (attaches MCP App UI) |
 | `appsec_ensure_engine` | Verify or provision the SHA-256-pinned `infra-engine` binary (`check_only?` only; takes no `project` parameter) |
-| `appsec_scan` | Run deterministic code-graph, redacted secret, SBOM/license, and optional preset scans (attaches `ui://appsec-cockpit/cockpit.html` MCP App UI) |
-| `appsec_domain_audit` | Run AI/MCP and IaC/CI-CD static configuration audits (`ai_mcp`, `iac_cicd`, `all`; attaches MCP App UI) |
-| `appsec_redteam` | Run sandboxed 5-family adversarial MCP/agent red-team probes (optional stdio allowlist; attaches MCP App UI) |
+| `appsec_scan` | Run deterministic code-graph, redacted secret, SBOM/license, and optional preset scans (attaches `ui://appsec-cockpit/cockpit.html` MCP App UI, including `format: "sarif"`) |
+| `appsec_domain_audit` | Run AI/MCP and IaC/CI-CD static configuration audits (`ai_mcp`, `iac_cicd`, `all`; attaches MCP App UI `Audits & Verify` tab) |
+| `appsec_redteam` | Run sandboxed 5-family adversarial MCP/agent red-team probes (optional stdio allowlist; attaches MCP App UI `Audits & Verify` tab) |
 | `appsec_crosswalk` | Export ASVS 4.0/5.0 & Compliance Crosswalk (`nist_ssdf`, `pci_dss_v4`, `soc2`, `iso_27001`; attaches MCP App UI) |
-| `appsec_sarif` | Export secret-masked, provenance-pinned SARIF 2.1.0 (`asvs_v4` / `asvs_v5`, `new_only`, `vex`, `limit`/`offset` pagination; no MCP App UI) |
-| `appsec_verify_fix` | Verify structural fix closure and regression status for a rule, file, or finding ID (attaches MCP App UI) |
+| `appsec_sarif` | Export secret-masked, provenance-pinned SARIF 2.1.0 (`project`, `base?`, `target?`, `baseline?`, `new_only?`, `vex?`, `ignore_vex_not_affected?`, `presets?`, `standard?` (`asvs_v4` / `asvs_v5`), `out?`; no MCP App UI) |
+| `appsec_verify_fix` | Verify structural fix closure and regression status by `finding_id` or `rule_id` + `file` (attaches MCP App UI `Audits & Verify` tab) |
 | `appsec_remediate` | Propose branchless unified diff, run detached sandbox verification, and emit DSSE attestation (attaches MCP App UI) |
-| `appsec_gate` | Run combined PR/release differential policy gate (preserves exit code `2` cleanly in JSON; attaches MCP App UI) |
+| `appsec_gate` | Run combined PR/release differential policy gate (preserves exit code `2` cleanly in JSON; attaches MCP App UI, including `format: "sarif"`) |
 | `appsec_portfolio` | Aggregate multi-repo AppSec posture, SBOM/CVE/license exposure, and optional DSSE sign-off (attaches `aux_pane` + `global` MCP App UI entrypoints) |
 | `appsec_sync_threat_intel` | Synchronize CISA KEV, FIRST EPSS, and OSV feeds (canonical HTTPS or offline bundle) |
 | `appsec_ci_init` | Generate GitHub Actions or GitLab CI PR-gating workflow templates (`platform`, `project?`, `out?`, `dry_run?` — rejects in-repo `out` paths) |
@@ -88,7 +94,7 @@ Interactive MCP App pagination inside `ui://appsec-cockpit/cockpit.html` is also
 
 ## Headless `appsec` CLI (13 Subcommands)
 
-Run via `infra-engine appsec <command>` or `./scripts/run-appsec-cockpit appsec <command>`:
+Run via `infra-engine appsec <command>` or `<plugin-root>/scripts/run-appsec-cockpit appsec <command>` (where `run-appsec-cockpit` lives under `plugins/appsec-cockpit/scripts/` in a checkout or the installed host plugin cache, never inside the audited target repository):
 
 ```bash
 infra-engine appsec scan --project /path/to/repo --standard asvs_v5 --state-dir /tmp/appsec-state
@@ -128,12 +134,12 @@ infra-engine appsec portfolio --project /path/to/repo1 --project /path/to/repo2 
 
 ## Tri-Host Lifecycle Hooks
 
-`hooks/hooks.json` (Claude Code), `hooks/codex-hooks.json` (Codex CLI), and `antigravity/appsec-cockpit/hooks.json` (Antigravity) route active lifecycle checks through `./scripts/run-appsec-cockpit hook <host> <event>`:
+`hooks/hooks.json` (Claude Code), `hooks/codex-hooks.json` (Codex CLI), and `antigravity/appsec-cockpit/hooks.json` (Antigravity) route active lifecycle checks through `<plugin-root>/scripts/run-appsec-cockpit hook <host> <event>` (`./scripts/run-appsec-cockpit` on Antigravity; failing closed with host-native `PreToolUse` deny JSON if binary resolution or SHA-256 verification fails):
 
 - `session-start` (plus `user-prompt` on Claude/Codex) — advertises active external `$APPSEC_STATE_DIR` and legacy `.appsec-audit` warnings concisely when AppSec state exists.
-- `pre-bash` — denies raw secret exfiltration (`cat .env`, quoted subshells, wrapper/flag bypasses, SSH keys, PEMs) and commands writing AppSec audit state inside `--project` (`Bash|exec_command|shell|shell_command|local_shell|write_stdin` on Codex; `Bash` on Claude; `run_command` on Antigravity).
-- `pre-read-edit` — denies direct reads or searches (`Read|Grep|Glob` on Claude; `Read|Grep|Glob|read_file|grep_search|find_by_name|list_dir|grep_files|find_files` on Codex; `read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir` on Antigravity) targeting raw secret files (canonicalizing symlinks) while keeping `.env.example`/templates inspectable.
-- `pre-write-edit` — blocks writes into in-repo audit state paths (`apply_patch`, editors) across all `workspacePaths` while permitting artifacts inside external `$APPSEC_STATE_DIR` (target-repository read-only discipline relies on host `disallowedTools` / skill & subagent prompts alongside `pre-write-edit` state-custody enforcement).
+- `pre-bash` — denies raw secret exfiltration (`cat .env`, quoted subshells, wrapper/flag bypasses, SSH keys, PEMs) and commands writing AppSec audit state inside `--project` (`^(Bash)$` on Claude; `^(Bash|exec_command|shell|shell_command|local_shell|write_stdin)$` on Codex; `^(run_command|send_command_input)$` on Antigravity).
+- `pre-read-edit` — denies direct reads or searches (`^(Read|Grep|Glob)$` on Claude; `^(Read|Grep|Glob|read_file|grep_search|find_by_name|view_file|view_file_outline|view_code_item|grep_files|find_files|list_dir)$` on Codex; `^(read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir)$` on Antigravity) targeting raw secret files (canonicalizing symlinks and `file://` URIs) while keeping `.env.example`/templates inspectable.
+- `pre-write-edit` — blocks both writes into in-repo audit state paths across all `workspacePaths` AND direct writes/edits (`^(Write|Edit|MultiEdit|NotebookEdit)$` on Claude; `^(Edit|MultiEdit|Write|NotebookEdit|apply_patch|write_file|edit_file)$` on Codex; `^(write_to_file|write_file|replace_file_content|edit_file|multi_replace_file_content|notebook_edit)$` on Antigravity) targeting sensitive secret files (`.env*`, `*.key`, etc.), while permitting artifacts inside external `$APPSEC_STATE_DIR` (target-repository non-secret file read-only discipline relies on host `disallowedTools` / skill & subagent custody rules).
 
 ## License
 

@@ -11,12 +11,12 @@ Systematically verify server-side authorization, role checks, and object/tenant 
 
 ## Custody & Evidence Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `authz-idor-matrix-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or read raw secret files.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`; if `!engine_ready`, call `appsec_ensure_engine` `check_only: false`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `authz-idor-matrix-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or read raw secret files.
 
 ## Procedure
 
 1. **Pull Baseline Scan & Authorization Posture**:
-   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`) to inspect prior authz/IDOR findings and `ASVS-V4` / `ASVS5-V8` posture; treat `needs_reverify` or prior suppressions as unverified.
+   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos) to inspect prior authz/IDOR findings and `ASVS-V4` / `ASVS5-V8` posture; treat `needs_reverify` or prior suppressions as unverified.
 2. **Enumerate Entry Points & Diff API Schemas**:
    - Collect HTTP routes, controllers, GraphQL resolvers, gRPC RPCs, and webhook handlers (`file:line`), noting authn/RBAC/ABAC middleware attached at router vs handler level.
    - Whenever OpenAPI/Swagger, GraphQL SDL, or `.proto` schemas exist, load [references/api-schema-auditing.md](references/api-schema-auditing.md) for shadow endpoints (`API9:2023`), BOPLA/mass-assignment (`API3:2023`), GraphQL resolver/depth gaps, and gRPC interceptor omissions.
@@ -48,4 +48,4 @@ Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/re
 
 ## Final Output
 
-Stop after saving `<state_dir>/artifacts/authz-idor-matrix-<scope>.md`. Output a concise Context Summary and Next Steps (`taint-sink-audit`, `business-logic-race`, or `variant-rule-author`).
+Stop after saving `<state_dir>/artifacts/authz-idor-matrix-<scope>.md`. Output a concise Context Summary and Next Steps (`taint-sink-audit` primary; `business-logic-race`, `variant-rule-author` alternatives).

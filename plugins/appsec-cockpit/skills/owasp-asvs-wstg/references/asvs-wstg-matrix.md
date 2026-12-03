@@ -1,6 +1,6 @@
 # OWASP Top 10, API Top 10, ASVS 4.0/5.0 & Compliance Crosswalk Matrix
 
-Detailed chapter-by-chapter reference for `owasp-asvs-wstg`. Read this before filling the Verification Matrix and Compliance Crosswalk sections.
+Detailed chapter-by-chapter reference and JSON report schema for `owasp-asvs-wstg`. Read this before filling the Verification Matrix, Compliance Crosswalk, and JSON output artifacts.
 
 ## 1. OWASP Top 10:2021 (`A01:2021`–`A10:2021`) Static Checks
 
@@ -54,9 +54,28 @@ Detailed chapter-by-chapter reference for `owasp-asvs-wstg`. Read this before fi
 
 ## 4. Compliance Crosswalk & Evidence Rules
 
-- Always pass `asvs_version: "asvs_v5"` (or `"asvs_v4"`) explicitly to `appsec_crosswalk`, since `appsec_crosswalk` defaults to `asvs_v4`.
+- Always pass `asvs_version: "asvs_v5"` (or `"asvs_v4"`, or `standard`) explicitly to `appsec_crosswalk`, since `appsec_crosswalk` defaults to `asvs_v4`. Use `summary_only`/`limit`/`offset` on large control sets.
 - Supported `framework` filters: `nist_ssdf` (SP 800-218), `pci_dss_v4` (PCI-DSS v4.0), `soc2` (Trust Services Criteria), `iso_27001` (ISO/IEC 27001:2022 Annex A), or `all`.
 - **Verdict strictness**:
   - Score ASVS controls strictly as `pass`, `fail`, `partial`, `not_applicable`, or `not_tested` (`pass` requires concrete verified `file:line` or `auto_proof_link` evidence; stale `auto_proof_link` entries reset automatically on regression/`reintroduced` findings).
   - Score crosswalk controls strictly as `satisfied`, `partial`, `gap`, or `not_tested`.
   - Never auto-approve `suppression` or `accepted_risk` entries; flag them for human four-eyes RBAC review in Cockpit Web UI (`appsec_cockpit_url`).
+
+## 5. JSON Artifact Schema (`<state_dir>/artifacts/owasp-asvs-wstg-<scope>.json`)
+
+```json
+{
+  "standard": "asvs_v5",
+  "lens": "L2",
+  "summary": { "evaluated": 12, "applicable": 15, "pass": 8, "fail": 2, "partial": 2, "not_applicable": 3, "not_tested": 0 },
+  "controls": [
+    { "id": "ASVS5-V8.2.1", "level": "L1", "chapter": "V8", "wstg": "WSTG-ATHZ-04", "verdict": "fail", "evidence": ["src/routes/orders.ts:42"] }
+  ],
+  "crosswalk": {
+    "nist_ssdf": [{ "control": "PW.4", "status": "gap", "mapped_asvs": ["ASVS5-V8.2.1"] }]
+  },
+  "findings": [
+    { "id": "ASVS-001", "severity": "High", "confidence": "confirmed", "cwe": "CWE-639", "owasp": "A01:2021", "asvs": "ASVS5-V8.2.1", "cvss": "N/A", "kev": false, "epss": "N/A", "location": "src/routes/orders.ts:42", "scope": "production", "verified_quote": "...", "remediation": "..." }
+  ]
+}
+```

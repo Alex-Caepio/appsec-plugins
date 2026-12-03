@@ -27,7 +27,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|exec_command|shell|shell_command|local_shell|write_stdin",
+        "matcher": "^(Bash|exec_command|shell|shell_command|local_shell|write_stdin)$",
         "hooks": [
           {
             "type": "command",
@@ -38,7 +38,7 @@
         ]
       },
       {
-        "matcher": "Read|Grep|Glob|read_file|grep_search|find_by_name|view_file|grep_files|find_files|list_dir",
+        "matcher": "^(Read|Grep|Glob|read_file|grep_search|find_by_name|view_file|view_file_outline|view_code_item|grep_files|find_files|list_dir)$",
         "hooks": [
           {
             "type": "command",
@@ -49,7 +49,7 @@
         ]
       },
       {
-        "matcher": "Edit|MultiEdit|Write|NotebookEdit|apply_patch",
+        "matcher": "^(Edit|MultiEdit|Write|NotebookEdit|apply_patch|write_file|edit_file)$",
         "hooks": [
           {
             "type": "command",

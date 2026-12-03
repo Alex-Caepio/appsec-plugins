@@ -1,10 +1,10 @@
 ---
 name: iac-cicd-supply-chain
-description: Audit Dockerfiles, Compose, Kubernetes/Helm/Kustomize, RBAC/NetworkPolicy/seccomp, Terraform/IAM, SLSA/Sigstore provenance, and CI/CD supply-chain risks into external state_dir.
+description: Audit Dockerfiles, Compose, Kubernetes/Helm/Kustomize, RBAC/NetworkPolicy/seccomp, Terraform/IAM, SLSA/Sigstore provenance, SBOM/SCA CVEs, SPDX licenses, and CI/CD supply-chain risks into external state_dir.
 argument-hint: "[workflow, manifest, K8s/IAM, or supply-chain scope]"
 ---
 
-Execute the read-only `iac-cicd-supply-chain` skill/subagent ([SKILL.md](../skills/iac-cicd-supply-chain/SKILL.md)) for `$ARGUMENTS`.
+Execute the read-only `iac-cicd-supply-chain` skill/subagent ([SKILL.md](../skills/iac-cicd-supply-chain/SKILL.md), relative to plugin root) for `$ARGUMENTS`.
 
-- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir`, `appsec_domain_audit` (`mode: "iac_cicd"`), and `appsec_scan` (`standard: "asvs_v5"`), without executing builds or Terraform.
+- Call `appsec_status` (`project: "<repo-root>"`; if `!engine_ready`, call `appsec_ensure_engine` `check_only: false`) for `state_dir`, `appsec_domain_audit` (`mode: "iac_cicd"`), `appsec_scan` (`standard: "asvs_v5"`), and optional `appsec_portfolio` (`scan: true`, `deny_license`, `cve`), without executing builds or Terraform.
 - Write `<state_dir>/artifacts/iac-cicd-supply-chain-<scope>.md` (slugified `<scope>`) and output Context Summary + Next Steps.

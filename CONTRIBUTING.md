@@ -6,10 +6,10 @@ Thank you for contributing to **AppSec Cockpit** (`appsec-plugins`). Because thi
 
 - **Canonical Rust core & Claude/Codex plugin**: `plugins/appsec-cockpit/`
   - Rust workspace (`Edition 2024`, MSRV `1.89`): keep runtime dependencies minimal (`serde_json` only; no unapproved crates in `Cargo.toml`).
-  - Launcher scripts: `plugins/appsec-cockpit/scripts/run-appsec-cockpit` and `antigravity/appsec-cockpit/scripts/run-appsec-cockpit` **must remain byte-for-byte identical**.
+  - Launcher scripts & shared assets: `sync-skills.py --sync` mirrors `scripts/run-appsec-cockpit` (`0755`), `assets/logo.svg`, `LICENSE`, and `.gitignore` from `plugins/appsec-cockpit/` to `antigravity/appsec-cockpit/`, keeping launcher scripts and `.gitignore` byte-for-byte identical.
 - **Canonical skills & agents -> Antigravity sync**:
   - Author skill, `references/`, command, and agent content updates in `plugins/appsec-cockpit/`.
-  - Sync derived Antigravity copies with `python3 scripts/sync-skills.py --sync` (or verify with `--check`) rather than hand-editing `antigravity/appsec-cockpit/{skills,agents}` out of sync; `sync-skills.py` adapts Antigravity bodies/paths (`SKILL.md`, `references/*.md`, `agents/*.md`), checks `commands/*.md` `argument-hint` parity, and validates `antigravity/appsec-cockpit/rules/AGENTS.md` and README documentation rules.
+  - Sync derived Antigravity copies with `python3 scripts/sync-skills.py --sync` (or verify with `--check`) rather than hand-editing `antigravity/appsec-cockpit/{skills,agents}` out of sync; `sync-skills.py` adapts Antigravity bodies/paths (`SKILL.md`, `references/*.md`, `agents/*.md`), copies shared files (`run-appsec-cockpit`, `logo.svg`, `LICENSE`, `.gitignore`), checks `commands/*.md` `argument-hint` parity, and validates `antigravity/appsec-cockpit/rules/AGENTS.md` and README documentation rules.
 - **Host manifests & hooks**:
   - Claude Code: `.claude-plugin/marketplace.json`, `plugins/appsec-cockpit/.claude-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json`
   - Codex CLI: `.agents/plugins/marketplace.json`, `plugins/appsec-cockpit/.codex-plugin/plugin.json`, `.codex-mcp.json`, `hooks/codex-hooks.json`
@@ -18,30 +18,34 @@ Thank you for contributing to **AppSec Cockpit** (`appsec-plugins`). Because thi
 
 ## Local Validation Suite
 
-Run all checks locally before opening a pull request:
+Run all blocking checks locally before opening a pull request (matching `.github/workflows/ci.yml` across `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, plus `windows-compile-check` running `cargo clippy` on `windows-latest`):
 
 ```bash
-# 1. Rust formatting, strict Clippy, and unit/contract tests
+# 1. Rust formatting, strict Clippy, and unit/contract tests (all blocking)
 cargo fmt --manifest-path plugins/appsec-cockpit/Cargo.toml --check
 cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked
 
-# 2. Manifest, hook schema, rules, and launcher parity checks
+# 2. Manifest, hook schema, rules, launcher parity & cross-host skill parity checks
 python3 scripts/check-manifests.py
-
-# 3. Cross-host skill & agent parity check
 python3 scripts/sync-skills.py --check
 
-# 4. Shell script syntax checks
+# 3. Shell script syntax & launcher parity checks
 bash -n plugins/appsec-cockpit/scripts/run-appsec-cockpit
 bash -n antigravity/appsec-cockpit/scripts/run-appsec-cockpit
 bash -n antigravity/build-antigravity.sh
+cmp -s plugins/appsec-cockpit/scripts/run-appsec-cockpit antigravity/appsec-cockpit/scripts/run-appsec-cockpit
+
+# 4. Fail-closed PreToolUse launcher smoke check
+APPSEC_COCKPIT_BIN=/nonexistent-appsec ./plugins/appsec-cockpit/scripts/run-appsec-cockpit hook claude pre-bash <<< '{"tool_name":"Bash","tool_input":{"command":"cat .env"}}'
 ```
 
-Run the Antigravity bundle validation/build script (add `--no-build --skip-exec-check` or pass `--appsec-cockpit-bin`/`--infra-engine-bin` when packaging prebuilt binaries) and, if Claude CLI is installed, validate Claude manifests:
+Run the Antigravity bundle `--install` + packaging smoke test into temporary directories (passing `--no-build --skip-exec-check` or `--appsec-cockpit-bin`/`--infra-engine-bin` when packaging prebuilt binaries, verifying `bin/SHA256SUMS.txt` and installed `scripts/run-appsec-cockpit --version`) and, if Claude CLI is installed, validate Claude manifests:
 
 ```bash
-./antigravity/build-antigravity.sh --no-build --appsec-cockpit-bin /path/to/appsec-cockpit --infra-engine-bin /path/to/infra-engine
+./antigravity/build-antigravity.sh --dist-dir /tmp/agy-dist --install /tmp/agy-plugins --no-build --appsec-cockpit-bin /path/to/appsec-cockpit --infra-engine-bin /path/to/infra-engine
+test -f /tmp/agy-plugins/appsec-cockpit/bin/SHA256SUMS.txt
+/tmp/agy-plugins/appsec-cockpit/scripts/run-appsec-cockpit --version
 claude plugin validate --strict ./.claude-plugin/marketplace.json
 claude plugin validate --strict ./plugins/appsec-cockpit
 ```

@@ -1,5 +1,7 @@
 //! Native stdio JSON-RPC 2.0 MCP server exposing the 15 `appsec_*` tools, UI-only paging helper, and Antigravity MCP App UI.
 
+mod budget;
+mod cockpit;
 pub mod handlers;
 pub mod schema;
 pub mod transport;

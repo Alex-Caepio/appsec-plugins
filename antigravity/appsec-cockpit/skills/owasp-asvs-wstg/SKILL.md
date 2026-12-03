@@ -5,21 +5,21 @@ description: "Strictly read-only polyglot OWASP verification audit covering Top 
 
 # OWASP Top 10, API Top 10, ASVS & WSTG Audit
 
-Perform a systematic, strictly read-only OWASP verification audit across any stack compatible with offline/`--unshare-net` sandboxes.
+Perform a systematic, strictly read-only OWASP verification audit across any stack compatible with offline/`--unshare-net` sandboxes. Arguments/modes: `[asvs_v5|asvs_v4]` standard, `[L1|L2|L3]` depth lens (`L2` default), and optional `[scope]`.
 
 ## Custody & Evidence Rules (MANDATORY)
 
 Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md):
-- **External `<state_dir>` & offline safety**: Resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`); write `owasp-asvs-wstg-<scope>.md` and `.json` (slugified `<scope>`, no `/`) strictly under `<state_dir>/artifacts/`. Never issue HTTP requests, port scans, or target script/migration runs (Loopback DAST `127.0.0.1` runs only outside static audits via the standalone Cockpit Web UI).
+- **External `<state_dir>` & offline safety**: Resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`; if `!engine_ready`, call `appsec_ensure_engine` `check_only: false`); write `owasp-asvs-wstg-<scope>.md` and `.json` (slugified `<scope>`, no `/`) strictly under `<state_dir>/artifacts/`. Never issue HTTP requests, port scans, or target script/migration runs (Loopback DAST `127.0.0.1` runs only outside static audits via the standalone Cockpit Web UI).
 - **Redacted secret safety**: Inspect clean `.env.example`/templates directly; route secret discovery through `appsec_scan` (`secret_audit.receipts`) and `appsec_sarif`.
 
 ## Procedure
 
 1. **Choose Review Lens & Run Baseline Scan / Crosswalk**:
-   - Choose a review lens (`L1`, `L2` default, `L3`, `Top 10:2021`, or `API Top 10:2023`) and standard (`asvs_v5` or `asvs_v4`). *(Note: `L1`–`L3` is an audit depth lens; `appsec_scan` / `appsec_gate` accept `standard: "asvs_v5" | "asvs_v4"`, and `appsec_crosswalk` accepts `asvs_version: "asvs_v5" | "asvs_v4"`.)*
-   - Call `appsec_status` (`project: "<repo-root>"`), optionally `appsec_sync_threat_intel` (`preset: "offline"` when offline, or `"canonical"`), then `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`), `appsec_domain_audit` (`project: "<repo-root>"`), and `appsec_crosswalk` (`project: "<repo-root>"`, `asvs_version: "asvs_v5"` — explicitly passed because `appsec_crosswalk` defaults to `asvs_v4`).
+   - Select review lens (`L1`, `L2` default, `L3`, `Top 10:2021`, or `API Top 10:2023`) and standard (`asvs_v5` or `asvs_v4`). *(Note: `L1`–`L3` is an audit depth lens; `appsec_scan` / `appsec_gate` accept `standard`, and `appsec_crosswalk` accepts `asvs_version` / `standard`.)*
+   - Call `appsec_status`, optionally `appsec_sync_threat_intel` (`preset: "offline"` with `bundle`, or `"canonical"`), then `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos), `appsec_domain_audit` (`project: "<repo-root>"`), and `appsec_crosswalk` (`project: "<repo-root>"`, `asvs_version: "asvs_v5"` — explicitly passed because `appsec_crosswalk` defaults to `asvs_v4`).
 2. **Evaluate OWASP Top 10:2021, API Top 10:2023 & ASVS Matrix**:
-   - Load [references/asvs-wstg-matrix.md](references/asvs-wstg-matrix.md) for `A01`–`A10`, `API1`–`API10`, ASVS 4.0 `V1`–`V14`, ASVS 5.0 `V1`–`V17`, WSTG mappings, and `auto_proof_link` reset rules.
+   - Load [references/asvs-wstg-matrix.md](references/asvs-wstg-matrix.md) for `A01`–`A10`, `API1`–`API10`, ASVS 4.0 `V1`–`V14`, ASVS 5.0 `V1`–`V17`, WSTG mappings, `auto_proof_link` reset rules, and the deterministic JSON schema.
    - Whenever the application implements OAuth2, OIDC, JWTs, or SAML SSO (`ASVS5-V9`/`V10`), load [references/oauth2-oidc-sso.md](references/oauth2-oidc-sso.md) and verify PKCE (`S256`), `state`, `nonce`, exact `redirect_uri`, `iss`/`aud`/`alg` pinning, and email-verified linking.
    - Stay inside `owasp-asvs-wstg` for broad matrix coverage; recommend deep-dive skills in Next Steps rather than auto-chaining.
 3. **Evaluate Compliance Crosswalk, SARIF & Verdicts**:
@@ -29,7 +29,7 @@ Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/refer
 
 ## Output Templates (`<state_dir>/artifacts/`)
 
-Write `owasp-asvs-wstg-<scope>.md` and `owasp-asvs-wstg-<scope>.json` (`standard`, `lens`, `controls`, `crosswalk`, `findings`):
+Write `owasp-asvs-wstg-<scope>.md` and `owasp-asvs-wstg-<scope>.json` conforming to the schema in [references/asvs-wstg-matrix.md](references/asvs-wstg-matrix.md):
 
 ```markdown
 # OWASP & ASVS Audit: <Scope>
@@ -54,4 +54,4 @@ Write `owasp-asvs-wstg-<scope>.md` and `owasp-asvs-wstg-<scope>.json` (`standard
 
 ## Final Output
 
-Stop after saving artifacts under `<state_dir>/artifacts/`. Output a concise Context Summary and Next Steps (`variant-rule-author`, `authz-idor-matrix`, or `taint-sink-audit`).
+Stop after saving artifacts under `<state_dir>/artifacts/`. Output a concise Context Summary and Next Steps (`variant-rule-author` primary; `authz-idor-matrix`, `taint-sink-audit` alternatives).

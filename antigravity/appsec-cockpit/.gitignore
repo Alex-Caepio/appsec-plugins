@@ -1,0 +1,8 @@
+target/
+bin/
+.build/
+*.tar.gz
+*.zip
+*.swp
+.DS_Store
+.appsec-audit/

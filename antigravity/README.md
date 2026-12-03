@@ -11,8 +11,8 @@ Native **Google Antigravity** extension bundle for **AppSec Cockpit**, built fro
 ## Anatomy of the Extension
 
 - `plugin.json`: Antigravity manifest (`name`, `displayName`, `version`, `description`, `logo`, `suggestedPrompts`, `author`, `homepage`, `repository`, `disabled`).
-- `mcp_config.json`: Local stdio JSON-RPC 2.0 MCP server (`${PLUGIN_ROOT}/scripts/run-appsec-cockpit mcp`) exposing 15 `appsec_*` model tools (plus UI-only `appsec_ui_findings_page`) and the native **Antigravity MCP App UI** (`ui://appsec-cockpit/cockpit.html`, `text/html;profile=mcp-app`) attached to `appsec_status`, `appsec_scan`, `appsec_domain_audit`, `appsec_redteam`, `appsec_crosswalk`, `appsec_verify_fix`, `appsec_remediate`, `appsec_gate`, and `appsec_portfolio` (`aux_pane` + `global` sidebar entrypoints on `appsec_portfolio`).
-- `hooks.json`: Native Antigravity lifecycle guardrails (`SessionStart` + `PreToolUse` on `run_command`, `read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir`, and file editors) blocking raw secret exfiltration and target-repo state writes while avoiding per-LLM-call `PreInvocation` or no-op hook overhead.
+- `mcp_config.json`: Local stdio JSON-RPC 2.0 MCP server (`${PLUGIN_ROOT}/scripts/run-appsec-cockpit mcp`) exposing 15 `appsec_*` model tools (plus UI-only `appsec_ui_findings_page`) and the native **Antigravity MCP App UI** (`ui://appsec-cockpit/cockpit.html`, `text/html;profile=mcp-app`) attached to all **9 UI-bound tools** (`appsec_status`, `appsec_scan`, `appsec_domain_audit`, `appsec_redteam`, `appsec_crosswalk`, `appsec_verify_fix`, `appsec_remediate`, `appsec_gate`, and `appsec_portfolio`, with `aux_pane` + `global` sidebar entrypoints on `appsec_portfolio`). The UI renders **6 tabs** (`Overview`, `Findings`, `ASVS & Crosswalk`, `Remediation & DSSE`, `Audits & Verify` for domain audits/red-team/fix verification, and `Portfolio`) plus normalized **SARIF 2.1.0 view** (`format: "sarif"`).
+- `hooks.json`: Native Antigravity lifecycle guardrails (`SessionStart` + anchored `PreToolUse` matchers on `^(run_command|send_command_input)$`, `^(read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir)$`, and `^(write_to_file|write_file|replace_file_content|edit_file|multi_replace_file_content|notebook_edit)$`) blocking raw secret exfiltration, direct secret-file writes, and target-repo state writes while avoiding per-LLM-call `PreInvocation` or no-op hook overhead. `scripts/run-appsec-cockpit` enforces `! -L` symlink guards on bundled/source-release/cached binaries and fails closed on `PreToolUse` resolution/digest errors by returning Antigravity deny JSON (`{"decision":"deny","reason":"BLOCKED: ..."}`, exit `0`).
 - `rules/AGENTS.md`: Always-on plain-Markdown policy scoped to AppSec workflows, documenting all 15 MCP tools plus UI-only `appsec_ui_findings_page`, `ui://appsec-cockpit/cockpit.html`, explicit `project` roots (`appsec_ensure_engine` takes `check_only?` only), external `$APPSEC_STATE_DIR` custody, redacted secret handling, ASVS 5.0 standards, and DSSE closure verification.
 - `skills/<skill>/SKILL.md` (with progressive-disclosure `references/`): `11` portable AppSec skills adapted and kept in sync with `plugins/appsec-cockpit/skills/` via `scripts/sync-skills.py`.
 - `agents/<agent>.md`: `11` subagent profiles (`subagent: true`, `mainAgent: false`) enforcing target-repository read-only discipline via prompt policy alongside `pre-write-edit` state custody while allowing external report writing under `$APPSEC_STATE_DIR/artifacts/`.
@@ -36,21 +36,24 @@ Run from the repository root:
 `build-antigravity.sh`:
 - Automatically builds `appsec-cockpit` via `cargo build --release --locked` when a prebuilt binary is not already present or `target/release/appsec-cockpit` is stale against `Cargo.toml`/`Cargo.lock`/`src/` (probing `$CARGO_HOME/bin/cargo` too; pass `--no-build` to require prebuilt binaries, or `--appsec-cockpit-bin` / `--infra-engine-bin` to specify binaries explicitly).
 - Validates ELF/Mach-O/PE host/target architecture headers (even under `--skip-exec-check`), verifies SHA-256 digests (`SHA256SUMS.txt`, known `v0.1.1` `linux-x86_64` release digests, or `--appsec-cockpit-sha256` / `--infra-engine-sha256`), and verifies live binary capabilities (exact `appsec-cockpit --version` match and `infra-engine --help` advertising `appsec`).
-- Validates `antigravity/appsec-cockpit/plugin.json` against `antigravity/marketplace.json`, checks `rules/AGENTS.md`, launcher parity, and `sync-skills.py --check`, writes target-qualified `.zip` archives (plus compatibility `appsec-cockpit-antigravity.zip` on `linux-x86_64` or `--compat-zip`) with reproducible (`FIXED_ZIP_TIME`) timestamps and `0755` executable mode on `bin/*` and `scripts/*`, emits `SHA256SUMS.txt`, and stages `--install` atomically without modifying `~/.gemini/config/config.json`.
+- Validates `antigravity/appsec-cockpit/plugin.json` against `antigravity/marketplace.json`, checks `rules/AGENTS.md`, launcher parity, and `sync-skills.py --check`, writes target-qualified `.zip` archives (plus compatibility `appsec-cockpit-antigravity.zip` on `linux-x86_64` or `--compat-zip`) with `bin/SHA256SUMS.txt` bundled, `.gitignore` excluded, reproducible (`FIXED_ZIP_TIME`) timestamps, and `0755` executable mode on `bin/*` and `scripts/*`, emits `<dist-dir>/SHA256SUMS.txt`, and installs cleanly via atomic staging (`--install`) without modifying `~/.gemini/config/config.json`.
 
 ### Validating & Installing from Marketplace or Release Archive
 
 ```bash
 python3 ./scripts/check-manifests.py
 python3 ./scripts/sync-skills.py --check
-./antigravity/build-antigravity.sh
 
-# Option 1: Install directly from GitHub tree (no local Cargo workspace; auto-downloads verified v0.1.1 linux-x86_64 binaries; on macOS/arm64 use a built release archive or local cargo checkout)
+# Recommended clean local build + atomic install into ~/.gemini/config/plugins/appsec-cockpit/:
+./antigravity/build-antigravity.sh --install --dist-dir ./dist
+
+# Option 1: Install directly from GitHub tree (no local Cargo workspace; auto-downloads verified v0.1.1 linux-x86_64 binaries; on macOS/arm64 use build-antigravity.sh --install or set APPSEC_COCKPIT_BIN/APPSEC_INFRA_ENGINE)
 agy plugin install https://github.com/Alex-Caepio/appsec-plugins/tree/main/antigravity/appsec-cockpit
 
-# Option 2: Extract self-contained Linux x86_64 offline release archive (includes bundled bin/appsec-cockpit & bin/infra-engine)
+# Option 2: Clean install or upgrade from self-contained Linux x86_64 offline release archive (includes bundled bin/appsec-cockpit, bin/infra-engine & bin/SHA256SUMS.txt)
 curl -fsSLO https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/appsec-cockpit-antigravity.zip
 echo "1d2353b964430f1c9265c41be9bbdf51d55238a66a84968127899503eaf41c9e  appsec-cockpit-antigravity.zip" | sha256sum -c -
+rm -rf ~/.gemini/config/plugins/appsec-cockpit
 mkdir -p ~/.gemini/config/plugins/appsec-cockpit
 unzip -q appsec-cockpit-antigravity.zip -d ~/.gemini/config/plugins/appsec-cockpit
 ```

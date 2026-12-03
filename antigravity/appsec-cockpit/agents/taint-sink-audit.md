@@ -13,7 +13,7 @@ Perform source-to-sink dataflow analysis across polyglot runtimes and document v
 
 ## Instructions
 
-1. Read and follow [SKILL.md](../skills/taint-sink-audit/SKILL.md) in read-only target mode (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`, optional `appsec_verify_fix` / `appsec_remediate`).
+1. Read and follow [SKILL.md](../skills/taint-sink-audit/SKILL.md) (relative to plugin root) in read-only target mode (`appsec_status`, `appsec_ensure_engine` if needed, `appsec_scan` with `standard: "asvs_v5"`, optional `appsec_verify_fix` / `appsec_remediate`). If a tool-restricted subagent runtime omits `appsec_*` MCP tools, return local read-only observations and instruct the main session to invoke `appsec_*` tools.
 2. Write `<state_dir>/artifacts/taint-sink-audit-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 3. STOP when finished and output Context Summary + Next Steps.
 

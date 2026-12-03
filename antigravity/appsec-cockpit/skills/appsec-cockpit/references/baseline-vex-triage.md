@@ -1,28 +1,32 @@
-# Baseline Promotion, OpenVEX Authoring & Cross-Scanner Triage
+# Baseline Promotion, OpenVEX / CycloneDX VEX & Cross-Scanner Triage
 
-Use this workflow when establishing clean security baselines, authoring justified VEX statements for unreachable vulnerabilities, or triaging large cross-scanner finding sets.
+Use this workflow when establishing clean security baselines, authoring justified VEX statements for unreachable vulnerabilities, handling false positives without the standalone Web UI, or triaging large cross-scanner finding sets.
 
-## 1. Resolving External State
+## 1. Resolving External State & CI Persistence (`reintroduced`)
 
 1. Call `appsec_status` (`project: "<repo-root>"`) and read the concrete `state_dir` from JSON.
 2. Store all baseline and VEX working files under `<state_dir>/artifacts/` during review (unless the developer explicitly asks to commit a repo VEX/baseline artifact).
+3. **How `reintroduced` works across `state_dir`s**: `reintroduced` regression detection compares current scan results against persisted history in `state_dir` and/or a passed `baseline` SARIF/JSON file (`new_only: true`). Ephemeral CI runners (e.g., `$RUNNER_TEMP` or fresh `/tmp` state dirs) have no prior `state_dir` history unless you either cache/restore `<state_dir>` across CI runs **or** pass a committed/cached `baseline.sarif` (`baseline` + `new_only: true`).
 
-## 2. Promoting a Clean Baseline Snapshot
+## 2. Promoting a Clean Baseline Snapshot & Non-Web-UI Triage
 
-1. Run `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`) and `appsec_domain_audit` (`project: "<repo-root>"`) to confirm current posture.
+1. Run `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos) and `appsec_domain_audit` (`project: "<repo-root>"`) to confirm current posture.
 2. Triage all `Critical`, `High`, KEV-listed, and `reintroduced` findings first—never sweep unresolved blockers into a baseline silently.
 3. Export a provenance-pinned baseline SARIF into `<state_dir>/artifacts/baseline.sarif` via `appsec_sarif`:
    - Pass `out: "<state_dir>/artifacts/baseline.sarif"`.
+   - Inspect the baseline's rule/finding summary before relying on it so accepted `Medium`/`Low` items are explicitly documented.
 4. Subsequent differential PR reviews and policy gates pass:
-   - `baseline: "<state_dir>/artifacts/baseline.sarif"`
-   - `new_only: true`
+   - `baseline: "<state_dir>/artifacts/baseline.sarif"` and `new_only: true`
    - Any finding matching the baseline disappears from net-new blockers, while any **newly introduced** or **`reintroduced`** finding fails `appsec_gate`.
+5. **Headless / non-Web-UI per-finding triage** (when `APPSEC_INFRA_SOURCE` is unset):
+   - **CVEs / SCA findings**: Author an OpenVEX or CycloneDX VEX `not_affected` document (below) and pass `vex` + `ignore_vex_not_affected: true` to `appsec_scan`, `appsec_sarif`, or `appsec_gate`.
+   - **SAST / IaC / Secret false positives or reviewed exceptions**: Record each human-verified decision (finding ID, `file:line`, justification, reviewer) in `<state_dir>/artifacts/triage-decisions.md`, promote the clean snapshot to `baseline.sarif` (`--baseline` + `--new-only`), and combine with `min_severity` / `fail_on` rather than mutating SQLite or auto-approving `suppression`/`accepted_risk`.
 
 ## 3. Authoring Justified OpenVEX / CycloneDX VEX (`not_affected`)
 
 Never mark a CVE or finding `not_affected` without verified reachability/mitigation evidence and human review.
 
-### Valid OpenVEX `not_affected` Justifications
+### Valid `not_affected` Justifications
 - `component_not_present`: Package/binary listed only in unused template/optional extras and absent from built artifact/lockfile.
 - `vulnerable_code_not_present`: Vulnerable module/feature compiled out (e.g., disabled Cargo feature flag, OS-specific file excluded).
 - `vulnerable_code_not_in_execute_path`: Dependency is present (e.g., dev/test dependency or unimported subpackage), verified via import/call-graph check (`Production vs Test/Fixture` + zero call sites).
@@ -48,9 +52,29 @@ Never mark a CVE or finding `not_affected` without verified reachability/mitigat
   ]
 }
 ```
-Pass `vex: "<state_dir>/artifacts/triage.openvex.json"` and `ignore_vex_not_affected: true` to `appsec_scan`, `appsec_sarif`, or `appsec_gate`.
 
-**Four-Eyes Governance**: Never auto-approve `suppression`, `accepted_risk`, or VEX waivers autonomously; present the draft and evidence for explicit human security-reviewer sign-off (or via Cockpit Web UI `appsec_cockpit_url`).
+### Minimal CycloneDX VEX JSON Template (`<state_dir>/artifacts/triage.cdx-vex.json`)
+```json
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "vulnerabilities": [
+    {
+      "id": "CVE-YYYY-NNNNN",
+      "analysis": {
+        "state": "not_affected",
+        "justification": "code_not_reachable",
+        "detail": "Verified zero imports/calls to <symbol> across production sources."
+      },
+      "affects": [{ "ref": "pkg:<ecosystem>/<name>@<version>" }]
+    }
+  ]
+}
+```
+Pass `vex: "<state_dir>/artifacts/triage.openvex.json"` (or `.cdx-vex.json`) and `ignore_vex_not_affected: true` to `appsec_scan`, `appsec_sarif`, or `appsec_gate`.
+
+**Four-Eyes Governance**: Never auto-approve `suppression`, `accepted_risk`, or VEX waivers autonomously; present the draft and evidence for explicit human security-reviewer sign-off (or via Cockpit Web UI `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set).
 
 ## 4. Bulk Cross-Scanner Deduplication & Prioritization
 

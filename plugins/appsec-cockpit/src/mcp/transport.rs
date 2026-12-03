@@ -105,9 +105,18 @@ fn percent_decode(raw: &str) -> String {
 }
 
 fn normalize_file_uri_str(uri: &str, windows_style: bool) -> Option<String> {
-    let rest = uri
-        .strip_prefix("file://localhost")
-        .or_else(|| uri.strip_prefix("file://"))?;
+    if uri.len() <= 7 || !uri[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let after_scheme = &uri[7..];
+    let rest = if after_scheme.len() >= 9
+        && after_scheme[..9].eq_ignore_ascii_case("localhost")
+        && after_scheme.as_bytes().get(9) == Some(&b'/')
+    {
+        &after_scheme[9..]
+    } else {
+        after_scheme
+    };
     if !rest.starts_with('/') {
         return None;
     }
@@ -341,6 +350,88 @@ fn summarize_tool_payload(tool_name: &str, payload: &Value, note: Option<&str>) 
     )
 }
 
+fn shrink_json_value_for_budget(val: &mut Value, max_bytes: usize) {
+    if serde_json::to_vec(val).is_ok_and(|v| v.len() <= max_bytes) {
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.insert("truncated".to_string(), Value::Bool(true));
+
+    for _round in 0..24 {
+        if serde_json::to_vec(obj).is_ok_and(|v| v.len() <= max_bytes) {
+            return;
+        }
+        let mut shrank_any = false;
+        for key in [
+            "findings", "checks", "probes", "results", "projects", "items",
+        ] {
+            if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut)
+                && !arr.is_empty()
+            {
+                let next_len = (arr.len() / 2).min(arr.len() - 1);
+                arr.truncate(next_len);
+                shrank_any = true;
+            }
+        }
+        if let Some(runs) = obj.get_mut("runs").and_then(Value::as_array_mut) {
+            for run in runs {
+                if let Some(res) = run.get_mut("results").and_then(Value::as_array_mut)
+                    && !res.is_empty()
+                {
+                    let next_len = (res.len() / 2).min(res.len() - 1);
+                    res.truncate(next_len);
+                    shrank_any = true;
+                }
+            }
+        }
+        if let Some(receipts) = obj
+            .get_mut("secret_audit")
+            .and_then(Value::as_object_mut)
+            .and_then(|sa| sa.get_mut("receipts"))
+            .and_then(Value::as_array_mut)
+            && !receipts.is_empty()
+        {
+            let next_len = (receipts.len() / 2).min(receipts.len() - 1);
+            receipts.truncate(next_len);
+            shrank_any = true;
+        }
+        if !shrank_any {
+            break;
+        }
+    }
+
+    if serde_json::to_vec(obj).is_ok_and(|v| v.len() <= max_bytes) {
+        return;
+    }
+
+    // Last-resort cap when oversized non-array strings/blobs exceed `MAX_CALL_TOOL_RESULT_BYTES`.
+    let mut minimal = Map::new();
+    for key in [
+        "ok",
+        "blocked",
+        "exit_code",
+        "project",
+        "state_dir",
+        "version",
+        "$schema",
+        "findings_count",
+        "total_findings",
+        "projects_total",
+    ] {
+        if let Some(v) = obj.get(key) {
+            let small_ok = v.as_str().is_none_or(|s| s.len() <= 1024);
+            if small_ok {
+                minimal.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    minimal.insert("truncated".to_string(), Value::Bool(true));
+    minimal.insert("payload_trimmed".to_string(), Value::Bool(true));
+    *obj = minimal;
+}
+
 fn build_tool_result(tool_name: &str, payload: Value, note: Option<String>) -> Value {
     let compact = serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
     let is_sarif = payload.get("version").and_then(Value::as_str) == Some("2.1.0")
@@ -364,6 +455,18 @@ fn build_tool_result(tool_name: &str, payload: Value, note: Option<String>) -> V
         let budget = MAX_COMPACT_CONTENT_BYTES.min(8 * 1024);
         let clipped = truncate_utf8_with_suffix(&summary, budget, "\n... [summary clipped]");
         result["content"] = json!([{ "type": "text", "text": clipped }]);
+
+        if serde_json::to_vec(&result).is_ok_and(|v| v.len() > MAX_CALL_TOOL_RESULT_BYTES) {
+            let envelope_bytes = serde_json::to_vec(&json!({
+                "content": result["content"],
+                "structuredContent": {},
+                "isError": false
+            }))
+            .map(|v| v.len())
+            .unwrap_or(budget + 128);
+            let sc_budget = MAX_CALL_TOOL_RESULT_BYTES.saturating_sub(envelope_bytes + 64);
+            shrink_json_value_for_budget(&mut result["structuredContent"], sc_budget);
+        }
     }
     result
 }
@@ -395,7 +498,8 @@ pub fn serve<R: BufRead, W: Write + Send>(
     outgoing: W,
 ) -> Result<(), String> {
     let writer = Mutex::new(outgoing);
-    let negotiated_root: RwLock<Option<PathBuf>> = RwLock::new(default_root.map(Path::to_path_buf));
+    let initial_roots: Vec<PathBuf> = default_root.into_iter().map(Path::to_path_buf).collect();
+    let negotiated_roots: RwLock<Vec<PathBuf>> = RwLock::new(initial_roots);
     let active_calls: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
 
     let mut initialized = false;
@@ -474,16 +578,19 @@ pub fn serve<R: BufRead, W: Write + Send>(
                 if pending_roots_ids.remove(&key)
                     && let Some(roots) = msg.pointer("/result/roots").and_then(Value::as_array)
                 {
+                    let mut parsed_roots: Vec<PathBuf> = Vec::new();
                     for entry in roots {
                         if let Some(uri) = entry.get("uri").and_then(Value::as_str)
                             && let Some(parsed) = parse_file_uri(uri)
+                            && !parsed_roots.contains(&parsed)
                         {
-                            *negotiated_root
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
-                            break;
+                            parsed_roots.push(parsed);
                         }
                     }
+                    // Replace stale roots even when `roots` is empty (`roots: []`).
+                    *negotiated_roots
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = parsed_roots;
                 }
                 continue;
             }
@@ -555,7 +662,18 @@ pub fn serve<R: BufRead, W: Write + Send>(
                 continue;
             };
 
-            let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+            let params = match obj.get("params") {
+                None => json!({}),
+                Some(Value::Null)
+                    if matches!(
+                        method,
+                        "initialize" | "ping" | "tools/list" | "resources/list"
+                    ) =>
+                {
+                    json!({})
+                }
+                Some(other) => other.clone(),
+            };
             if !params.is_object() {
                 send_json_locked(
                     &writer,
@@ -576,16 +694,29 @@ pub fn serve<R: BufRead, W: Write + Send>(
                     if params.pointer("/capabilities/roots").is_some() {
                         client_supports_roots = true;
                     }
-                    if let Some(root_uri) = params
-                        .pointer("/rootUri")
-                        .or_else(|| params.pointer("/workspaceFolders/0/uri"))
-                        .or_else(|| params.pointer("/roots/0/uri"))
-                        .and_then(Value::as_str)
+                    let mut init_roots: Vec<PathBuf> = Vec::new();
+                    for list_ptr in ["/workspaceFolders", "/roots"] {
+                        if let Some(arr) = params.pointer(list_ptr).and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(uri) = item.get("uri").and_then(Value::as_str)
+                                    && let Some(parsed) = parse_file_uri(uri)
+                                    && !init_roots.contains(&parsed)
+                                {
+                                    init_roots.push(parsed);
+                                }
+                            }
+                        }
+                    }
+                    if init_roots.is_empty()
+                        && let Some(root_uri) = params.pointer("/rootUri").and_then(Value::as_str)
                         && let Some(parsed) = parse_file_uri(root_uri)
                     {
-                        *negotiated_root
+                        init_roots.push(parsed);
+                    }
+                    if !init_roots.is_empty() {
+                        *negotiated_roots
                             .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = init_roots;
                     }
                     initialized = true;
                     let resp = json!({
@@ -683,10 +814,10 @@ pub fn serve<R: BufRead, W: Write + Send>(
                         )?;
                         continue;
                     }
-                    let args = params
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    let mut args = match params.get("arguments") {
+                        None | Some(Value::Null) => Value::Object(Map::new()),
+                        Some(other) => other.clone(),
+                    };
                     if !args.is_object() {
                         send_json_locked(
                             &writer,
@@ -722,10 +853,28 @@ pub fn serve<R: BufRead, W: Write + Send>(
                         .pointer("/_meta/progressToken")
                         .filter(|v| v.is_string() || v.is_number())
                         .cloned();
-                    let root_snapshot = negotiated_root
+                    let roots_snapshot = negotiated_roots
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
+                    let root_snapshot = roots_snapshot.first().cloned();
+                    if tool_name == "appsec_portfolio"
+                        && roots_snapshot.len() > 1
+                        && let Some(obj) = args.as_object_mut()
+                        && !obj.contains_key("projects")
+                        && !obj.contains_key("project")
+                        && !obj.contains_key("state_dir")
+                    {
+                        obj.insert(
+                            "projects".to_string(),
+                            Value::Array(
+                                roots_snapshot
+                                    .iter()
+                                    .map(|p| Value::String(p.display().to_string()))
+                                    .collect(),
+                            ),
+                        );
+                    }
                     let timeout = tool_timeout_for(&args);
                     let tool_name_owned = tool_name.to_string();
                     let writer_ref = &writer;
@@ -940,5 +1089,161 @@ mod tests {
             resps[2]["result"]["structuredContent"]["project"],
             json!(expected_proj)
         );
+    }
+
+    #[test]
+    fn structured_content_enforces_max_call_tool_result_bytes() {
+        let huge_findings: Vec<Value> = (0..1800)
+            .map(|i| {
+                json!({
+                    "id": format!("f-{i}"),
+                    "rule_id": "rule.huge",
+                    "severity": "high",
+                    "message": "m".repeat(700)
+                })
+            })
+            .collect();
+        let res = build_tool_result(
+            "appsec_scan",
+            json!({
+                "ok": true,
+                "project": "/tmp/repo",
+                "findings_count": 1800,
+                "findings": huge_findings
+            }),
+            None,
+        );
+        let serialized = serde_json::to_vec(&res).unwrap();
+        assert!(
+            serialized.len() <= MAX_CALL_TOOL_RESULT_BYTES,
+            "CallToolResult exceeded cap: {}",
+            serialized.len()
+        );
+        assert_eq!(res["structuredContent"]["truncated"], true);
+
+        // Giant scalar non-array payload inside structuredContent still stays within cap.
+        let giant_scalar = build_tool_result(
+            "appsec_ci_init",
+            json!({
+                "ok": true,
+                "project": "/tmp/repo",
+                "giant_blob": "Z".repeat(MAX_CALL_TOOL_RESULT_BYTES + 4096)
+            }),
+            None,
+        );
+        assert!(serde_json::to_vec(&giant_scalar).unwrap().len() <= MAX_CALL_TOOL_RESULT_BYTES);
+        assert_eq!(giant_scalar["structuredContent"]["truncated"], true);
+    }
+
+    #[test]
+    fn params_null_normalized_and_empty_roots_clears_stale_root() {
+        let tmp = TempDir::new().unwrap();
+        let repo1 = tmp.path().join("repo1");
+        let repo2 = tmp.path().join("repo2");
+        fs::create_dir_all(&repo1).unwrap();
+        fs::create_dir_all(&repo2).unwrap();
+        let uri1 = format!("file://{}", repo1.display());
+        let uri2 = format!("file://{}", repo2.display());
+
+        let mut input = String::new();
+        // Param-free methods accept `"params": null` seamlessly.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":null}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(&json!({"jsonrpc":"2.0","id":2,"method":"ping","params":null}).to_string());
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":null}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":4,"method":"resources/list","params":null}).to_string(),
+        );
+        input.push('\n');
+        // `tools/call` with `"params": null` still fails with -32602.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":null}).to_string(),
+        );
+        input.push('\n');
+
+        let mut out = Vec::new();
+        serve(None, Cursor::new(input.into_bytes()), &mut out).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        assert!(resps[0].get("result").is_some());
+        assert_eq!(resps[1]["result"], json!({}));
+        assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(resps[3]["result"]["resources"].as_array().unwrap().len(), 1);
+        assert_eq!(resps[4]["error"]["code"], -32602);
+
+        // `notifications/roots/list_changed` followed by `roots: [uri1, uri2]` and then `roots: []` clears stale root.
+        let mut r_in = String::new();
+        r_in.push_str(
+            &json!({"jsonrpc":"2.0","id":10,"method":"initialize","params":{"capabilities":{"roots":{"listChanged":true}}}}).to_string(),
+        );
+        r_in.push('\n');
+        r_in.push_str(
+            &json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}).to_string(),
+        );
+        r_in.push('\n');
+        r_in.push_str(
+            &json!({"jsonrpc":"2.0","id":"appsec-roots-1","result":{"roots":[{"uri":uri1},{"uri":uri2}]}})
+                .to_string(),
+        );
+        r_in.push('\n');
+        r_in.push_str(
+            &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"appsec_status","arguments":{}}}).to_string(),
+        );
+        r_in.push('\n');
+        r_in.push_str(
+            &json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}).to_string(),
+        );
+        r_in.push('\n');
+        r_in.push_str(
+            &json!({"jsonrpc":"2.0","id":"appsec-roots-2","result":{"roots":[]}}).to_string(),
+        );
+        r_in.push('\n');
+        r_in.push_str(
+            &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"appsec_status","arguments":{}}}).to_string(),
+        );
+        r_in.push('\n');
+
+        let mut r_out = Vec::new();
+        serve(None, Cursor::new(r_in.into_bytes()), &mut r_out).unwrap();
+        let r_resps: Vec<Value> = String::from_utf8(r_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(r_resps.len(), 5);
+        let r_roots1 = r_resps
+            .iter()
+            .find(|r| r["id"] == "appsec-roots-1")
+            .expect("missing appsec-roots-1");
+        assert_eq!(r_roots1["method"], "roots/list");
+        let r_11 = r_resps
+            .iter()
+            .find(|r| r["id"] == 11)
+            .expect("missing response 11");
+        let expected_repo1 = fs::canonicalize(&repo1).unwrap();
+        assert_eq!(
+            r_11["result"]["structuredContent"]["project"],
+            json!(expected_repo1)
+        );
+        let r_roots2 = r_resps
+            .iter()
+            .find(|r| r["id"] == "appsec-roots-2")
+            .expect("missing appsec-roots-2");
+        assert_eq!(r_roots2["method"], "roots/list");
+        let r_12 = r_resps
+            .iter()
+            .find(|r| r["id"] == 12)
+            .expect("missing response 12");
+        assert!(r_12["result"]["structuredContent"]["project"].is_null());
     }
 }

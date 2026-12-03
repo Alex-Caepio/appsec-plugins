@@ -13,7 +13,7 @@ Turn a confirmed root-cause security flaw into a scoped custom detection rule, p
 
 ## Instructions
 
-1. Read and follow [SKILL.md](../skills/variant-rule-author/SKILL.md) (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`, optional `appsec_sarif` or `appsec_verify_fix`).
+1. Read and follow [SKILL.md](../skills/variant-rule-author/SKILL.md) (relative to plugin root) (`appsec_status`, `appsec_ensure_engine` if needed, `appsec_scan` with `standard: "asvs_v5"`, optional `appsec_sarif` or `appsec_verify_fix`). If a tool-restricted subagent runtime omits `appsec_*` MCP tools, return local read-only observations and instruct the main session to invoke `appsec_*` tools.
 2. Validate custom YAML rules against positive/negative fixtures and sweep `<repo-root>` read-only (via local Semgrep CLI or pattern search).
 3. Write rules (`variant-rule-<id>.yaml`), fixtures (`variant-rule-<id>-test.<ext>`), and reports (`variant-rule-author-<id>.md`) solely under `<state_dir>/artifacts/` (slugified `<id>`).
 4. STOP when finished and output Context Summary + Next Steps.
@@ -24,8 +24,11 @@ Turn a confirmed root-cause security flaw into a scoped custom detection rule, p
 [2-3 sentences: rule ID/CWE distilled, positive/negative fixture status, confirmed variants vs safe sites, and `<state_dir>/artifacts/` paths.]
 
 ### Next Steps
-- Review the generalized pattern in `<state_dir>/artifacts/` before team adoption.
-- Run `pr-security-review` or `appsec_verify_fix` after developer-approved remediation patches are applied.
+
+**Next by flow:** `pr-security-review` — Review branch diffs and verify closure with `appsec_verify_fix` after developer-approved patches.
+
+**Alternatives:**
+- `taint-sink-audit` — Trace full source-to-sink dataflows around newly discovered variants.
 
 ## Constraints
 - ONLY execute the `variant-rule-author` skill

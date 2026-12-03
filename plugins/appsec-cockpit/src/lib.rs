@@ -36,6 +36,9 @@ fn require_flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<
             "Missing value after `{flag}` (found option `{val}`)."
         ));
     }
+    if val.trim().is_empty() {
+        return Err(format!("Missing value after `{flag}`."));
+    }
     Ok(val)
 }
 
@@ -75,9 +78,15 @@ fn cmd_ensure_engine(args: &[String]) -> Result<i32, String> {
             val["source"].as_str().unwrap_or("unknown")
         );
     } else {
+        let spec = engine::target_release_spec(env::consts::OS, env::consts::ARCH);
+        let expected_sha = spec.and_then(|s| s.archive_sha256).unwrap_or("unpublished");
+        let expected_url = engine::default_release_url(env::consts::OS, env::consts::ARCH);
         eprintln!(
-            "infra-engine missing locally (expected SHA-256: {}, offline={}).",
-            engine::INFRA_ENGINE_SHA256,
+            "infra-engine missing locally (target={}-{}, expected SHA-256: {}, url={}, offline={}).",
+            env::consts::OS,
+            env::consts::ARCH,
+            expected_sha,
+            expected_url,
             val["offline"].as_bool().unwrap_or(false)
         );
     }
@@ -98,14 +107,21 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
             json_out = true;
         } else if arg == "--project" || arg == "--root" {
             project = Some(require_flag_value(args, &mut i, arg)?);
-        } else if let Some(val) = arg
+        } else if let Some((flag, val)) = arg
             .strip_prefix("--project=")
-            .or_else(|| arg.strip_prefix("--root="))
+            .map(|v| ("--project", v))
+            .or_else(|| arg.strip_prefix("--root=").map(|v| ("--root", v)))
         {
+            if val.trim().is_empty() {
+                return Err(format!("Missing value after `{flag}=`."));
+            }
             project = Some(val.to_string());
         } else if arg == "--state-dir" {
             state_dir = Some(require_flag_value(args, &mut i, arg)?);
         } else if let Some(val) = arg.strip_prefix("--state-dir=") {
+            if val.trim().is_empty() {
+                return Err("Missing value after `--state-dir=`.".to_string());
+            }
             state_dir = Some(val.to_string());
         } else {
             return Err(format!("Unknown option `{arg}`."));
@@ -266,6 +282,9 @@ fn first_positional_subcommand(args: &[String]) -> Option<&str> {
                 | "--source"
                 | "--host"
                 | "--port"
+                | "-p"
+                | "--bind"
+                | "--timeout"
                 | "--pid-file"
                 | "--log-file"
         ) {
@@ -355,5 +374,83 @@ pub fn dispatch(args: &[String]) -> Result<i32, String> {
         other => Err(format!(
             "Unknown subcommand `{other}`. Run `appsec-cockpit --help`."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(vals: &[&str]) -> Vec<String> {
+        vals.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn require_flag_value_rejects_missing_option_or_blank() {
+        let mut idx = 0;
+        let args_ok = s(&["--project", "/tmp/repo"]);
+        assert_eq!(
+            require_flag_value(&args_ok, &mut idx, "--project").unwrap(),
+            "/tmp/repo"
+        );
+        assert_eq!(idx, 1);
+
+        let mut idx_opt = 0;
+        let args_opt = s(&["--project", "--json"]);
+        assert!(require_flag_value(&args_opt, &mut idx_opt, "--project").is_err());
+
+        let mut idx_blank = 0;
+        let args_blank = s(&["--project", "   "]);
+        assert!(require_flag_value(&args_blank, &mut idx_blank, "--project").is_err());
+
+        let mut idx_end = 0;
+        let args_end = s(&["--project"]);
+        assert!(require_flag_value(&args_end, &mut idx_end, "--project").is_err());
+    }
+
+    #[test]
+    fn status_and_cli_collect_reject_empty_equals_values() {
+        assert!(cmd_status(&s(&["--project="])).is_err());
+        assert!(cmd_status(&s(&["--root=   "])).is_err());
+        assert!(cmd_status(&s(&["--state-dir="])).is_err());
+        assert_eq!(cmd_status(&s(&["--help"])).unwrap(), 0);
+
+        assert!(collect_cli_flag_values(&s(&["--root="]), &["--project", "--root"]).is_err());
+        assert_eq!(
+            collect_cli_flag_values(
+                &s(&["--root", "/tmp/a", "--project=/tmp/b", "--", "--root", ""]),
+                &["--project", "--root"]
+            )
+            .unwrap(),
+            vec!["/tmp/a".to_string(), "/tmp/b".to_string()]
+        );
+    }
+
+    #[test]
+    fn first_positional_subcommand_skips_short_and_long_value_flags() {
+        let args = s(&[
+            "-p",
+            "8080",
+            "--bind",
+            "127.0.0.1",
+            "--timeout",
+            "30",
+            "--json",
+            "status",
+        ]);
+        assert_eq!(first_positional_subcommand(&args), Some("status"));
+
+        let dd = s(&["--project", "/tmp/x", "--", "stop"]);
+        assert_eq!(first_positional_subcommand(&dd), Some("stop"));
+    }
+
+    #[test]
+    fn dispatch_handles_version_help_and_unknown_subcommand() {
+        assert_eq!(dispatch(&[]).unwrap(), 0);
+        assert_eq!(dispatch(&s(&["--help"])).unwrap(), 0);
+        assert_eq!(dispatch(&s(&["--version"])).unwrap(), 0);
+        assert_eq!(dispatch(&s(&["ensure-engine", "--help"])).unwrap(), 0);
+        assert!(dispatch(&s(&["ensure-engine", "--bogus"])).is_err());
+        assert!(dispatch(&s(&["unknown-cmd"])).is_err());
     }
 }

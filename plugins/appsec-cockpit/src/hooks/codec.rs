@@ -6,8 +6,6 @@ use crate::engine::state::canonical_or_missing_with_env;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -258,6 +256,7 @@ pub fn is_shell_tool(name: &str) -> bool {
             | "shell"
             | "terminal"
             | "run_command"
+            | "send_command_input"
             | "exec_command"
             | "command"
             | "shell_command"
@@ -314,43 +313,13 @@ pub fn is_subagent_tool(name: &str) -> bool {
 }
 
 fn probe_live_cockpit_url(state_dir: &Path) -> Option<String> {
-    let server_json = state_dir.join("server.json");
-    let raw = fs::read_to_string(&server_json).ok()?;
-    let info: Value = serde_json::from_str(&raw).ok()?;
-    let pid_file = state_dir.join("cockpit.pid");
-    if let Ok(pid_raw) = fs::read_to_string(&pid_file) {
-        let pid = pid_raw.trim().parse::<u32>().ok()?;
-        if !engine::is_pid_alive(pid) {
-            return None;
-        }
-    } else if let Some(raw_pid) = info.get("pid").and_then(Value::as_u64) {
-        let pid = u32::try_from(raw_pid).ok()?;
-        if !engine::is_pid_alive(pid) {
-            return None;
-        }
-    }
-    let raw_port = info.get("port").and_then(Value::as_u64)?;
-    let port = u16::try_from(raw_port).ok().filter(|&p| p > 0)?;
-    let instance = info.get("instance").and_then(Value::as_str)?;
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
-
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let req =
-        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut resp = Vec::new();
-    stream.take(32 * 1024).read_to_end(&mut resp).ok()?;
-    let sep = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let body: Value = serde_json::from_slice(&resp[sep + 4..]).ok()?;
-    if body.get("ok") == Some(&json!(true))
-        && body.get("instance").and_then(Value::as_str) == Some(instance)
-    {
-        Some(format!("http://127.0.0.1:{port}/"))
-    } else {
-        None
-    }
+    engine::probe_cockpit_health(
+        state_dir,
+        true,
+        Duration::from_millis(150),
+        Duration::from_millis(250),
+    )
+    .map(|health| health.url)
 }
 
 pub fn build_boundary_context(

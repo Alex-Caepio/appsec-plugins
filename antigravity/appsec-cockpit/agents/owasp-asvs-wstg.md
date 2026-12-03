@@ -13,7 +13,7 @@ Evaluate target code, routes, OAuth2/OIDC flows, configs, and dependencies again
 
 ## Instructions
 
-1. Read and follow [SKILL.md](../skills/owasp-asvs-wstg/SKILL.md) (`appsec_status`, `appsec_scan`, `appsec_domain_audit`, `appsec_crosswalk` with explicit `asvs_version: "asvs_v5"` or `"asvs_v4"`, optional `appsec_sarif` / `appsec_sync_threat_intel`).
+1. Read and follow [SKILL.md](../skills/owasp-asvs-wstg/SKILL.md) (relative to plugin root) (`appsec_status`, `appsec_ensure_engine` if needed, `appsec_scan`, `appsec_domain_audit`, `appsec_crosswalk` with explicit `asvs_version: "asvs_v5"` or `"asvs_v4"`, optional `appsec_sarif` / `appsec_sync_threat_intel`). If a tool-restricted subagent runtime omits `appsec_*` MCP tools, return local read-only observations and instruct the main session to invoke `appsec_*` tools.
 2. Never hit the target application over HTTP or write inside `<target>`; keep secret handling redacted via `secret_audit.receipts`.
 3. Write Markdown and JSON artifacts (`owasp-asvs-wstg-<scope>.{md,json}`, slugified `<scope>`) strictly under `<state_dir>/artifacts/` using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 4. STOP when finished and output Context Summary + Next Steps.
