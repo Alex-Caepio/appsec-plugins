@@ -1,11 +1,11 @@
 ---
 name: authz-idor-matrix
-description: Audit broken access control, missing auth middleware, IDOR/BOLA, privilege escalation, and multi-tenant isolation into external $APPSEC_STATE_DIR.
-argument-hint: "\"<routes, controllers, or scope>\""
+description: Audit broken access control, missing auth middleware, IDOR/BOLA, privilege escalation, tenant isolation, and API schema-vs-router gaps into external state_dir.
+argument-hint: "[routes, controllers, schemas, or scope]"
 ---
 
-Run the read-only `authz-idor-matrix` workflow for `$ARGUMENTS` using the `authz-idor-matrix` agent/skill.
+Run the read-only `authz-idor-matrix` workflow for `$ARGUMENTS` using the `authz-idor-matrix` skill/subagent.
 
-- Pass explicit `project: "<repo-root>"` to `appsec_status` and `appsec_scan` (`standard: "asvs_v5"`).
-- Enumerate endpoints/resolvers/jobs, verify server-side authn/RBAC/object ownership, and write `authz-idor-matrix-<scope>.md` solely inside external `$APPSEC_STATE_DIR`.
+- Pass explicit `project: "<repo-root>"` to `appsec_status` (to resolve `state_dir`) and `appsec_scan` (`standard: "asvs_v5"`).
+- Enumerate routes/resolvers/RPCs/jobs, diff OpenAPI/GraphQL/gRPC schemas (`API3`/`API9`) where present, verify server-side authn/RBAC/object ownership, and write `<state_dir>/artifacts/authz-idor-matrix-<scope>.md` (never inside `<target>`).
 - Stop after saving the matrix and output a Context Summary + Next Steps (`taint-sink-audit`, `business-logic-race`, or `variant-rule-author`).

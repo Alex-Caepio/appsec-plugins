@@ -1,0 +1,62 @@
+# Baseline Promotion, OpenVEX Authoring & Cross-Scanner Triage
+
+Use this workflow when establishing clean security baselines, authoring justified VEX statements for unreachable vulnerabilities, or triaging large cross-scanner finding sets.
+
+## 1. Resolving External State
+
+1. Call `appsec_status` (`project: "<repo-root>"`) and read the concrete `state_dir` from JSON.
+2. Store all baseline and VEX working files under `<state_dir>/artifacts/` during review (unless the developer explicitly asks to commit a repo VEX/baseline artifact).
+
+## 2. Promoting a Clean Baseline Snapshot
+
+1. Run `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`) and `appsec_domain_audit` (`project: "<repo-root>"`) to confirm current posture.
+2. Triage all `Critical`, `High`, KEV-listed, and `reintroduced` findings first—never sweep unresolved blockers into a baseline silently.
+3. Export a provenance-pinned baseline SARIF into `<state_dir>/artifacts/baseline.sarif` via `appsec_sarif`:
+   - Pass `out: "<state_dir>/artifacts/baseline.sarif"`.
+4. Subsequent differential PR reviews and policy gates pass:
+   - `baseline: "<state_dir>/artifacts/baseline.sarif"`
+   - `new_only: true`
+   - Any finding matching the baseline disappears from net-new blockers, while any **newly introduced** or **`reintroduced`** finding fails `appsec_gate`.
+
+## 3. Authoring Justified OpenVEX / CycloneDX VEX (`not_affected`)
+
+Never mark a CVE or finding `not_affected` without verified reachability/mitigation evidence and human review.
+
+### Valid OpenVEX `not_affected` Justifications
+- `component_not_present`: Package/binary listed only in unused template/optional extras and absent from built artifact/lockfile.
+- `vulnerable_code_not_present`: Vulnerable module/feature compiled out (e.g., disabled Cargo feature flag, OS-specific file excluded).
+- `vulnerable_code_not_in_execute_path`: Dependency is present (e.g., dev/test dependency or unimported subpackage), verified via import/call-graph check (`Production vs Test/Fixture` + zero call sites).
+- `vulnerable_code_cannot_be_controlled_by_adversary`: Vulnerable function receives only hardcoded compile-time constants; cite exact `file:line` call sites.
+- `inline_mitigations_already_exist`: Upstream guard completely neutralizes the vulnerable code path (cite exact `file:line` validation/sandbox).
+
+### Minimal OpenVEX JSON Template (`<state_dir>/artifacts/triage.openvex.json`)
+```json
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://local.appsec-cockpit/vex/<project-slug>-<date>",
+  "author": "appsec-triage-draft-requires-human-signoff",
+  "timestamp": "<ISO-8601 UTC>",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": { "name": "CVE-YYYY-NNNNN" },
+      "products": [{ "@id": "pkg:<ecosystem>/<name>@<version>" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Verified zero imports/calls to <symbol> across production sources (only dev/test manifest)."
+    }
+  ]
+}
+```
+Pass `vex: "<state_dir>/artifacts/triage.openvex.json"` and `ignore_vex_not_affected: true` to `appsec_scan`, `appsec_sarif`, or `appsec_gate`.
+
+**Four-Eyes Governance**: Never auto-approve `suppression`, `accepted_risk`, or VEX waivers autonomously; present the draft and evidence for explicit human security-reviewer sign-off (or via Cockpit Web UI `appsec_cockpit_url`).
+
+## 4. Bulk Cross-Scanner Deduplication & Prioritization
+
+1. Deduplicate findings across SAST (`appsec_scan`), AI/IaC (`appsec_domain_audit`), and external presets by canonical `(file, start_line, normalized_cwe)` or persisted `canonical_key`/`digest`.
+2. Rank remediation queue strictly in this order:
+   - **Tier 1 (Immediate)**: CISA KEV (`kev: true`), active `reintroduced` regressions, exposed production secrets (`git_tracked: true`), or `Critical` confirmed authz/RCE/SQLi.
+   - **Tier 2 (Urgent / SLA)**: `fail_on_sla_breach` items, `EPSS >= 0.5` reachable CVEs, or `High` confirmed findings.
+   - **Tier 3 (Scheduled)**: `Medium` findings, non-reachable CVEs with upgrades available, denied SPDX licenses.
+   - **Tier 4 (Informational / Suppress Candidate)**: Test-only/fixture hits (verify exclusion before VEX/baseline).
