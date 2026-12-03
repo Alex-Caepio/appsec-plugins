@@ -27,71 +27,35 @@
     ],
     "PreToolUse": [
       {
+        "matcher": "Bash|exec_command|shell",
         "hooks": [
           {
             "type": "command",
             "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-bash",
             "timeout": 10,
             "statusMessage": "Checking AppSec shell custody and secret boundaries"
-          },
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep|Glob",
+        "hooks": [
           {
             "type": "command",
             "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-read-edit",
             "timeout": 10,
             "statusMessage": "Checking AppSec secret-read guardrails"
-          },
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|apply_patch",
+        "hooks": [
           {
             "type": "command",
             "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-write-edit",
             "timeout": 10,
             "statusMessage": "Checking external $APPSEC_STATE_DIR write custody"
-          },
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex pre-subagent",
-            "timeout": 10,
-            "statusMessage": "Checking AppSec subagent guardrails"
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex post-write-edit",
-            "timeout": 10,
-            "statusMessage": "Auditing post-tool AppSec loop and custody state"
-          },
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex post-subagent",
-            "timeout": 10,
-            "statusMessage": "Recording AppSec subagent audit output"
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex subagent-stop",
-            "timeout": 10,
-            "statusMessage": "Finalizing AppSec subagent boundary check"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook codex stop",
-            "timeout": 12
           }
         ]
       }

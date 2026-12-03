@@ -1,11 +1,10 @@
 {
   "mcpServers": {
     "appsec-cockpit": {
-      "command": "./scripts/run-appsec-cockpit",
+      "command": "${PLUGIN_ROOT}/scripts/run-appsec-cockpit",
       "args": [
         "mcp"
-      ],
-      "cwd": "${PLUGIN_ROOT}"
+      ]
     }
   }
 }

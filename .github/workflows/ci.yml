@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-test:
+    name: Validate & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/appsec-cockpit
+
+      - name: Check shell script syntax & launcher parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n plugins/appsec-cockpit/scripts/run-appsec-cockpit
+          bash -n antigravity/appsec-cockpit/scripts/run-appsec-cockpit
+          bash -n antigravity/build-antigravity.sh
+          cmp -s plugins/appsec-cockpit/scripts/run-appsec-cockpit antigravity/appsec-cockpit/scripts/run-appsec-cockpit
+
+      - name: Validate manifests, hooks & skill parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check-manifests.py
+          if [[ -f scripts/sync-skills.py ]]; then
+            python3 scripts/sync-skills.py --check
+          fi
+
+      - name: Check formatting (advisory)
+        if: matrix.os == 'ubuntu-latest'
+        continue-on-error: true
+        run: cargo fmt --manifest-path plugins/appsec-cockpit/Cargo.toml --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run Cargo tests
+        run: cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked
