@@ -250,11 +250,9 @@ elif [[ "${IS_OFFLINE}" -eq 0 && -n "${EXPECTED_TARBALL_SHA256}" ]]; then
 fi
 
 if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha256 /dev/null >/dev/null 2>&1; then
-  PROTO_FLAG="=https"
-  TLS_ARGS=(--tlsv1.2)
+  CURL_ARGS=(-fsSL --proto "=https" --tlsv1.2)
   if [[ "${DL_URL}" == file://* ]]; then
-    PROTO_FLAG="=file,https"
-    TLS_ARGS=()
+    CURL_ARGS=(-fsSL --proto "=file,https")
   fi
 
   mkdir -p "${CACHE_BIN_DIR}"
@@ -312,8 +310,9 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
 
   TMP_DIR="$(mktemp -d "${CACHE_BIN_DIR}/.dl.XXXXXX")"
   TMP_TAR="${TMP_DIR}/appsec-cockpit.tar.gz"
+  CURL_ARGS+=(--retry 2 --connect-timeout 15 --max-time 120 -o "${TMP_TAR}" "${DL_URL}")
 
-  if curl -fsSL --proto "${PROTO_FLAG}" "${TLS_ARGS[@]}" --retry 2 --connect-timeout 15 --max-time 120 -o "${TMP_TAR}" "${DL_URL}" >&2; then
+  if curl "${CURL_ARGS[@]}" >&2; then
     ACTUAL_SHA256="$(compute_sha256 "${TMP_TAR}")"
     if [[ "${ACTUAL_SHA256}" != "${EXPECTED_TARBALL_SHA256}" ]]; then
       fail_dl "error: appsec-cockpit SHA-256 verification failed: expected ${EXPECTED_TARBALL_SHA256}, got ${ACTUAL_SHA256}"
