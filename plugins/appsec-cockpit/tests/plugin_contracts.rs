@@ -303,12 +303,10 @@ fn run_hook_cli(
         .unwrap();
     if let Some(body) = payload
         && let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(body.as_bytes())
+        && err.kind() != std::io::ErrorKind::BrokenPipe
     {
-        if let Err(err) = stdin.write_all(body.as_bytes())
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            panic!("failed writing hook stdin: {err}");
-        }
+        panic!("failed writing hook stdin: {err}");
     }
     let out = child.wait_with_output().unwrap();
     (
