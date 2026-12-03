@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "appsec-plugins",
-  "description": "Standalone dual-compatible AppSec Cockpit plugin suite for Claude Code, Codex CLI, and Antigravity extracted from AI-Infrastructure.",
+  "description": "Standalone tri-host AppSec Cockpit plugin suite for Claude Code, Codex CLI, and Google Antigravity.",
   "owner": {
     "name": "Alex-Caepio",
     "url": "https://github.com/Alex-Caepio/appsec-plugins"

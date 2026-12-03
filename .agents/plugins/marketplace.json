@@ -11,10 +11,9 @@
         "path": "./plugins/appsec-cockpit"
       },
       "policy": {
-        "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL"
+        "installation": "AVAILABLE"
       },
-      "category": "Security"
+      "category": "security"
     }
   ]
 }
