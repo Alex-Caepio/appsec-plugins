@@ -49,6 +49,109 @@ impl SessionCache {
             }
         }
     }
+
+    fn insert_payload(
+        &mut self,
+        state_dir: &Path,
+        project: Option<&Path>,
+        is_portfolio: bool,
+        payload: &Value,
+    ) {
+        let key = state_dir.display().to_string();
+        let proj_str = project.map(|p| p.display().to_string());
+        if !self.entries.contains_key(&key) {
+            self.evict_lru_if_full();
+        }
+        self.touch(&key);
+        let entry = self
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| CachedEntry {
+                state_dir: key.clone(),
+                ..CachedEntry::default()
+            });
+        if proj_str.is_some() {
+            entry.project = proj_str;
+        } else if entry.project.is_none() {
+            entry.project = payload
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if is_portfolio {
+            entry.portfolio = Some(payload.clone());
+            self.latest_portfolio_key = Some(key);
+        } else {
+            entry.scan_or_gate = Some(payload.clone());
+            self.latest_scan_key = Some(key);
+        }
+    }
+
+    fn lookup_rule_and_file(
+        &mut self,
+        state_dir: &Path,
+        finding_id: &str,
+    ) -> Option<(String, String)> {
+        let key = state_dir.display().to_string();
+        if self.entries.contains_key(&key) {
+            self.touch(&key);
+        }
+        let entry = self.entries.get(&key)?;
+        let scan_val = entry.scan_or_gate.as_ref()?;
+        let findings = scan_val.get("findings").and_then(Value::as_array)?;
+        let f = findings.iter().find(|f| {
+            f["id"].as_str() == Some(finding_id)
+                || f["digest"].as_str() == Some(finding_id)
+                || f["canonical_key"].as_str() == Some(finding_id)
+        })?;
+        let rule = f["rule_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let file = f["file"]
+            .as_str()
+            .or_else(|| f["path"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((rule.to_string(), file.to_string()))
+    }
+
+    fn resolve_for_ui(
+        &mut self,
+        resolved_state: Option<&Path>,
+        project: Option<&Path>,
+        kind: &str,
+    ) -> Option<CachedEntry> {
+        let matched_key = resolved_state
+            .map(|sd| sd.display().to_string())
+            .filter(|k| self.entries.contains_key(k))
+            .or_else(|| {
+                project.and_then(|proj| {
+                    let p_str = proj.display().to_string();
+                    self.order.iter().rev().find_map(|k| {
+                        let e = self.entries.get(k)?;
+                        let has_kind = match kind {
+                            "portfolio" => e.portfolio.is_some(),
+                            _ => e.scan_or_gate.is_some(),
+                        };
+                        if has_kind && e.project.as_deref() == Some(p_str.as_str()) {
+                            Some(k.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            })
+            .or_else(|| {
+                if kind == "portfolio" {
+                    self.latest_portfolio_key.clone()
+                } else {
+                    self.latest_scan_key.clone()
+                }
+            })?;
+        self.touch(&matched_key);
+        self.entries.get(&matched_key).cloned()
+    }
 }
 
 pub(super) fn cache_payload(
@@ -57,68 +160,20 @@ pub(super) fn cache_payload(
     is_portfolio: bool,
     payload: &Value,
 ) {
-    let key = state_dir.display().to_string();
-    let proj_str = project.map(|p| p.display().to_string());
     let mut cache = SESSION_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !cache.entries.contains_key(&key) {
-        cache.evict_lru_if_full();
-    }
-    cache.touch(&key);
-    let entry = cache
-        .entries
-        .entry(key.clone())
-        .or_insert_with(|| CachedEntry {
-            state_dir: key.clone(),
-            ..CachedEntry::default()
-        });
-    if proj_str.is_some() {
-        entry.project = proj_str;
-    } else if entry.project.is_none() {
-        entry.project = payload
-            .get("project")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-    }
-    if is_portfolio {
-        entry.portfolio = Some(payload.clone());
-        cache.latest_portfolio_key = Some(key);
-    } else {
-        entry.scan_or_gate = Some(payload.clone());
-        cache.latest_scan_key = Some(key);
-    }
+    cache.insert_payload(state_dir, project, is_portfolio, payload);
 }
 
 pub(super) fn lookup_rule_and_file_from_cache(
     state_dir: &Path,
     finding_id: &str,
 ) -> Option<(String, String)> {
-    let key = state_dir.display().to_string();
     let mut cache = SESSION_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.entries.contains_key(&key) {
-        cache.touch(&key);
-    }
-    let entry = cache.entries.get(&key)?;
-    let scan_val = entry.scan_or_gate.as_ref()?;
-    let findings = scan_val.get("findings").and_then(Value::as_array)?;
-    let f = findings.iter().find(|f| {
-        f["id"].as_str() == Some(finding_id)
-            || f["digest"].as_str() == Some(finding_id)
-            || f["canonical_key"].as_str() == Some(finding_id)
-    })?;
-    let rule = f["rule_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let file = f["file"]
-        .as_str()
-        .or_else(|| f["path"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some((rule.to_string(), file.to_string()))
+    cache.lookup_rule_and_file(state_dir, finding_id)
 }
 
 pub(super) fn resolve_cached_entry_for_ui(
@@ -129,35 +184,7 @@ pub(super) fn resolve_cached_entry_for_ui(
     let mut cache = SESSION_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let matched_key = resolved_state
-        .map(|sd| sd.display().to_string())
-        .filter(|k| cache.entries.contains_key(k))
-        .or_else(|| {
-            project.and_then(|proj| {
-                let p_str = proj.display().to_string();
-                cache.order.iter().rev().find_map(|k| {
-                    let e = cache.entries.get(k)?;
-                    let has_kind = match kind {
-                        "portfolio" => e.portfolio.is_some(),
-                        _ => e.scan_or_gate.is_some(),
-                    };
-                    if has_kind && e.project.as_deref() == Some(p_str.as_str()) {
-                        Some(k.clone())
-                    } else {
-                        None
-                    }
-                })
-            })
-        })
-        .or_else(|| {
-            if kind == "portfolio" {
-                cache.latest_portfolio_key.clone()
-            } else {
-                cache.latest_scan_key.clone()
-            }
-        })?;
-    cache.touch(&matched_key);
-    cache.entries.get(&matched_key).cloned()
+    cache.resolve_for_ui(resolved_state, project, kind)
 }
 
 pub(super) fn severity_rank(sev: &str) -> u8 {
@@ -473,4 +500,94 @@ pub(super) fn cap_sarif_budget(mut val: Value) -> (Value, bool) {
         }
     }
     (val, trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn session_cache_uses_true_lru_on_insert_lookup_and_ui_resolve() {
+        let mut cache = SessionCache::default();
+        let mk_paths = |i: usize| {
+            (
+                PathBuf::from(format!("/tmp/lru-state-{i:02}")),
+                PathBuf::from(format!("/tmp/lru-repo-{i:02}")),
+            )
+        };
+
+        for i in 0..MAX_CACHE_ENTRIES {
+            let (sd, proj) = mk_paths(i);
+            cache.insert_payload(
+                &sd,
+                Some(&proj),
+                false,
+                &json!({
+                    "ok": true,
+                    "project": proj,
+                    "state_dir": sd,
+                    "findings": [{ "id": format!("id-{i}"), "rule_id": format!("r-{i}"), "file": "a.rs" }]
+                }),
+            );
+        }
+
+        // Touch entry 0 via `resolve_for_ui` so entry 1 becomes least recently used.
+        let (sd0, proj0) = mk_paths(0);
+        let hit0 = cache
+            .resolve_for_ui(Some(&sd0), Some(&proj0), "findings")
+            .unwrap();
+        assert_eq!(hit0.scan_or_gate.unwrap()["findings"][0]["id"], "id-0");
+
+        // Insert entry MAX_CACHE_ENTRIES -> evicts entry 1, preserving touched entry 0.
+        let (sd_next, proj_next) = mk_paths(MAX_CACHE_ENTRIES);
+        cache.insert_payload(
+            &sd_next,
+            Some(&proj_next),
+            false,
+            &json!({
+                "ok": true,
+                "project": proj_next,
+                "state_dir": sd_next,
+                "findings": [{ "id": "id-next", "rule_id": "r-next", "file": "b.rs" }]
+            }),
+        );
+        let (sd1, _) = mk_paths(1);
+        assert!(cache.lookup_rule_and_file(&sd1, "id-1").is_none());
+        assert_eq!(
+            cache.lookup_rule_and_file(&sd0, "id-0"),
+            Some(("r-0".to_string(), "a.rs".to_string()))
+        );
+
+        // Touch entry 2 via `lookup_rule_and_file`, then insert one more -> evicts entry 3, keeps entry 2.
+        let (sd2, proj2) = mk_paths(2);
+        let (sd3, _) = mk_paths(3);
+        let (sd_extra, proj_extra) = mk_paths(MAX_CACHE_ENTRIES + 1);
+        assert!(cache.lookup_rule_and_file(&sd2, "id-2").is_some());
+        cache.insert_payload(
+            &sd_extra,
+            Some(&proj_extra),
+            false,
+            &json!({
+                "ok": true,
+                "project": proj_extra,
+                "state_dir": sd_extra,
+                "findings": [{ "id": "id-extra", "rule_id": "r-extra", "file": "c.rs" }]
+            }),
+        );
+        assert!(cache.lookup_rule_and_file(&sd3, "id-3").is_none());
+        // `resolve_for_ui` for evicted `sd3` falls back to `latest_scan_key` (`sd_extra`), never returning `sd3`.
+        assert_eq!(
+            cache
+                .resolve_for_ui(Some(&sd3), None, "findings")
+                .unwrap()
+                .state_dir,
+            sd_extra.display().to_string()
+        );
+        assert!(
+            cache
+                .resolve_for_ui(Some(&sd2), Some(&proj2), "findings")
+                .is_some()
+        );
+    }
 }

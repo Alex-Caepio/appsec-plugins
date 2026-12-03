@@ -1334,67 +1334,14 @@ mod tests {
     }
 
     #[test]
-    fn session_cache_uses_true_lru_and_budget_shrinks_audits_and_arbitrary_arrays() {
-        use super::super::budget::{MAX_CACHE_ENTRIES, MAX_STRUCTURED_BYTES, cap_sarif_budget};
+    fn budget_shrinks_audits_and_arbitrary_arrays_and_platform_ensure_contracts() {
+        use super::super::budget::{MAX_STRUCTURED_BYTES, cap_sarif_budget};
         use super::super::cockpit::{builtin_ci_template, handle_ensure_engine_with_env};
         use crate::engine::env::mock::MockEnv;
 
         let tmp = TempDir::new().unwrap();
-        let mut dirs = Vec::new();
-        for i in 0..=MAX_CACHE_ENTRIES {
-            let sd = tmp.path().join(format!("lru-state-{i:02}"));
-            let proj = tmp.path().join(format!("lru-repo-{i:02}"));
-            fs::create_dir_all(&sd).unwrap();
-            fs::create_dir_all(&proj).unwrap();
-            dirs.push((sd, proj));
-        }
-
-        // Fill cache to capacity (0..16).
-        for (i, (sd, proj)) in dirs.iter().take(MAX_CACHE_ENTRIES).enumerate() {
-            cache_payload(
-                sd,
-                Some(proj),
-                false,
-                &json!({
-                    "ok": true,
-                    "project": proj,
-                    "state_dir": sd,
-                    "findings": [{ "id": format!("id-{i}"), "severity": "high", "rule_id": "r" }]
-                }),
-            );
-        }
-
-        // Touch entry 0 via UI page lookup so entry 1 becomes least recently used.
-        let hit0 = call_tool(
-            UI_PAGE_TOOL_NAME,
-            &json!({ "state_dir": dirs[0].0, "kind": "findings" }),
-            None,
-        )
-        .unwrap();
-        assert_eq!(hit0["cached"], true);
-        assert_eq!(hit0["items"][0]["id"], "id-0");
-
-        // Insert entry 16 -> evicts entry 1, keeping touched entry 0.
-        cache_payload(
-            &dirs[MAX_CACHE_ENTRIES].0,
-            Some(&dirs[MAX_CACHE_ENTRIES].1),
-            false,
-            &json!({
-                "ok": true,
-                "project": dirs[MAX_CACHE_ENTRIES].1,
-                "state_dir": dirs[MAX_CACHE_ENTRIES].0,
-                "findings": [{ "id": "id-16", "severity": "high", "rule_id": "r" }]
-            }),
-        );
-
-        let still_0 = call_tool(
-            UI_PAGE_TOOL_NAME,
-            &json!({ "state_dir": dirs[0].0, "kind": "findings" }),
-            None,
-        )
-        .unwrap();
-        assert_eq!(still_0["items"][0]["id"], "id-0");
-        assert!(lookup_rule_and_file_from_cache(&dirs[1].0, "id-1").is_none());
+        let proj = tmp.path().join("repo");
+        fs::create_dir_all(&proj).unwrap();
 
         // Budget shrinks `checks` (domain_audit), `probes` (redteam), `portfolio.projects` (status), and unknown arrays.
         let big_items: Vec<Value> = (0..1500)
@@ -1413,7 +1360,7 @@ mod tests {
         assert_eq!(status_capped["truncated"], true);
 
         // `handle_ensure_engine_with_env` reports platform spec instead of hardcoded Linux x64 values.
-        let env = MockEnv::new(&dirs[0].1, &tmp.path().join("bin/appsec-cockpit"));
+        let env = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
         let ensure_res =
             handle_ensure_engine_with_env(&json!({ "check_only": true }), None, &env).unwrap();
         assert_eq!(
