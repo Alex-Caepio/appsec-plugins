@@ -76,7 +76,7 @@ This repository stays lightweight (no compiled binaries committed in Git). On fi
 | `appsec_gate` | Run combined PR/release differential policy gate (preserves exit code `2` cleanly in JSON) |
 | `appsec_portfolio` | Aggregate multi-repo AppSec posture, SBOM/CVE/license exposure, and optional DSSE sign-off (also registers Antigravity `aux_pane` + `global` MCP App UI entrypoints) |
 | `appsec_sync_threat_intel` | Synchronize CISA KEV, FIRST EPSS, and OSV feeds (canonical HTTPS or offline bundle) |
-| `appsec_ci_init` | Generate GitHub Actions or GitLab CI PR-gating workflow templates (`project`, `platform`, `out?`, `dry_run?`) |
+| `appsec_ci_init` | Generate GitHub Actions or GitLab CI PR-gating workflow templates (`platform`, `project?`, `out?`, `dry_run?`) |
 | `appsec_cockpit_url` | Check or start the standalone Cockpit Web UI (`http://127.0.0.1:18766/`) when `APPSEC_INFRA_SOURCE` (`harness/web` + `wasm-ui`) is available |
 | `appsec_cockpit_stop` | Gracefully stop a running standalone Cockpit Web UI server tracked in external `$APPSEC_STATE_DIR` (`project?`, `state_dir?`, `force?`) |
 
