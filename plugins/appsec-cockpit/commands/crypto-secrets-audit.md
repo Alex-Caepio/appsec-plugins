@@ -4,8 +4,7 @@ description: Audit password hashing, JWT/tokens, CSPRNG, TLS validation, and red
 argument-hint: "[crypto module, JWT/TLS config, or target scope]"
 ---
 
-Run the read-only `crypto-secrets-audit` workflow for `$ARGUMENTS` using the `crypto-secrets-audit` skill/subagent.
+Execute the read-only `crypto-secrets-audit` skill/subagent ([SKILL.md](../skills/crypto-secrets-audit/SKILL.md)) for `$ARGUMENTS`.
 
-- Call `appsec_status` (`project: "<repo-root>"`) to resolve `state_dir`. Never directly read raw `.env*`, `*.key`, `*.pem`, `credentials.json`, or `secrets/`; inspect clean `.env.example`/templates and route secret checks through `appsec_scan` (`secret_audit.receipts`) and `appsec_sarif`.
-- Write `<state_dir>/artifacts/crypto-secrets-audit-<scope>.md` (never inside `<target>`).
-- Stop after saving the report and output a Context Summary + Next Steps (`variant-rule-author` or `pr-security-review`).
+- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir`, `appsec_scan` (`standard: "asvs_v5"`), and `appsec_domain_audit`; route secret checks through `secret_audit.receipts` / `appsec_sarif` without reading raw secret files.
+- Write `<state_dir>/artifacts/crypto-secrets-audit-<scope>.md` (slugified `<scope>`) and output Context Summary + Next Steps.

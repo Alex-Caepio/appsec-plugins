@@ -13,9 +13,9 @@ Assess cryptographic primitives and secret exposure using redacted AppSec Cockpi
 
 ## Instructions
 
-1. Follow the `crypto-secrets-audit` skill (`appsec_status`, `appsec_scan`, `appsec_domain_audit`, `appsec_sarif`).
+1. Read and follow [SKILL.md](../skills/crypto-secrets-audit/SKILL.md) (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`, `appsec_domain_audit`, `appsec_sarif`).
 2. Inspect only clean `.env.example`/templates directly; never read raw `.env*`, `*.key`, `*.pem`, `credentials.json`, or `secrets/` and never quote raw secrets.
-3. Write `<state_dir>/artifacts/crypto-secrets-audit-<scope>.md` using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
+3. Write `<state_dir>/artifacts/crypto-secrets-audit-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 4. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format

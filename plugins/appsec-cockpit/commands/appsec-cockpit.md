@@ -4,16 +4,14 @@ description: Run end-to-end AppSec Cockpit workflows (polyglot scan, ASVS 4.0/5.
 argument-hint: "[scan | gate | remediate <finding-id> | crosswalk | portfolio | baseline | ui | stop | handoff | <target-path>]"
 ---
 
-Execute the AppSec Cockpit workflow for `$ARGUMENTS` using the `appsec-cockpit` skill (or delegate read-only audits to the `appsec-cockpit` subagent).
+Execute the `appsec-cockpit` skill (or delegate read-only audits to the `appsec-cockpit` subagent) for `$ARGUMENTS` following [skills/appsec-cockpit/SKILL.md](../skills/appsec-cockpit/SKILL.md) and [references/audit-standards.md](../skills/appsec-cockpit/references/audit-standards.md).
 
-**Custody Rules**: Always pass explicit `project: "<repo-root>"` to `appsec_*` MCP tools (never `"."` inside plugin cache directories). Read the concrete `state_dir` returned by `appsec_status` / `appsec_scan` and write all artifacts strictly under `<state_dir>/artifacts/`. Never modify target repository files during audits or read raw `.env*` / private key files.
-
-1. Call `appsec_status` (`project: "<repo-root>"`) to resolve `state_dir` and engine status (run `appsec_ensure_engine` if `engine_ready` is false).
-2. Route `$ARGUMENTS`:
-   - **Scan / Audit**: `appsec_scan` (`standard: "asvs_v5"`) + `appsec_domain_audit` (`mode: "all"`) + `appsec_redteam` (`probe_live: false`).
-   - **Crosswalk / SARIF**: `appsec_crosswalk` (`asvs_version: "asvs_v5"`) and `appsec_sarif` (`out: "<state_dir>/artifacts/report.sarif"`).
-   - **PR Gate / CI**: `appsec_gate` (`base`, `target`, `baseline`, `new_only`, `vex`, `ignore_vex_not_affected`, `fail_on`, `fail_on_kev`, `fail_on_sla_breach`, `fail_on_epss`, `deny_license`) or `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`). *(Note: `--publish` is CLI-only via `appsec gate --publish`.)*
-   - **Baseline / OpenVEX / Remediation Preview**: follow `appsec-cockpit` skill (`references/baseline-vex-triage.md`), `appsec_verify_fix` (`finding_id` or `rule_id` + `file`), or `appsec_remediate` (`finding_id`, `verify: true`, `dsse: true`).
-   - **Developer-Approved Handoff**: only upon explicit developer approval, follow `appsec-cockpit` skill (`references/remediation-pr-handoff.md`) (apply verified diff -> run project tests -> `appsec_verify_fix` -> PR summary).
-   - **Portfolio / Cockpit UI**: `appsec_portfolio` (`projects`, `cve`, `deny_license`, `dsse: true`), `appsec_cockpit_url` (`project`, `start: true`), or `appsec_cockpit_stop` (`project`, `state_dir`).
-3. Summarize severity/KEV/EPSS/SLA counts, ASVS/gate verdicts, `<state_dir>/artifacts/` paths, Cockpit UI status, and Next Steps.
+1. Call `appsec_status` (`project: "<repo-root>"`) to resolve `state_dir` (if `engine_ready` is `false`, call `appsec_ensure_engine` with `check_only: false` and no `project` arg).
+2. Route `$ARGUMENTS` using explicit `project: "<repo-root>"` and external `<state_dir>/artifacts/` custody:
+   - `scan`: `appsec_scan` (`standard: "asvs_v5"`) + `appsec_domain_audit` (`mode: "all"`) + `appsec_redteam` (`probe_live: false`).
+   - `crosswalk` / `sarif`: `appsec_crosswalk` (`asvs_version: "asvs_v5"`) + `appsec_sarif` (`out: "<state_dir>/artifacts/report.sarif"`).
+   - `gate` / CI: `appsec_gate` (`base`, `target`, `baseline`, `new_only`, `vex`, `ignore_vex_not_affected`, `fail_on`, `fail_on_kev`, `fail_on_sla_breach`, `fail_on_epss`, `deny_license`) or `appsec_ci_init` (`dry_run: true`). *(CLI-only: `appsec gate --publish`.)*
+   - `baseline` / `remediate`: [baseline-vex-triage.md](../skills/appsec-cockpit/references/baseline-vex-triage.md), `appsec_verify_fix`, or `appsec_remediate` (`verify: true`, `dsse: true`).
+   - `handoff`: only after explicit developer consent, [remediation-pr-handoff.md](../skills/appsec-cockpit/references/remediation-pr-handoff.md).
+   - `portfolio` / `ui` / `stop`: `appsec_portfolio`, `appsec_cockpit_url` (`start: true`, requires `APPSEC_INFRA_SOURCE`), or `appsec_cockpit_stop`.
+3. Output severity/KEV/EPSS/SLA counts, ASVS/gate verdicts, `<state_dir>/artifacts/` paths, UI status, and Next Steps.

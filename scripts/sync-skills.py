@@ -42,26 +42,30 @@ EXPECTED_NAMES = (
 )
 
 # Agents allowed online lookups (`WebFetch`/`WebSearch` in Claude, `search_web` in Antigravity).
-ONLINE_INTEL_AGENTS = frozenset({"appsec-cockpit", "owasp-asvs-wstg", "ai-mcp-security"})
+# All 11 read-only audit agents operate deterministically offline via MCP/local inspection.
+ONLINE_INTEL_AGENTS: frozenset[str] = frozenset()
 
 SKILL_SUBDIRS_TO_SYNC = ("references", "scripts", "examples", "resources")
 
-FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+DOC_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("leaked `<target>/tasks/` jargon", re.compile(r"<target>/tasks/")),
     ("leaked `<target>/specs/` jargon", re.compile(r"<target>/specs/")),
-    ("leaked `system.json` jargon", re.compile(r"(?:\.ai-system/)?\bsystem\.json\b")),
     ("leaked internal `P0-P7` phase range", re.compile(r"\bP0\s*[–-]\s*P7\b")),
     ("double-nested `$APPSEC_STATE_DIR/projects/` path", re.compile(r"\$APPSEC_STATE_DIR/projects/")),
-    (
-        "CWD-fragile `./scripts/run-appsec-cockpit` command",
-        re.compile(r"(?<!\})\./scripts/run-appsec-cockpit"),
-    ),
     ("nonexistent `standard_version` parameter", re.compile(r"\bstandard_version\b")),
     ("nonexistent `rule_file` MCP parameter", re.compile(r"\brule_file\b")),
     ("nonexistent `dast-probe` claim", re.compile(r"\bdast-probe\b")),
     (
         "nonexistent OCI/ELF claim on `appsec_domain_audit`",
         re.compile(r"appsec_domain_audit[^\n]*\bOCI/ELF\b"),
+    ),
+)
+
+FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = DOC_FORBIDDEN_PATTERNS + (
+    ("leaked `system.json` jargon", re.compile(r"(?:\.ai-system/)?\bsystem\.json\b")),
+    (
+        "CWD-fragile `./scripts/run-appsec-cockpit` command",
+        re.compile(r"(?<!\})\./scripts/run-appsec-cockpit"),
     ),
 )
 
@@ -211,15 +215,33 @@ def split_csv_tools(raw: Any) -> list[str]:
     return []
 
 
+def adapt_body_for_antigravity(body: str) -> str:
+    """Adapt Claude-oriented tool names/UI notes cleanly for Antigravity."""
+    adapted = body
+    replacements = (
+        ("(`Edit` / `Write`)", "(`edit_file` / `write_file`)"),
+        ("(`Edit` / `edit_file`", "(`edit_file` / `replace_file_content`"),
+        ("`Grep` / `rg`", "`grep_search` / `rg`"),
+        ("<plugin-root>/scripts/run-appsec-cockpit", "${PLUGIN_ROOT}/scripts/run-appsec-cockpit"),
+        (
+            "Open interactive governance, Loopback DAST, or DSSE verification via `appsec_cockpit_url`",
+            "Open the built-in Antigravity MCP App (`ui://appsec-cockpit/cockpit.html` via `appsec_scan`/`appsec_gate`/`appsec_crosswalk`/`appsec_remediate`/`appsec_portfolio`, or `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set)",
+        ),
+    )
+    for old, new in replacements:
+        adapted = adapted.replace(old, new)
+    return adapted
+
+
 def derive_antigravity_skill(fm: dict[str, Any], body: str) -> str:
-    """Derive Antigravity SKILL.md (keeps name + description + identical body)."""
+    """Derive Antigravity SKILL.md (keeps name + description + Antigravity-adapted body)."""
     header = render_frontmatter(
         [
             ("name", fm["name"]),
             ("description", fm["description"]),
         ]
     )
-    return header + body
+    return header + adapt_body_for_antigravity(body)
 
 
 def derive_antigravity_agent(name: str, fm: dict[str, Any], body: str) -> str:
@@ -228,6 +250,15 @@ def derive_antigravity_agent(name: str, fm: dict[str, Any], body: str) -> str:
     tools = ["read_file", "write_file", "run_command", "manage_task"]
     if "WebSearch" not in disallowed and "WebFetch" not in disallowed:
         tools.append("search_web")
+
+    adapted = adapt_body_for_antigravity(body)
+    skill_rel = f"../skills/{name}/SKILL.md"
+    if skill_rel not in adapted:
+        adapted = adapted.replace(
+            "## Instructions\n",
+            f"## Instructions\n\n0. Load [{name} SKILL.md]({skill_rel}) before executing.\n",
+            1,
+        )
 
     header = render_frontmatter(
         [
@@ -238,17 +269,22 @@ def derive_antigravity_agent(name: str, fm: dict[str, Any], body: str) -> str:
             ("tools", tools),
         ]
     )
-    return header + body
+    return header + adapted
 
 
-def validate_forbidden_content(text: str, rel_path: str, errors: list[str]) -> None:
-    for label, pattern in FORBIDDEN_PATTERNS:
+def validate_forbidden_content(
+    text: str,
+    rel_path: str,
+    errors: list[str],
+    patterns: tuple[tuple[str, re.Pattern[str]], ...] = FORBIDDEN_PATTERNS,
+) -> None:
+    for label, pattern in patterns:
         if pattern.search(text):
             errors.append(f"{rel_path}: contains {label}")
 
 
-def validate_markdown_links(text: str, file_path: Path, skills_root: Path, errors: list[str]) -> None:
-    """Verify local relative markdown links resolve inside `skills_root`."""
+def validate_markdown_links(text: str, file_path: Path, allowed_root: Path, errors: list[str]) -> None:
+    """Verify local relative markdown links resolve inside `allowed_root`."""
     link_re = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)")
     for match in link_re.finditer(text):
         target = match.group(1)
@@ -256,9 +292,9 @@ def validate_markdown_links(text: str, file_path: Path, skills_root: Path, error
             continue
         resolved = (file_path.parent / target).resolve()
         try:
-            resolved.relative_to(skills_root.resolve())
+            resolved.relative_to(allowed_root.resolve())
         except ValueError:
-            errors.append(f"{file_path}: relative link `{target}` escapes `{skills_root}`")
+            errors.append(f"{file_path}: relative link `{target}` escapes `{allowed_root}`")
             continue
         if not resolved.exists():
             errors.append(f"{file_path}: broken relative link `{target}` -> `{resolved}`")
@@ -285,6 +321,7 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
             f"Expected 11 skills {list(EXPECTED_NAMES)}, found {found_skills} in {plugins_skills_dir}"
         )
 
+    skill_hints: dict[str, str] = {}
     for skill_name in found_skills:
         src_skill_dir = plugins_skills_dir / skill_name
         dst_skill_dir = agy_skills_dir / skill_name
@@ -309,6 +346,9 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
             errors.append(
                 f"{src_skill_md}: description should include explicit negative boundary (`Don't use ...`)"
             )
+        skill_hint = fm.get("argument-hint")
+        if isinstance(skill_hint, str) and skill_hint.strip():
+            skill_hints[skill_name] = skill_hint.strip()
 
         allowed_tools = fm.get("allowed-tools")
         if not isinstance(allowed_tools, str) or not allowed_tools.strip():
@@ -347,6 +387,7 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
                     txt = data.decode("utf-8")
                     validate_forbidden_content(txt, str(item.relative_to(repo_root)), errors)
                     validate_markdown_links(txt, item, plugins_skills_dir, errors)
+                    data = adapt_body_for_antigravity(txt).encode("utf-8")
                 expected_outputs[dst_skill_dir / rel] = data
 
     # 2. Validate canonical Claude agents & compute derived Antigravity agents.
@@ -389,6 +430,7 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
                 errors.append(f"{src_agent}: missing output template heading `{heading}`")
 
         validate_forbidden_content(raw_agent, str(src_agent.relative_to(repo_root)), errors)
+        validate_markdown_links(body, src_agent, plugins_base, errors)
         expected_outputs[dst_agent] = derive_antigravity_agent(agent_name, fm, body).encode("utf-8")
 
     # 3. Validate Claude Code commands/*.md.
@@ -402,7 +444,7 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
         cmd_path = plugins_commands_dir / f"{cmd_name}.md"
         raw_cmd = cmd_path.read_text(encoding="utf-8")
         try:
-            fm, _ = split_frontmatter(raw_cmd, cmd_path)
+            fm, cmd_body = split_frontmatter(raw_cmd, cmd_path)
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -415,9 +457,36 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
             errors.append(f"{cmd_path}: missing `argument-hint`")
         elif hint.startswith('"') and hint.endswith('"'):
             errors.append(f"{cmd_path}: double-escaped `argument-hint` ({hint!r})")
+        elif cmd_name in skill_hints and hint.strip() != skill_hints[cmd_name]:
+            errors.append(
+                f"{cmd_path}: `argument-hint` {hint!r} != skill `argument-hint` {skill_hints[cmd_name]!r}"
+            )
         if cmd_name == "ai-mcp-security" and "stdio_allowlist" not in raw_cmd:
             errors.append(f"{cmd_path}: must prompt for `stdio_allowlist` when `--probe-live` is used")
         validate_forbidden_content(raw_cmd, str(cmd_path.relative_to(repo_root)), errors)
+        validate_markdown_links(cmd_body, cmd_path, plugins_base, errors)
+
+    # 4. Validate Antigravity rules/AGENTS.md and repository docs against forbidden jargon/links.
+    agents_md = agy_base / "rules" / "AGENTS.md"
+    if agents_md.is_file():
+        agents_txt = agents_md.read_text(encoding="utf-8")
+        validate_forbidden_content(agents_txt, str(agents_md.relative_to(repo_root)), errors)
+        validate_markdown_links(agents_txt, agents_md, agy_base, errors)
+
+    for doc_rel in (
+        "README.md",
+        "plugins/appsec-cockpit/README.md",
+        "antigravity/README.md",
+        "antigravity/appsec-cockpit/README.md",
+    ):
+        doc_path = repo_root / doc_rel
+        if doc_path.is_file():
+            validate_forbidden_content(
+                doc_path.read_text(encoding="utf-8"),
+                doc_rel,
+                errors,
+                patterns=DOC_FORBIDDEN_PATTERNS,
+            )
 
     return expected_outputs, errors
 
@@ -475,6 +544,9 @@ def validate_antigravity_live_outputs(
             for heading in ("### Context Summary", "### Next Steps"):
                 if heading not in body:
                     errors.append(f"{rel}: missing `{heading}` template")
+            skill_ptr = f"../skills/{path.stem}/SKILL.md"
+            if skill_ptr not in body:
+                errors.append(f"{rel}: Antigravity agent must link `{skill_ptr}`")
 
 
 def apply_sync(repo_root: Path, expected_outputs: dict[Path, bytes]) -> tuple[int, int]:

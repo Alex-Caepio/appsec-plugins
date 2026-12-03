@@ -1,11 +1,6 @@
 //! Pure-Rust streaming FIPS 180-4 SHA-256 implementation.
 
-use std::{
-    fmt::Write as _,
-    fs::File,
-    io::Read,
-    path::Path,
-};
+use std::{fmt::Write as _, fs::File, io::Read, path::Path};
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -93,8 +88,13 @@ impl Sha256 {
         compress_block(&mut self.state, &final_block);
 
         let mut digest = [0u8; 32];
-        for (slot, &word) in digest.chunks_exact_mut(4).zip(self.state.iter()) {
-            slot.copy_from_slice(&word.to_be_bytes());
+        for (slot, &word) in digest
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.state.iter())
+        {
+            *slot = word.to_be_bytes();
         }
         digest
     }
@@ -111,8 +111,8 @@ impl Sha256 {
 
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (slot, &chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0.iter()) {
+        *slot = u32::from_be_bytes(chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

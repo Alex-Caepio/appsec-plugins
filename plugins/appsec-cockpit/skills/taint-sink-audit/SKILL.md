@@ -11,27 +11,24 @@ Trace attacker-controlled sources through sanitizers/guards to dangerous executi
 
 ## Custody & Evidence Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md):
-- Call `appsec_status` (`project: "<repo-root>"`) to resolve concrete `state_dir`. Write `taint-sink-audit-<scope>.md` strictly under **`<state_dir>/artifacts/`**.
-- Never modify `<target>` or read raw `.env*`, private keys, or `credentials.json`.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `taint-sink-audit-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or read raw secret files.
 
 ## Procedure
 
 1. **Pull Baseline Scan Signals**:
-   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, optional `presets`) to collect AST/code-graph taint candidates.
-   - Treat stale or `needs_reverify` suppressions as unverified against current code.
+   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, optional `presets`) to collect AST/code-graph taint candidates; treat stale or `needs_reverify` suppressions as unverified.
 2. **Locate Dangerous Sinks by Stack**:
    - Load [references/polyglot-sinks-sanitizers.md](references/polyglot-sinks-sanitizers.md) and search for SQL/NoSQL, OS command/argument injection, code eval/deserialization, SSRF/open redirect, filesystem/archive traversal, XSS/SSTI, XXE, and prototype pollution sinks.
 3. **Trace Backward from Sink to Source**:
    - Follow dataflow backward across callers (`file:line` hop-by-hop) to confirm whether inputs originate from HTTP params/headers/body, cookies, file uploads, queue payloads, DB-stored user data, or external webhooks.
 4. **Evaluate Sanitizers & Production Reachability**:
-   - Verify whether parameterization, escaping, or allowlisting is context-appropriate and enforced on *all* call paths (e.g., HTML escaping inside `<script>` JS strings fails; URL prefix checks fail SSRF).
-   - Explicitly distinguish `confirmed` production flows from `unverified` partial traces or non-reachable `test/fixture` code.
-5. **Document & Optionally Verify/Remediate**:
-   - Emit standardized fields (`ID`, `Severity`, `Confidence`, `CWE`, `OWASP/ASVS`, `CVSS/KEV/EPSS`, `Location`, `Verified Code Quote`, `Production vs Test/Fixture`).
+   - Verify whether parameterization, escaping, or allowlisting is context-appropriate and enforced on *all* call paths; distinguish `confirmed` production flows from `unverified` partial traces or non-reachable `test/fixture` code.
+5. **Optionally Verify Closure / Preview Remediation**:
    - For persisted findings, optionally check closure via `appsec_verify_fix` (`project`, `finding_id` or `rule_id` + `file`) or preview sandboxed diffs via `appsec_remediate` (`verify: true`, `dsse: true`).
 
 ## Output Template (`<state_dir>/artifacts/taint-sink-audit-<scope>.md`)
+
+Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/references/audit-standards.md):
 
 ```markdown
 # Taint & Sink Audit: <Scope>

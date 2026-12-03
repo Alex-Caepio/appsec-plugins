@@ -1,10 +1,6 @@
 //! Process environment abstraction enabling deterministic unit tests.
 
-use std::{
-    env,
-    ffi::OsString,
-    path::PathBuf,
-};
+use std::{env, ffi::OsString, path::PathBuf};
 
 pub trait Env {
     fn var_os(&self, key: &str) -> Option<OsString>;

@@ -13,8 +13,8 @@ Verify server-side authorization, API schema alignment (`API3`/`API9`), and tena
 
 ## Instructions
 
-1. Follow the `authz-idor-matrix` skill completely in read-only target mode (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`).
-2. Write `<state_dir>/artifacts/authz-idor-matrix-<scope>.md` using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
+1. Read and follow [SKILL.md](../skills/authz-idor-matrix/SKILL.md) in read-only target mode (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`).
+2. Write `<state_dir>/artifacts/authz-idor-matrix-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 3. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format

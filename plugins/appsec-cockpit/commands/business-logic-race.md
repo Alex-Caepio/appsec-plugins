@@ -4,8 +4,7 @@ description: Audit concurrency TOCTOU races, double-spend risks, idempotency byp
 argument-hint: "[workflow, checkout, webhook, or state-machine scope]"
 ---
 
-Run the read-only `business-logic-race` workflow for `$ARGUMENTS` using the `business-logic-race` skill/subagent.
+Execute the read-only `business-logic-race` skill/subagent ([SKILL.md](../skills/business-logic-race/SKILL.md)) for `$ARGUMENTS`.
 
-- Pass explicit `project: "<repo-root>"` to `appsec_status` (to resolve `state_dir`) and `appsec_scan` (`standard: "asvs_v5"`).
-- Inspect transactions, row locks, webhook signature/replay defenses, and state transitions, writing `<state_dir>/artifacts/business-logic-race-<scope>.md` (never inside `<target>`).
-- Stop after saving the report and output a Context Summary + Next Steps (`crypto-secrets-audit` or `variant-rule-author`).
+- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`).
+- Write `<state_dir>/artifacts/business-logic-race-<scope>.md` (slugified `<scope>`) and output Context Summary + Next Steps.

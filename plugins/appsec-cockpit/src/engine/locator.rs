@@ -2,7 +2,7 @@
 
 use super::env::{Env, SystemEnv};
 use super::sha256::{sha256_file_hex, verify_file_sha256};
-use super::state::{home_dir_with_env, write_private_file};
+use super::state::{home_dir_with_env, is_pid_alive, write_private_file};
 use serde_json::Value;
 use std::{
     env,
@@ -10,14 +10,14 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const INFRA_ENGINE_SHA256: &str =
     "a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a";
-pub const INFRA_ENGINE_RELEASE_URL: &str =
-    "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-linux-x86_64.tar.gz";
+pub const INFRA_ENGINE_RELEASE_URL: &str = "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-linux-x86_64.tar.gz";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReleaseSpec {
@@ -25,23 +25,58 @@ pub struct ReleaseSpec {
     pub arch: &'static str,
     pub version: &'static str,
     pub archive_url: &'static str,
-    pub archive_sha256: &'static str,
+    pub archive_sha256: Option<&'static str>,
     pub bin_sha256: Option<&'static str>,
 }
 
-pub const RELEASE_MANIFEST: &[ReleaseSpec] = &[ReleaseSpec {
-    os: "linux",
-    arch: "x86_64",
-    version: "0.1.1",
-    archive_url: INFRA_ENGINE_RELEASE_URL,
-    archive_sha256: INFRA_ENGINE_SHA256,
-    bin_sha256: None,
-}];
+pub const RELEASE_MANIFEST: &[ReleaseSpec] = &[
+    ReleaseSpec {
+        os: "linux",
+        arch: "x86_64",
+        version: "0.1.1",
+        archive_url: INFRA_ENGINE_RELEASE_URL,
+        archive_sha256: Some(INFRA_ENGINE_SHA256),
+        bin_sha256: None,
+    },
+    ReleaseSpec {
+        os: "linux",
+        arch: "aarch64",
+        version: "0.1.1",
+        archive_url: "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-linux-aarch64.tar.gz",
+        archive_sha256: None,
+        bin_sha256: None,
+    },
+    ReleaseSpec {
+        os: "macos",
+        arch: "aarch64",
+        version: "0.1.1",
+        archive_url: "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-darwin-arm64.tar.gz",
+        archive_sha256: None,
+        bin_sha256: None,
+    },
+    ReleaseSpec {
+        os: "macos",
+        arch: "x86_64",
+        version: "0.1.1",
+        archive_url: "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-darwin-x86_64.tar.gz",
+        archive_sha256: None,
+        bin_sha256: None,
+    },
+];
 
 pub fn target_release_spec(os: &str, arch: &str) -> Option<&'static ReleaseSpec> {
+    let norm_os = match os {
+        "darwin" => "macos",
+        other => other,
+    };
+    let norm_arch = match arch {
+        "arm64" => "aarch64",
+        "amd64" => "x86_64",
+        other => other,
+    };
     RELEASE_MANIFEST
         .iter()
-        .find(|spec| spec.os == os && spec.arch == arch && spec.version == VERSION)
+        .find(|spec| spec.os == norm_os && spec.arch == norm_arch && spec.version == VERSION)
 }
 
 pub fn default_release_url(os: &str, arch: &str) -> String {
@@ -144,56 +179,133 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Probe `<bin> --help` with a short timeout to confirm `appsec` subcommand support.
-pub fn supports_appsec(bin: &Path) -> bool {
-    let Ok(mut child) = Command::new(bin)
-        .arg("--help")
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_keep: Option<usize>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let Some(mut reader) = pipe else {
+            return out;
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => match max_keep {
+                    Some(limit) if out.len() < limit => {
+                        let take = n.min(limit - out.len());
+                        out.extend_from_slice(&buf[..take]);
+                    }
+                    Some(_) => {}
+                    None => out.extend_from_slice(&buf[..n]),
+                },
+            }
+        }
+        out
+    })
+}
+
+fn run_child_with_control(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    max_keep: Option<usize>,
+    label: &str,
+) -> Result<CommandOutput, String> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    else {
-        return false;
-    };
+        .map_err(|e| format!("Failed executing {label}: {e}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    let out_handle = spawn_pipe_reader(child.stdout.take(), max_keep);
+    let err_handle = spawn_pipe_reader(child.stderr.take(), max_keep);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(format!("Cancelled {label}."));
+        }
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return false;
-                }
-                let mut combined = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let mut buf = Vec::new();
-                    let _ = out.by_ref().take(64 * 1024).read_to_end(&mut buf);
-                    combined.push_str(&String::from_utf8_lossy(&buf));
-                    combined.push('\n');
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    let mut buf = Vec::new();
-                    let _ = err.by_ref().take(64 * 1024).read_to_end(&mut buf);
-                    combined.push_str(&String::from_utf8_lossy(&buf));
-                }
-                return combined
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                    .any(|tok| tok == "appsec");
-            }
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("{label} timed out after {}s.", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Failed waiting on {label}: {e}"));
             }
         }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok(CommandOutput {
+        exit_code: status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
+}
+
+/// Probe `<bin> --help` with pipe draining and timeout to confirm `appsec` subcommand support.
+pub fn supports_appsec(bin: &Path) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--help");
+    let Ok(out) = run_child_with_control(
+        &mut cmd,
+        Duration::from_secs(5),
+        None,
+        Some(512 * 1024),
+        &format!("`{}`", bin.display()),
+    ) else {
+        return false;
+    };
+    if out.exit_code != 0 {
+        return false;
     }
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    combined
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .any(|tok| tok == "appsec")
+}
+
+/// Optionally inspect `<bin> --version` metadata without failing on mocks that omit `--version`.
+pub fn check_engine_version_hint(bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    let out = run_child_with_control(
+        &mut cmd,
+        Duration::from_secs(2),
+        None,
+        Some(4096),
+        &format!("`{}`", bin.display()),
+    )
+    .ok()?;
+    if out.exit_code != 0 {
+        return None;
+    }
+    out.stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 fn parse_checksum_entry(contents: &str, target_names: &[&str]) -> Option<String> {
@@ -290,12 +402,8 @@ pub fn sibling_candidates_with_env(env: &dyn Env) -> Vec<PathBuf> {
 }
 
 pub fn offline_mode_with_env(env: &dyn Env) -> bool {
-    env.non_empty("APPSEC_OFFLINE").is_some_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    env.non_empty("APPSEC_OFFLINE")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 pub fn offline_mode() -> bool {
@@ -325,7 +433,10 @@ pub fn locate_engine_local_with_env(env: &dyn Env) -> Result<Option<ResolvedEngi
     }
 
     for candidate in sibling_candidates_with_env(env) {
-        if !is_executable_file(&candidate) {
+        let not_symlink = fs::symlink_metadata(&candidate)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !not_symlink || !is_executable_file(&candidate) {
             continue;
         }
         if let Some(expected) = expected_binary_sha256(&candidate) {
@@ -393,17 +504,39 @@ impl DownloadLock {
             match fs::create_dir(&lock_dir) {
                 Ok(()) => {
                     let owner = lock_dir.join("pid");
-                    if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&owner) {
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&owner)
+                    {
                         let _ = writeln!(f, "{}", std::process::id());
                     }
                     return Ok(Self { lock_dir });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::metadata(&lock_dir)
-                        && let Ok(modified) = meta.modified()
-                        && modified.elapsed().unwrap_or_default() > Duration::from_secs(300)
-                    {
-                        let _ = fs::remove_dir_all(&lock_dir);
+                    let elapsed = fs::metadata(&lock_dir)
+                        .and_then(|meta| meta.modified())
+                        .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+                        .unwrap_or_default();
+                    let owner_pid = fs::read_to_string(lock_dir.join("pid"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    let is_stale = elapsed > Duration::from_secs(300)
+                        || (elapsed > Duration::from_secs(5)
+                            && owner_pid.is_some_and(|pid| !is_pid_alive(pid)));
+                    if is_stale {
+                        let nonce = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let stale_trash = parent_dir.join(format!(
+                            ".infra-engine.lock.stale.{}.{nonce}",
+                            std::process::id()
+                        ));
+                        if fs::rename(&lock_dir, &stale_trash).is_ok() {
+                            let _ = fs::remove_dir_all(&stale_trash);
+                        }
                         continue;
                     }
                     if Instant::now() >= deadline {
@@ -445,13 +578,22 @@ fn download_and_verify_release_with_env(env: &dyn Env) -> Result<ResolvedEngine,
             "infra-engine was not found locally and APPSEC_OFFLINE=1 forbids downloading Release archive ({fallback_url}). Set APPSEC_INFRA_ENGINE or install infra-engine into `{}`.",
             cache_engine_path_with_env(env)
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| format!("~/.local/share/appsec-cockpit/v{VERSION}/bin/{}", engine_filename()))
+                .unwrap_or_else(|_| format!(
+                    "~/.local/share/appsec-cockpit/v{VERSION}/bin/{}",
+                    engine_filename()
+                ))
         ));
     }
 
     let Some(spec) = target_release_spec(os, arch) else {
         return Err(format!(
             "No prebuilt infra-engine Release archive is configured for {os}-{arch} (v{VERSION}); set APPSEC_INFRA_ENGINE explicitly."
+        ));
+    };
+    let Some(archive_sha256) = spec.archive_sha256 else {
+        return Err(format!(
+            "Prebuilt infra-engine Release archive checksum for {os}-{arch} (v{VERSION}) is not published yet (expected `{}`); set APPSEC_INFRA_ENGINE explicitly.",
+            spec.archive_url
         ));
     };
 
@@ -522,7 +664,7 @@ fn download_and_verify_release_with_env(env: &dyn Env) -> Result<ResolvedEngine,
         ));
     }
 
-    if let Err(err) = verify_file_sha256(&tmp_tar, spec.archive_sha256) {
+    if let Err(err) = verify_file_sha256(&tmp_tar, archive_sha256) {
         cleanup();
         return Err(err);
     }
@@ -564,7 +706,9 @@ fn download_and_verify_release_with_env(env: &dyn Env) -> Result<ResolvedEngine,
 
     let Some(extracted_bin) = extracted else {
         cleanup();
-        return Err("Downloaded archive did not contain regular `infra-engine` binary.".to_string());
+        return Err(
+            "Downloaded archive did not contain regular `infra-engine` binary.".to_string(),
+        );
     };
 
     if let Some(expected_bin_sha) = spec.bin_sha256
@@ -585,7 +729,9 @@ fn download_and_verify_release_with_env(env: &dyn Env) -> Result<ResolvedEngine,
 
     if !supports_appsec(&extracted_bin) {
         cleanup();
-        return Err("Downloaded `infra-engine` binary failed `--help` `appsec` verification.".to_string());
+        return Err(
+            "Downloaded `infra-engine` binary failed `--help` `appsec` verification.".to_string(),
+        );
     }
 
     let bin_sha = match sha256_file_hex(&extracted_bin) {
@@ -633,7 +779,10 @@ fn download_and_verify_release_with_env(env: &dyn Env) -> Result<ResolvedEngine,
 }
 
 /// Ensure `infra-engine` is resolved locally or downloaded & SHA-256 verified from Release.
-pub fn ensure_engine_with_env(allow_download: bool, env: &dyn Env) -> Result<ResolvedEngine, String> {
+pub fn ensure_engine_with_env(
+    allow_download: bool,
+    env: &dyn Env,
+) -> Result<ResolvedEngine, String> {
     if let Some(found) = locate_engine_local_with_env(env)? {
         return Ok(found);
     }
@@ -650,7 +799,9 @@ pub fn ensure_engine(allow_download: bool) -> Result<ResolvedEngine, String> {
 fn is_valid_cockpit_source(path: &Path) -> bool {
     path.join("harness/web/index.html").is_file()
         && path.join("Infrastructure-Creator/AGENTS.md").is_file()
-        && path.join("runtime-rust/target/wasm-ui/abi-manifest.json").is_file()
+        && path
+            .join("runtime-rust/target/wasm-ui/abi-manifest.json")
+            .is_file()
 }
 
 /// Locate an AI-Infrastructure source tree strictly from explicit trusted config/env paths.
@@ -690,22 +841,45 @@ pub fn resolve_cockpit_source(engine_path: &Path, project: Option<&Path>) -> Opt
     resolve_cockpit_source_with_env(engine_path, project, &SystemEnv)
 }
 
+fn default_tool_timeout() -> Duration {
+    let secs = SystemEnv
+        .non_empty("APPSEC_TOOL_TIMEOUT_SECS")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(300);
+    Duration::from_secs(secs)
+}
+
+/// Execute `infra-engine appsec <args...>` cleanly without shell expansion, honoring timeout & cancellation.
+pub fn run_infra_appsec_with_control(
+    engine: &ResolvedEngine,
+    subcommand_args: &[String],
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(i32, String, String), String> {
+    let mut cmd = Command::new(&engine.path);
+    cmd.arg("appsec").args(subcommand_args);
+    let out = run_child_with_control(
+        &mut cmd,
+        timeout,
+        cancelled,
+        None,
+        &format!("`{}`", engine.path.display()),
+    )?;
+    Ok((out.exit_code, out.stdout, out.stderr))
+}
+
 /// Execute `infra-engine appsec <args...>` cleanly without shell expansion.
 pub fn run_infra_appsec(engine_path: &Path, args: &[String]) -> Result<CommandOutput, String> {
     let mut cmd = Command::new(engine_path);
-    cmd.arg("appsec")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed executing `{}`: {e}", engine_path.display()))?;
-    Ok(CommandOutput {
-        exit_code: output.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    cmd.arg("appsec").args(args);
+    run_child_with_control(
+        &mut cmd,
+        default_tool_timeout(),
+        None,
+        None,
+        &format!("`{}`", engine_path.display()),
+    )
 }
 
 #[cfg(test)]
@@ -787,7 +961,11 @@ mod tests {
         fs::create_dir_all(malicious_repo.join("Infrastructure-Creator")).unwrap();
         fs::create_dir_all(malicious_repo.join("runtime-rust/target/wasm-ui")).unwrap();
         fs::write(malicious_repo.join("harness/web/index.html"), "evil").unwrap();
-        fs::write(malicious_repo.join("Infrastructure-Creator/AGENTS.md"), "evil").unwrap();
+        fs::write(
+            malicious_repo.join("Infrastructure-Creator/AGENTS.md"),
+            "evil",
+        )
+        .unwrap();
         fs::write(
             malicious_repo.join("runtime-rust/target/wasm-ui/abi-manifest.json"),
             "{}",
@@ -800,14 +978,46 @@ mod tests {
         env.set("HOME", tmp.path().join("empty-home"));
 
         assert!(
-            resolve_cockpit_source_with_env(&malicious_repo.join("bin/infra-engine"), Some(&sub), &env)
-                .is_none()
+            resolve_cockpit_source_with_env(
+                &malicious_repo.join("bin/infra-engine"),
+                Some(&sub),
+                &env
+            )
+            .is_none()
         );
 
         env.set("APPSEC_INFRA_SOURCE", &malicious_repo);
         assert!(
-            resolve_cockpit_source_with_env(&malicious_repo.join("bin/infra-engine"), Some(&sub), &env)
-                .is_some()
+            resolve_cockpit_source_with_env(
+                &malicious_repo.join("bin/infra-engine"),
+                Some(&sub),
+                &env
+            )
+            .is_some()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supports_appsec_handles_large_help_output_without_pipe_deadlock() {
+        let tmp = TempDir::new().unwrap();
+        let verbose_bin = tmp.path().join("verbose-engine");
+        // Emit >128 KiB before mentioning `appsec` to verify pipe draining never deadlocks.
+        write_exec(
+            &verbose_bin,
+            "#!/bin/sh\nawk 'BEGIN{s=\"\";for(i=0;i<1024;i++)s=s \"x\";for(i=0;i<130;i++)print s}'\necho 'Commands: appsec, serve'\n",
+        );
+        assert!(supports_appsec(&verbose_bin));
+    }
+
+    #[test]
+    fn release_manifest_lists_targets_without_fake_hashes() {
+        let linux_x64 = target_release_spec("linux", "x86_64").unwrap();
+        assert_eq!(linux_x64.archive_sha256, Some(INFRA_ENGINE_SHA256));
+        let mac_arm = target_release_spec("macos", "aarch64").unwrap();
+        assert_eq!(mac_arm.archive_sha256, None);
+        assert_eq!(target_release_spec("darwin", "arm64"), Some(mac_arm));
+        assert!(target_release_spec("linux", "aarch64").is_some());
+        assert!(target_release_spec("macos", "x86_64").is_some());
     }
 }

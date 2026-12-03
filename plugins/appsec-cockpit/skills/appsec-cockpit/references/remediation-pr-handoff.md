@@ -31,4 +31,4 @@ Audit workflows (`threat-model`, `authz-idor-matrix`, `taint-sink-audit`, `owasp
      - `appsec_verify_fix` closure verdict & `appsec_gate` result
      - Project test suite commands executed and exact pass counts
      - External DSSE closure attestation reference (`<state_dir>/...`)
-   - If the developer also wants automated PR gating, call `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`), show the template, and write `.github/workflows/appsec-gate.yml` or `.gitlab-ci.yml` only upon explicit approval (with `out` or user-approved edit).
+   - If the developer also wants automated PR gating, call `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`), show the template, and write `.github/workflows/appsec-gate.yml` or `.gitlab-ci.yml` using standard edit tools (`Edit` / `Write`) only upon explicit developer approval. Never pass an in-repo path to `appsec_ci_init`'s `out` parameter (`out` rejects target-repo paths; pass `out` only for external `<state_dir>/artifacts/` exports).

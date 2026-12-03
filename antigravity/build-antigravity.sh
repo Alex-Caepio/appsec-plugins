@@ -25,6 +25,10 @@ SKIP_NAMES = {".DS_Store", "__pycache__"}
 KNOWN_TARBALL_SHA256 = {
     "appsec-cockpit-v0.1.1-linux-x86_64.tar.gz": "775de0f3025b9b43d8e92bbea342bc61b51a5c6149746b2b0481178b33a199e7",
     "infra-engine-v0.1.1-linux-x86_64.tar.gz": "a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a",
+    # Populate checksums below as multi-target release tarballs are published:
+    # "appsec-cockpit-v0.1.1-linux-aarch64.tar.gz": "...",
+    # "appsec-cockpit-v0.1.1-darwin-arm64.tar.gz": "...",
+    # "appsec-cockpit-v0.1.1-darwin-x86_64.tar.gz": "...",
 }
 
 
@@ -73,6 +77,11 @@ def parse_args(argv):
         default=detect_host_target(),
         metavar="OS-ARCH",
         help="Target triple label for output archive naming (default: auto-detected host OS-ARCH).",
+    )
+    parser.add_argument(
+        "--compat-zip",
+        action="store_true",
+        help="Force emitting the un-qualified appsec-cockpit-antigravity.zip compatibility copy (enabled by default only for linux-x86_64).",
     )
     parser.add_argument(
         "--no-compat-zip",
@@ -162,9 +171,58 @@ def read_tar_member(tar_path: pathlib.Path, bin_name: str, expected_tar_sha256: 
     return None
 
 
-def check_binary_capability(bin_name: str, data: bytes, run_exec_check: bool) -> None:
+def check_binary_target_arch(bin_name: str, data: bytes, target: str) -> None:
+    if len(data) < 4:
+        raise ValueError(f"Packaged binary '{bin_name}' is truncated ({len(data)} bytes).")
+    # Portable script wrappers (#!) are accepted for local/CI test harnesses.
+    if data[:2] == b"#!":
+        return
+    # ELF binary
+    if data[:4] == b"\x7fELF":
+        if not target.startswith("linux-"):
+            raise ValueError(f"Packaged '{bin_name}' is Linux ELF, incompatible with target '{target}'.")
+        if len(data) < 20 or data[5] != 1:
+            raise ValueError(f"Packaged '{bin_name}' has unsupported ELF encoding for '{target}'.")
+        e_machine = int.from_bytes(data[18:20], "little")
+        expected_machine = {"linux-x86_64": 0x3E, "linux-aarch64": 0xB7}.get(target)
+        if expected_machine is None or e_machine != expected_machine:
+            raise ValueError(
+                f"Packaged '{bin_name}' ELF e_machine=0x{e_machine:x} does not match target '{target}'."
+            )
+        return
+    # Mach-O 64-bit LE
+    if data[:4] == b"\xcf\xfa\xed\xfe":
+        if not target.startswith("darwin-") or len(data) < 8:
+            raise ValueError(f"Packaged '{bin_name}' is Darwin Mach-O, incompatible with target '{target}'.")
+        cputype = int.from_bytes(data[4:8], "little")
+        expected_cpu = {"darwin-x86_64": 0x01000007, "darwin-arm64": 0x0100000C}.get(target)
+        if expected_cpu is None or cputype != expected_cpu:
+            raise ValueError(
+                f"Packaged '{bin_name}' Mach-O cputype=0x{cputype:x} does not match target '{target}'."
+            )
+        return
+    if data[:4] in (b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        if not target.startswith("darwin-"):
+            raise ValueError(f"Packaged '{bin_name}' is Darwin Mach-O, incompatible with target '{target}'.")
+        return
+    # PE / Windows
+    if data[:2] == b"MZ":
+        if not target.startswith("windows-"):
+            raise ValueError(f"Packaged '{bin_name}' is Windows PE, incompatible with target '{target}'.")
+        return
+    raise ValueError(f"Unrecognized executable binary format for '{bin_name}' (target '{target}').")
+
+
+def check_binary_capability(
+    bin_name: str,
+    data: bytes,
+    run_exec_check: bool,
+    target: str,
+    expected_version: str,
+) -> None:
     if not data:
         raise ValueError(f"Packaged binary '{bin_name}' is empty.")
+    check_binary_target_arch(bin_name, data, target)
     if not run_exec_check:
         return
     with tempfile.TemporaryDirectory(prefix="agy-verify-") as tmpdir:
@@ -178,10 +236,11 @@ def check_binary_capability(bin_name: str, data: bytes, run_exec_check: bool) ->
                 text=True,
                 timeout=15,
             )
-            if proc.returncode != 0 or "appsec-cockpit" not in (proc.stdout + proc.stderr):
+            combined = proc.stdout + proc.stderr
+            if proc.returncode != 0 or "appsec-cockpit" not in combined or expected_version not in combined:
                 raise RuntimeError(
-                    f"Packaged appsec-cockpit failed `--version` check (exit {proc.returncode}): "
-                    f"{proc.stderr.strip() or proc.stdout.strip()}"
+                    f"Packaged appsec-cockpit failed `--version` check for v{expected_version} "
+                    f"(exit {proc.returncode}): {combined.strip()}"
                 )
         elif bin_name == "infra-engine":
             proc = subprocess.run(
@@ -197,11 +256,33 @@ def check_binary_capability(bin_name: str, data: bytes, run_exec_check: bool) ->
                 )
 
 
+def binary_is_stale_against_sources(repo_root: pathlib.Path, bin_path: pathlib.Path) -> bool:
+    if not bin_path.is_file():
+        return True
+    bin_mtime = bin_path.stat().st_mtime
+    pkg_dir = repo_root / "plugins" / "appsec-cockpit"
+    watch = [pkg_dir / "Cargo.toml", pkg_dir / "Cargo.lock"]
+    src_dir = pkg_dir / "src"
+    if src_dir.is_dir():
+        watch.extend(p for p in src_dir.rglob("*") if p.is_file())
+    return any(p.is_file() and p.stat().st_mtime > bin_mtime for p in watch)
+
+
+def find_cargo_bin() -> str | None:
+    which = shutil.which("cargo")
+    if which:
+        return which
+    cargo_home = pathlib.Path(os.environ.get("CARGO_HOME") or (pathlib.Path.home() / ".cargo"))
+    cand = cargo_home / "bin" / "cargo"
+    return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else None
+
+
 def try_cargo_build_cockpit(repo_root: pathlib.Path) -> pathlib.Path | None:
     manifest = repo_root / "plugins" / "appsec-cockpit" / "Cargo.toml"
-    if not manifest.is_file() or shutil.which("cargo") is None:
+    cargo_bin = find_cargo_bin()
+    if not manifest.is_file() or cargo_bin is None:
         return None
-    cmd = ["cargo", "build", "--manifest-path", str(manifest), "--release", "--locked"]
+    cmd = [cargo_bin, "build", "--manifest-path", str(manifest), "--release", "--locked"]
     offline_env = os.environ.get("APPSEC_OFFLINE", "").strip().lower()
     if offline_env in {"1", "true", "yes", "on"}:
         cmd.append("--offline")
@@ -209,6 +290,33 @@ def try_cargo_build_cockpit(repo_root: pathlib.Path) -> pathlib.Path | None:
     subprocess.run(cmd, check=True)
     built = repo_root / "plugins" / "appsec-cockpit" / "target" / "release" / "appsec-cockpit"
     return built if built.is_file() else None
+
+
+def ensure_engine_via_cockpit(cockpit_bytes: bytes, cached_bin_dir: pathlib.Path) -> pathlib.Path | None:
+    offline_env = os.environ.get("APPSEC_OFFLINE", "").strip().lower()
+    if offline_env in {"1", "true", "yes", "on"}:
+        return None
+    with tempfile.TemporaryDirectory(prefix="agy-ensure-engine-") as tmpdir:
+        tmp_cockpit = pathlib.Path(tmpdir) / "appsec-cockpit"
+        tmp_cockpit.write_bytes(cockpit_bytes)
+        os.chmod(tmp_cockpit, 0o755)
+        proc = subprocess.run(
+            [str(tmp_cockpit), "ensure-engine", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            return None
+        try:
+            info = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            info = {}
+        ep = info.get("engine_path")
+        if isinstance(ep, str) and pathlib.Path(ep).is_file():
+            return pathlib.Path(ep)
+    cand = cached_bin_dir / "infra-engine"
+    return cand if cand.is_file() else None
 
 
 def resolve_binary_bytes(
@@ -220,15 +328,17 @@ def resolve_binary_bytes(
     dist_sums: dict[str, str],
     expected_bin_sha256: str | None,
     run_exec_check: bool,
+    target: str,
+    expected_version: str,
     cargo_fallback_fn=None,
+    prefer_cargo_rebuild: bool = False,
 ) -> tuple[bytes, str, str]:
-    candidates: list[pathlib.Path] = []
+    explicit_paths: list[pathlib.Path] = []
     if explicit_cli:
-        candidates.append(pathlib.Path(explicit_cli).expanduser())
+        explicit_paths.append(pathlib.Path(explicit_cli).expanduser())
     env_val = os.environ.get(env_var)
     if env_val:
-        candidates.append(pathlib.Path(env_val).expanduser())
-    candidates.extend(candidate_paths)
+        explicit_paths.append(pathlib.Path(env_val).expanduser())
 
     def finalize(data: bytes, source: str) -> tuple[bytes, str, str]:
         digest = sha256_bytes(data)
@@ -237,12 +347,28 @@ def resolve_binary_bytes(
                 f"SHA-256 verification failed for {bin_name} ({source}): "
                 f"expected {expected_bin_sha256.lower()}, got {digest}"
             )
-        check_binary_capability(bin_name, data, run_exec_check)
+        check_binary_capability(bin_name, data, run_exec_check, target, expected_version)
         return data, source, digest
 
-    for path in candidates:
+    for path in explicit_paths:
         if path.is_file():
             return finalize(path.read_bytes(), str(path))
+
+    if prefer_cargo_rebuild and cargo_fallback_fn is not None:
+        built = cargo_fallback_fn()
+        if built is not None and built.is_file():
+            return finalize(built.read_bytes(), str(built))
+
+    for path in candidate_paths:
+        if path.is_file():
+            data = path.read_bytes()
+            try:
+                return finalize(data, str(path))
+            except ValueError:
+                # Skip wrong-architecture host binaries when cross-targeting unless explicitly specified.
+                if target != detect_host_target():
+                    continue
+                raise
 
     for tar_path in tar_paths:
         expected_tar = dist_sums.get(tar_path.name) or KNOWN_TARBALL_SHA256.get(tar_path.name)
@@ -261,7 +387,7 @@ def resolve_binary_bytes(
         if p.is_file():
             return finalize(p.read_bytes(), str(p))
 
-    searched = ", ".join(str(p) for p in candidates + tar_paths)
+    searched = ", ".join(str(p) for p in explicit_paths + candidate_paths + tar_paths)
     raise FileNotFoundError(f"Missing compiled binary '{bin_name}'. Checked: {searched}")
 
 
@@ -271,6 +397,9 @@ def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[
     mcp_json_path = ext_dir / "mcp_config.json"
     hooks_json_path = ext_dir / "hooks.json"
     marketplace_path = repo_root / "antigravity" / "marketplace.json"
+    agents_md_path = ext_dir / "rules" / "AGENTS.md"
+    launcher_path = ext_dir / "scripts" / "run-appsec-cockpit"
+    canon_launcher_path = repo_root / "plugins" / name / "scripts" / "run-appsec-cockpit"
 
     plugin_meta = json.loads(plugin_json_path.read_text(encoding="utf-8"))
     mcp_meta = json.loads(mcp_json_path.read_text(encoding="utf-8"))
@@ -283,6 +412,26 @@ def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[
         raise ValueError(f"{mcp_json_path}: missing mcpServers")
     if not isinstance(hooks_meta, dict) or not hooks_meta:
         raise ValueError(f"{hooks_json_path}: expected non-empty hook object")
+    logo_rel = plugin_meta.get("logo")
+    if logo_rel and not (ext_dir / logo_rel).is_file():
+        raise ValueError(f"{plugin_json_path}: missing logo asset '{logo_rel}'")
+
+    if not agents_md_path.is_file():
+        raise ValueError(f"Missing Antigravity rule file: {agents_md_path}")
+    agents_bytes = agents_md_path.read_bytes()
+    if len(agents_bytes) > 24000:
+        raise ValueError(f"{agents_md_path}: exceeds 24000-byte limit ({len(agents_bytes)} bytes)")
+    if agents_bytes.decode("utf-8").startswith("---"):
+        raise ValueError(f"{agents_md_path}: must not contain YAML frontmatter")
+
+    if not launcher_path.is_file() or not os.access(launcher_path, os.X_OK):
+        raise ValueError(f"Missing or non-executable launcher: {launcher_path}")
+    if canon_launcher_path.is_file() and launcher_path.read_bytes() != canon_launcher_path.read_bytes():
+        raise ValueError(f"Launcher parity drift between {canon_launcher_path} and {launcher_path}")
+
+    sync_script = repo_root / "scripts" / "sync-skills.py"
+    if sync_script.is_file():
+        subprocess.run([sys.executable, str(sync_script), "--check"], cwd=repo_root, check=True)
 
     market_entry = next(
         (p for p in market_meta.get("plugins", []) if p.get("name") == name),
@@ -331,20 +480,20 @@ def collect_plugin_entries(
     cockpit_tars = []
     engine_tars = []
     if dist_dir.is_dir():
-        cockpit_tars = sorted(dist_dir.glob(f"appsec-cockpit-*-{args.target}.tar.gz")) or sorted(
-            dist_dir.glob("appsec-cockpit-*.tar.gz")
-        )
-        engine_tars = sorted(dist_dir.glob(f"infra-engine-*-{args.target}.tar.gz")) or sorted(
-            dist_dir.glob("infra-engine-*.tar.gz")
-        )
+        cockpit_tars = sorted(dist_dir.glob(f"appsec-cockpit-*-{args.target}.tar.gz"))
+        engine_tars = sorted(dist_dir.glob(f"infra-engine-*-{args.target}.tar.gz"))
+
+    target_release_bin = repo_root / "plugins" / "appsec-cockpit" / "target" / "release" / "appsec-cockpit"
+    can_build_host = (not args.no_build) and (args.target == detect_host_target())
+    prefer_rebuild = can_build_host and binary_is_stale_against_sources(repo_root, target_release_bin)
 
     cockpit_bytes, cockpit_src, cockpit_sha = resolve_binary_bytes(
         "appsec-cockpit",
         args.appsec_cockpit_bin,
         "APPSEC_COCKPIT_BIN",
         [
+            target_release_bin,
             repo_root / "plugins" / "appsec-cockpit" / "bin" / "appsec-cockpit",
-            repo_root / "plugins" / "appsec-cockpit" / "target" / "release" / "appsec-cockpit",
             src_dir / "bin" / "appsec-cockpit",
             cached_bin_dir / "appsec-cockpit",
         ],
@@ -352,10 +501,18 @@ def collect_plugin_entries(
         dist_sums,
         args.appsec_cockpit_sha256,
         run_exec_check,
-        cargo_fallback_fn=(None if args.no_build else (lambda: try_cargo_build_cockpit(repo_root))),
+        args.target,
+        version,
+        cargo_fallback_fn=(lambda: try_cargo_build_cockpit(repo_root)) if can_build_host else None,
+        prefer_cargo_rebuild=prefer_rebuild,
     )
     entries.append(("bin/appsec-cockpit", cockpit_bytes, True))
 
+    engine_fallback_fn = (
+        (lambda: ensure_engine_via_cockpit(cockpit_bytes, cached_bin_dir))
+        if can_build_host
+        else None
+    )
     engine_bytes, engine_src, engine_sha = resolve_binary_bytes(
         "infra-engine",
         args.infra_engine_bin,
@@ -369,6 +526,9 @@ def collect_plugin_entries(
         dist_sums,
         args.infra_engine_sha256,
         run_exec_check,
+        args.target,
+        version,
+        cargo_fallback_fn=engine_fallback_fn,
     )
     entries.append(("bin/infra-engine", engine_bytes, True))
 
@@ -465,7 +625,8 @@ def main():
             dist_dir.mkdir(parents=True, exist_ok=True)
             qualified_zip = dist_dir / f"{name}-antigravity-{args.target}.zip"
             _, digest, _ = write_reproducible_zip(qualified_zip, entries)
-            if not args.no_compat_zip:
+            emit_compat = (not args.no_compat_zip) and (args.compat_zip or args.target == "linux-x86_64")
+            if emit_compat:
                 compat_zip = dist_dir / f"{name}-antigravity.zip"
                 compat_zip.write_bytes(qualified_zip.read_bytes())
                 print(f"{digest}  {compat_zip.name} ({compat_zip.stat().st_size} bytes)")

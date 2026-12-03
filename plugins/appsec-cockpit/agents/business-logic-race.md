@@ -12,8 +12,8 @@ Inspect multi-step workflows, transactions, locks, and replay defenses for logic
 
 ## Instructions
 
-1. Follow the `business-logic-race` skill completely in read-only target mode (`appsec_status`, `appsec_scan`).
-2. Write `<state_dir>/artifacts/business-logic-race-<scope>.md` using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
+1. Read and follow [SKILL.md](../skills/business-logic-race/SKILL.md) in read-only target mode (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`).
+2. Write `<state_dir>/artifacts/business-logic-race-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 3. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format

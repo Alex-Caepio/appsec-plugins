@@ -1,11 +1,12 @@
-//! MCP tool specifications (15 tools), Antigravity UI entrypoints, and schema-driven validation.
+//! MCP tool specifications (15 model-visible tools + 1 app-only UI paging helper), Antigravity UI entrypoints, and schema-driven validation.
 
 use super::ui::UI_RESOURCE_URI;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_COCKPIT_PORT: u16 = 18766;
+pub const UI_PAGE_TOOL_NAME: &str = "appsec_ui_findings_page";
 
 struct ToolMetaCfg<'a> {
     name: &'a str,
@@ -19,6 +20,7 @@ struct ToolMetaCfg<'a> {
     open_world: bool,
     ui_uri: Option<&'a str>,
     ui_entrypoints: bool,
+    ui_visibility: Option<&'a [&'a str]>,
 }
 
 fn tool_spec(cfg: ToolMetaCfg<'_>) -> Value {
@@ -41,13 +43,18 @@ fn tool_spec(cfg: ToolMetaCfg<'_>) -> Value {
         }
     });
 
-    if let Some(uri) = cfg.ui_uri {
+    if cfg.ui_uri.is_some() || cfg.ui_visibility.is_some() {
+        let mut ui_meta = Map::new();
+        if let Some(uri) = cfg.ui_uri {
+            ui_meta.insert("resourceUri".to_string(), json!(uri));
+        }
+        if let Some(vis) = cfg.ui_visibility {
+            ui_meta.insert("visibility".to_string(), json!(vis));
+        }
         let mut meta = json!({
-            "ui": {
-                "resourceUri": uri
-            }
+            "ui": Value::Object(ui_meta)
         });
-        if cfg.ui_entrypoints {
+        if cfg.ui_entrypoints && cfg.ui_uri.is_some() {
             meta["com.google.antigravity/ui"] = json!({
                 "entrypoints": [
                     { "type": "aux_pane", "title": "AppSec Cockpit" },
@@ -68,7 +75,7 @@ pub fn canonical_tool_name(name: &str) -> &str {
     }
 }
 
-/// Exact 15 MCP tools advertised via `tools/list`.
+/// Exact 15 model-visible `appsec_*` MCP tools plus the `appsec_ui_findings_page` UI-only helper advertised via `tools/list`.
 pub fn tools_list() -> Vec<Value> {
     vec![
         tool_spec(ToolMetaCfg {
@@ -84,8 +91,9 @@ pub fn tools_list() -> Vec<Value> {
             destructive: false,
             idempotent: true,
             open_world: false,
-            ui_uri: None,
+            ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_scan",
@@ -102,7 +110,11 @@ pub fn tools_list() -> Vec<Value> {
                 "vex": {"type": "string", "description": "CycloneDX VEX / OpenVEX document path."},
                 "ignore_vex_not_affected": {"type": "boolean", "description": "Exclude VEX not_affected findings."},
                 "standard": {"type": "string", "enum": ["asvs_v4", "asvs_v5"], "description": "OWASP ASVS taxonomy version."},
-                "format": {"type": "string", "enum": ["json", "sarif"], "description": "Output format (default: json)."}
+                "format": {"type": "string", "enum": ["json", "sarif"], "description": "Output format (default: json)."},
+                "summary_only": {"type": "boolean", "description": "Return counts and summary metadata without full findings list."},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter findings to severity >= threshold."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum findings to return (1-500)."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into findings."}
             }),
             required: vec!["project"],
             read_only: true,
@@ -111,6 +123,7 @@ pub fn tools_list() -> Vec<Value> {
             open_world: false,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_domain_audit",
@@ -126,8 +139,9 @@ pub fn tools_list() -> Vec<Value> {
             destructive: false,
             idempotent: true,
             open_world: false,
-            ui_uri: None,
+            ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_redteam",
@@ -147,8 +161,9 @@ pub fn tools_list() -> Vec<Value> {
             destructive: false,
             idempotent: false,
             open_world: true,
-            ui_uri: None,
+            ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_crosswalk",
@@ -158,8 +173,13 @@ pub fn tools_list() -> Vec<Value> {
                 "project": {"type": "string", "description": "Existing target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
                 "asvs_version": {"type": "string", "enum": ["asvs_v4", "asvs_v5", "v4", "v5", "4", "5", "4.0", "5.0"], "description": "OWASP ASVS version (default: asvs_v4)."},
+                "standard": {"type": "string", "enum": ["asvs_v4", "asvs_v5"], "description": "Canonical OWASP ASVS standard alias (asvs_v4 or asvs_v5)."},
                 "framework": {"type": "string", "enum": ["nist_ssdf", "pci_dss_v4", "soc2", "iso_27001", "all"], "description": "Target compliance framework filter."},
-                "format": {"type": "string", "enum": ["json", "md"], "description": "Output format (default: json)."}
+                "format": {"type": "string", "enum": ["json", "md"], "description": "Output format (default: json)."},
+                "summary_only": {"type": "boolean", "description": "Return summary readiness counts without full control rows."},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Optional severity filter when control findings are embedded."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum control rows to return (1-500)."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into control rows."}
             }),
             required: vec!["project"],
             read_only: true,
@@ -168,6 +188,7 @@ pub fn tools_list() -> Vec<Value> {
             open_world: false,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_sarif",
@@ -177,6 +198,7 @@ pub fn tools_list() -> Vec<Value> {
                 "project": {"type": "string", "description": "Existing target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
                 "base": {"type": "string", "description": "Git base ref/commit."},
+                "target": {"type": "string", "description": "Git target ref/commit (default: current workspace)."},
                 "baseline": {"type": "string", "description": "Baseline SARIF 2.1.0 or prior scan JSON path."},
                 "new_only": {"type": "boolean", "description": "Suppress baseline matches and retain net-new/regressed findings."},
                 "vex": {"type": "string", "description": "CycloneDX VEX / OpenVEX file path."},
@@ -187,11 +209,12 @@ pub fn tools_list() -> Vec<Value> {
             }),
             required: vec!["project"],
             read_only: false,
-            destructive: true,
+            destructive: false,
             idempotent: true,
             open_world: false,
             ui_uri: None,
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_verify_fix",
@@ -208,12 +231,13 @@ pub fn tools_list() -> Vec<Value> {
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Check timeout in seconds (1-600)."}
             }),
             required: vec!["project"],
-            read_only: false,
+            read_only: true,
             destructive: false,
             idempotent: true,
             open_world: false,
-            ui_uri: None,
+            ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_remediate",
@@ -229,11 +253,12 @@ pub fn tools_list() -> Vec<Value> {
             }),
             required: vec!["project", "finding_id"],
             read_only: false,
-            destructive: true,
+            destructive: false,
             idempotent: false,
             open_world: false,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_gate",
@@ -256,7 +281,11 @@ pub fn tools_list() -> Vec<Value> {
                 "max_open": {"type": "integer", "minimum": 0, "description": "Fail when open findings exceed count."},
                 "presets": {"type": "array", "items": {"type": "string"}, "description": "Optional scanner presets."},
                 "standard": {"type": "string", "enum": ["asvs_v4", "asvs_v5"], "description": "OWASP ASVS standard version."},
-                "format": {"type": "string", "enum": ["json", "sarif"], "description": "Output format (default: json)."}
+                "format": {"type": "string", "enum": ["json", "sarif"], "description": "Output format (default: json)."},
+                "summary_only": {"type": "boolean", "description": "Return gate verdict and counts without full findings list."},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter findings to severity >= threshold."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum findings to return (1-500)."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into findings."}
             }),
             required: vec!["project"],
             read_only: true,
@@ -265,6 +294,7 @@ pub fn tools_list() -> Vec<Value> {
             open_world: false,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_portfolio",
@@ -281,7 +311,11 @@ pub fn tools_list() -> Vec<Value> {
                 "sort": {"type": "string", "enum": ["risk_desc", "open_desc", "asvs_asc", "name_asc", "sla_desc", "kev_desc"], "description": "Sort key."},
                 "dsse": {"type": "boolean", "description": "Include signed DSSE/in-toto portfolio attestation."},
                 "scan": {"type": "boolean", "description": "Force headless scan of passed projects before rollup."},
-                "format": {"type": "string", "enum": ["json", "md", "dsse", "intoto"], "description": "Output format."}
+                "format": {"type": "string", "enum": ["json", "md", "dsse", "intoto"], "description": "Output format."},
+                "summary_only": {"type": "boolean", "description": "Return aggregate summary without per-project rows."},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Optional minimum severity filter when findings are embedded."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum projects to return (1-500)."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into projects."}
             }),
             required: vec![],
             read_only: true,
@@ -290,6 +324,7 @@ pub fn tools_list() -> Vec<Value> {
             open_world: false,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: true,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_sync_threat_intel",
@@ -310,6 +345,7 @@ pub fn tools_list() -> Vec<Value> {
             open_world: true,
             ui_uri: None,
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_ci_init",
@@ -328,6 +364,7 @@ pub fn tools_list() -> Vec<Value> {
             open_world: false,
             ui_uri: None,
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_cockpit_url",
@@ -346,6 +383,7 @@ pub fn tools_list() -> Vec<Value> {
             open_world: false,
             ui_uri: None,
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_cockpit_stop",
@@ -358,11 +396,12 @@ pub fn tools_list() -> Vec<Value> {
             }),
             required: vec![],
             read_only: false,
-            destructive: false,
+            destructive: true,
             idempotent: true,
             open_world: false,
             ui_uri: None,
             ui_entrypoints: false,
+            ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
             name: "appsec_ensure_engine",
@@ -378,6 +417,29 @@ pub fn tools_list() -> Vec<Value> {
             open_world: true,
             ui_uri: None,
             ui_entrypoints: false,
+            ui_visibility: None,
+        }),
+        tool_spec(ToolMetaCfg {
+            name: UI_PAGE_TOOL_NAME,
+            title: "AppSec Cockpit UI Page",
+            description: "App-only pagination and filtering over cached AppSec scan, gate, secret receipt, and portfolio payloads.",
+            properties: json!({
+                "project": {"type": "string", "description": "Optional target project root directory."},
+                "state_dir": {"type": "string", "description": "Optional external state directory."},
+                "kind": {"type": "string", "enum": ["findings", "secret_receipts", "portfolio"], "description": "Cached dataset slice to query (default: findings)."},
+                "search": {"type": "string", "description": "Case-insensitive substring filter."},
+                "severity": {"type": "string", "enum": ["all", "critical", "high", "medium", "low", "info"], "description": "Minimum or exact severity filter."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset (default: 0)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Page size (default: 50, max: 200)."}
+            }),
+            required: vec![],
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+            ui_uri: None,
+            ui_entrypoints: false,
+            ui_visibility: Some(&["app"]),
         }),
     ]
 }
@@ -396,7 +458,9 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
                 return Err(format!("Argument `{key}` must be a non-empty string."));
             }
             if s.contains('\0') || s.contains('\n') || s.contains('\r') {
-                return Err(format!("Argument `{key}` contains invalid control characters."));
+                return Err(format!(
+                    "Argument `{key}` contains invalid control characters."
+                ));
             }
         }
         Some("boolean") => {
@@ -507,7 +571,9 @@ pub fn reject_flag_injection(key: &str, val: &str) -> Result<String, String> {
         return Err(format!("Argument `{key}` cannot be empty."));
     }
     if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err(format!("Argument `{key}` contains invalid control characters."));
+        return Err(format!(
+            "Argument `{key}` contains invalid control characters."
+        ));
     }
     if trimmed.starts_with('-') {
         return Err(format!(
@@ -522,27 +588,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tools_list_has_15_tools_with_accurate_annotations_and_ui_meta() {
+    fn tools_list_has_16_tools_with_accurate_annotations_and_ui_meta() {
         let list = tools_list();
-        assert_eq!(list.len(), 15);
+        assert_eq!(list.len(), 16);
         let find = |n: &str| list.iter().find(|t| t["name"] == n).unwrap().clone();
 
         assert_eq!(find("appsec_redteam")["annotations"]["readOnlyHint"], false);
         assert_eq!(find("appsec_redteam")["annotations"]["openWorldHint"], true);
         assert_eq!(find("appsec_sarif")["annotations"]["readOnlyHint"], false);
-        assert_eq!(find("appsec_sarif")["annotations"]["destructiveHint"], true);
-        assert_eq!(find("appsec_ci_init")["annotations"]["destructiveHint"], true);
-        assert_eq!(find("appsec_remediate")["annotations"]["destructiveHint"], true);
+        assert_eq!(
+            find("appsec_sarif")["annotations"]["destructiveHint"],
+            false
+        );
+        assert_eq!(
+            find("appsec_verify_fix")["annotations"]["readOnlyHint"],
+            true
+        );
+        assert_eq!(
+            find("appsec_remediate")["annotations"]["destructiveHint"],
+            false
+        );
+        assert_eq!(
+            find("appsec_ci_init")["annotations"]["destructiveHint"],
+            true
+        );
+        assert_eq!(
+            find("appsec_cockpit_stop")["annotations"]["destructiveHint"],
+            true
+        );
         assert_eq!(
             find("appsec_cockpit_stop")["annotations"]["idempotentHint"],
             true
         );
 
         for ui_tool in [
+            "appsec_status",
             "appsec_scan",
-            "appsec_gate",
+            "appsec_domain_audit",
+            "appsec_redteam",
             "appsec_crosswalk",
+            "appsec_verify_fix",
             "appsec_remediate",
+            "appsec_gate",
             "appsec_portfolio",
         ] {
             assert_eq!(find(ui_tool)["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
@@ -552,6 +639,15 @@ mod tests {
                 .as_array()
                 .is_some()
         );
+        assert_eq!(
+            find(UI_PAGE_TOOL_NAME)["_meta"]["ui"]["visibility"],
+            json!(["app"])
+        );
+        assert!(
+            find(UI_PAGE_TOOL_NAME)["_meta"]["ui"]
+                .get("resourceUri")
+                .is_none()
+        );
     }
 
     #[test]
@@ -560,13 +656,27 @@ mod tests {
         let scan = list.iter().find(|t| t["name"] == "appsec_scan").unwrap();
         let gate = list.iter().find(|t| t["name"] == "appsec_gate").unwrap();
         let rt = list.iter().find(|t| t["name"] == "appsec_redteam").unwrap();
+        let ui_page = list
+            .iter()
+            .find(|t| t["name"] == UI_PAGE_TOOL_NAME)
+            .unwrap();
 
         assert!(validate_args(scan, &json!({"project": null})).is_err());
         assert!(validate_args(scan, &json!({"project": "/tmp", "new_only": "true"})).is_err());
         assert!(validate_args(scan, &json!({"project": "/tmp", "standard": "asvs_v99"})).is_err());
+        assert!(validate_args(scan, &json!({"project": "/tmp", "limit": 0})).is_err());
+        assert!(validate_args(scan, &json!({"project": "/tmp", "min_severity": "high", "limit": 50, "offset": 0, "summary_only": false})).is_ok());
         assert!(validate_args(rt, &json!({"project": "/tmp", "timeout": 0})).is_err());
         assert!(validate_args(rt, &json!({"project": "/tmp", "timeout": 999})).is_err());
         assert!(validate_args(gate, &json!({"project": "/tmp", "fail_on_epss": 1.5})).is_err());
         assert!(validate_args(gate, &json!({"project": "/tmp", "fail_on_epss": 0.7})).is_ok());
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({"kind": "findings", "severity": "high", "offset": 0, "limit": 50})
+            )
+            .is_ok()
+        );
+        assert!(validate_args(ui_page, &json!({"kind": "unknown"})).is_err());
     }
 }

@@ -12,9 +12,9 @@ Turn a confirmed root-cause security flaw into a scoped custom detection rule, p
 
 ## Instructions
 
-1. Follow the `variant-rule-author` skill (`appsec_status`, `appsec_scan`, optional `appsec_sarif`, or `appsec_verify_fix` for existing built-in engine rules).
-2. Validate custom YAML rules against positive/negative fixtures and sweep `<repo-root>` read-only (via local Semgrep CLI or `Grep`/`grep`).
-3. Write rules (`variant-rule-<id>.yaml`), fixtures (`variant-rule-<id>-test.<ext>`), and reports (`variant-rule-author-<id>.md`) solely under `<state_dir>/artifacts/`.
+1. Read and follow [SKILL.md](../skills/variant-rule-author/SKILL.md) (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`, optional `appsec_sarif` or `appsec_verify_fix`).
+2. Validate custom YAML rules against positive/negative fixtures and sweep `<repo-root>` read-only (via local Semgrep CLI or pattern search).
+3. Write rules (`variant-rule-<id>.yaml`), fixtures (`variant-rule-<id>-test.<ext>`), and reports (`variant-rule-author-<id>.md`) solely under `<state_dir>/artifacts/` (slugified `<id>`).
 4. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format

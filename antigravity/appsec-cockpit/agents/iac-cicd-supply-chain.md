@@ -13,9 +13,9 @@ Inspect container images, Kubernetes RBAC/policies, cloud IAM, CI/CD workflows, 
 
 ## Instructions
 
-1. Follow the `iac-cicd-supply-chain` skill (`appsec_status`, `appsec_domain_audit` with `mode: "iac_cicd"`, `appsec_scan`, optional `appsec_portfolio`, `appsec_ci_init`, `appsec_gate`).
+1. Read and follow [SKILL.md](../skills/iac-cicd-supply-chain/SKILL.md) (`appsec_status`, `appsec_domain_audit` with `mode: "iac_cicd"`, `appsec_scan` with `standard: "asvs_v5"`, optional `appsec_portfolio`, `appsec_ci_init`, `appsec_gate`).
 2. Never run builds or Terraform commands, and never print raw hardcoded secrets from IaC/CI files.
-3. Write `<state_dir>/artifacts/iac-cicd-supply-chain-<scope>.md` using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
+3. Write `<state_dir>/artifacts/iac-cicd-supply-chain-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 4. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format

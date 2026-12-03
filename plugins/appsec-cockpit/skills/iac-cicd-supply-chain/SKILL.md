@@ -11,9 +11,7 @@ Evaluate CI/CD pipelines, containers, Kubernetes/Helm/Kustomize, Terraform/cloud
 
 ## Custody & Safety Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md):
-- **Strictly read-only & offline**: Never run `docker build`, `terraform plan`, CI runners, or package install scripts.
-- **Redacted secrets & external `<state_dir>`**: Call `appsec_status` (`project: "<repo-root>"`) to resolve `state_dir`. Write `iac-cicd-supply-chain-<scope>.md` strictly under **`<state_dir>/artifacts/`**, keeping `.tfvars` / CI tokens redacted (`secret_audit.receipts`).
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): never run `docker build`, `terraform plan`, CI runners, or install scripts; resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `iac-cicd-supply-chain-<scope>.md` strictly under `<state_dir>/artifacts/`, and keep `.tfvars`/CI tokens redacted (`secret_audit.receipts`).
 
 ## Procedure
 
@@ -30,6 +28,8 @@ Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/refer
    - Use `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`) to preview fail-closed PR gate workflows and `appsec_gate` (`deny_license`, `fail_on_kev`, `fail_on_epss`) for automated enforcement.
 
 ## Output Template (`<state_dir>/artifacts/iac-cicd-supply-chain-<scope>.md`)
+
+Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/references/audit-standards.md):
 
 ```markdown
 # IaC & CI/CD Supply-Chain Audit: <Scope>

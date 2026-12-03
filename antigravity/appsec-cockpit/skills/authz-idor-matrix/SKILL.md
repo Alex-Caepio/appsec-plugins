@@ -9,30 +9,25 @@ Systematically verify server-side authorization, role checks, and object/tenant 
 
 ## Custody & Evidence Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md):
-- Call `appsec_status` (`project: "<repo-root>"`) to resolve the concrete `state_dir`. Write `authz-idor-matrix-<scope>.md` strictly under **`<state_dir>/artifacts/`** (never inside `<target>`).
-- Never modify `<target>` or read raw secret files.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `authz-idor-matrix-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or read raw secret files.
 
 ## Procedure
 
 1. **Pull Baseline Scan & Authorization Posture**:
-   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`) to inspect prior authz/IDOR findings and `ASVS-V4` / `ASVS5-V8` posture.
-   - Treat previously suppressed or stale `needs_reverify` items as unverified against current code.
+   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`) to inspect prior authz/IDOR findings and `ASVS-V4` / `ASVS5-V8` posture; treat `needs_reverify` or prior suppressions as unverified.
 2. **Enumerate Entry Points & Diff API Schemas**:
-   - Collect HTTP routes, controllers, GraphQL queries/mutations/resolvers, gRPC RPCs, and webhook handlers (`file:line`), noting authn/RBAC/ABAC middleware attached at router vs handler level.
-   - Whenever OpenAPI/Swagger, GraphQL SDL, or `.proto` schemas exist, load [references/api-schema-auditing.md](references/api-schema-auditing.md) to detect shadow endpoints (`API9:2023`), BOPLA/mass-assignment (`API3:2023`), GraphQL resolver/depth gaps, and gRPC interceptor omissions.
+   - Collect HTTP routes, controllers, GraphQL resolvers, gRPC RPCs, and webhook handlers (`file:line`), noting authn/RBAC/ABAC middleware attached at router vs handler level.
+   - Whenever OpenAPI/Swagger, GraphQL SDL, or `.proto` schemas exist, load [references/api-schema-auditing.md](references/api-schema-auditing.md) for shadow endpoints (`API9:2023`), BOPLA/mass-assignment (`API3:2023`), GraphQL resolver/depth gaps, and gRPC interceptor omissions.
 3. **Verify Object Ownership & Tenant Isolation (IDOR / BOLA)**:
-   - For every endpoint accepting object identifiers (`id`, `uuid`, `slug`, `account_id`, `tenant_id`, `file_id`, nested parent/child IDs):
-     - Confirm DB/ORM queries filter by verified principal/tenant (`WHERE id = ? AND tenant_id = ?`), not bare `findById(id)` after a generic role check.
-     - Check batch endpoints, file export/download handlers, and nested child updates.
+   - For every endpoint accepting object identifiers (`id`, `uuid`, `slug`, `account_id`, `tenant_id`, `file_id`, nested parent/child IDs), confirm DB/ORM queries filter by verified principal/tenant (`WHERE id = ? AND tenant_id = ?`) rather than bare `findById(id)`. Check batch, export/download, and nested child handlers.
 4. **Check Privilege Escalation & Fail-Open Guards**:
-   - Verify admin/staff/tenant fields cannot be injected via request bodies (`API3:2023`) or trusted headers (`X-User-Id`, `X-Forwarded-User`, `X-Original-URL`).
-   - Check default-allow / voter-abstain / HTTP verb tampering / missing `else deny` branches.
+   - Verify admin/staff/tenant fields cannot be injected via request bodies (`API3:2023`) or trusted headers (`X-User-Id`, `X-Forwarded-User`, `X-Original-URL`). Check default-allow / voter-abstain / HTTP verb tampering / missing `else deny` branches.
 5. **Build Matrix & Optionally Preview Remediation**:
-   - Document every finding with the standardized schema (`ID`, `Severity`, `Confidence`, `CWE`, `OWASP/ASVS`, `CVSS/KEV/EPSS`, `Location`, `Verified Code Quote`, `Production vs Test/Fixture`).
    - For persisted findings, optionally preview a sandbox-verified ownership patch via `appsec_remediate` (`project`, `finding_id`, `verify: true`, `dsse: true`).
 
 ## Output Template (`<state_dir>/artifacts/authz-idor-matrix-<scope>.md`)
+
+Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/references/audit-standards.md):
 
 ```markdown
 # AuthZ & IDOR Matrix: <Scope>

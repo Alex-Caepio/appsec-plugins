@@ -7,7 +7,47 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Component, Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+/// Check whether an OS process with `pid` is currently alive.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
 
 /// Platform `O_NOFOLLOW` constant for `OpenOptionsExt::custom_flags` without external `libc`.
 #[cfg(unix)]
@@ -89,6 +129,16 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 pub fn canonical_or_missing_with_env(path: &Path, env: &dyn Env) -> Result<PathBuf, String> {
+    canonical_or_missing_depth(path, env, 0)
+}
+
+fn canonical_or_missing_depth(path: &Path, env: &dyn Env, depth: u8) -> Result<PathBuf, String> {
+    if depth > 32 {
+        return Err(format!(
+            "Too many levels of symbolic links resolving `{}`.",
+            path.display()
+        ));
+    }
     let raw = path.to_string_lossy();
     if raw.is_empty() || raw.contains('\0') {
         return Err("Invalid empty or NUL path.".to_string());
@@ -118,9 +168,44 @@ pub fn canonical_or_missing_with_env(path: &Path, env: &dyn Env) -> Result<PathB
         }
     }
     let mut resolved = match existing {
-        Some(anc) => fs::canonicalize(anc)
-            .map_err(|e| format!("Failed canonicalizing `{}`: {e}", anc.display()))?,
-        None => PathBuf::from(Component::RootDir.as_os_str()),
+        Some(anc) => match fs::canonicalize(anc) {
+            Ok(canon) => canon,
+            Err(e) => {
+                let is_symlink = fs::symlink_metadata(anc)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_symlink && let Ok(link_target) = fs::read_link(anc) {
+                    let target_abs = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        anc.parent()
+                            .map(|p| p.join(&link_target))
+                            .unwrap_or(link_target)
+                    };
+                    canonical_or_missing_depth(&target_abs, env, depth + 1)?
+                } else {
+                    return Err(format!("Failed canonicalizing `{}`: {e}", anc.display()));
+                }
+            }
+        },
+        None => {
+            let mut root = PathBuf::new();
+            for comp in abs.components() {
+                match comp {
+                    Component::Prefix(p) => root.push(p.as_os_str()),
+                    Component::RootDir => {
+                        root.push(Component::RootDir.as_os_str());
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if root.as_os_str().is_empty() {
+                PathBuf::from(Component::RootDir.as_os_str())
+            } else {
+                root
+            }
+        }
     };
     for comp in tail_rev.into_iter().rev() {
         match comp {
@@ -151,24 +236,45 @@ fn manifest_is_appsec_cockpit(manifest: &Path) -> bool {
     val.get("name").and_then(Value::as_str) == Some("appsec-cockpit")
 }
 
-/// Returns `true` only when `path` is this plugin's own checkout or installed directory,
-/// allowing third-party plugin repositories to be audited normally.
-pub fn is_plugin_dir_with_env(path: &Path, env: &dyn Env) -> bool {
-    if manifest_is_appsec_cockpit(&path.join(".claude-plugin/plugin.json"))
-        || manifest_is_appsec_cockpit(&path.join(".codex-plugin/plugin.json"))
-        || manifest_is_appsec_cockpit(&path.join("plugin.json"))
+fn has_plugin_markers(dir: &Path) -> bool {
+    if manifest_is_appsec_cockpit(&dir.join(".claude-plugin/plugin.json"))
+        || manifest_is_appsec_cockpit(&dir.join(".codex-plugin/plugin.json"))
+        || manifest_is_appsec_cockpit(&dir.join("plugin.json"))
     {
         return true;
     }
-    if path.join("scripts/run-appsec-cockpit").is_file()
-        && (path.join(".mcp.json").is_file()
-            || path.join("mcp_config.json").is_file()
-            || path.join("Cargo.toml").is_file())
-    {
-        return true;
+    dir.join("scripts/run-appsec-cockpit").is_file()
+        && (dir.join(".mcp.json").is_file()
+            || dir.join("mcp_config.json").is_file()
+            || dir.join("Cargo.toml").is_file())
+}
+
+fn is_plugin_cache_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    let in_plugin_cache = norm.contains("/.codex/plugins/cache/")
+        || norm.contains("/.claude/plugins/cache/")
+        || norm.contains("/.gemini/config/plugins/")
+        || norm.contains("/.antigravity/plugins/");
+    in_plugin_cache && (norm.ends_with("/appsec-cockpit") || norm.contains("/appsec-cockpit/"))
+}
+
+/// Returns `true` only when `path` is inside this plugin's own checkout or installed directory,
+/// allowing third-party plugin repositories and the parent monorepo root to be audited normally.
+pub fn is_plugin_dir_with_env(path: &Path, env: &dyn Env) -> bool {
+    for anc in path.ancestors() {
+        if !anc.as_os_str().is_empty() && (has_plugin_markers(anc) || is_plugin_cache_path(anc)) {
+            return true;
+        }
     }
 
-    let canon_target = canonical_or_missing_with_env(path, env).unwrap_or_else(|_| path.to_path_buf());
+    let canon_target =
+        canonical_or_missing_with_env(path, env).unwrap_or_else(|_| path.to_path_buf());
+    for anc in canon_target.ancestors() {
+        if !anc.as_os_str().is_empty() && (has_plugin_markers(anc) || is_plugin_cache_path(anc)) {
+            return true;
+        }
+    }
+
     for var in [
         "APPSEC_PLUGIN_ROOT",
         "PLUGIN_ROOT",
@@ -177,41 +283,70 @@ pub fn is_plugin_dir_with_env(path: &Path, env: &dyn Env) -> bool {
     ] {
         if let Some(root) = env.non_empty(var) {
             let root_path = PathBuf::from(root);
-            let canon_root =
-                canonical_or_missing_with_env(&root_path, env).unwrap_or(root_path);
-            if canon_target == canon_root
-                && (canon_root.join("scripts/run-appsec-cockpit").is_file()
-                    || manifest_is_appsec_cockpit(&canon_root.join(".claude-plugin/plugin.json"))
-                    || manifest_is_appsec_cockpit(&canon_root.join(".codex-plugin/plugin.json"))
-                    || manifest_is_appsec_cockpit(&canon_root.join("plugin.json")))
+            let canon_root = canonical_or_missing_with_env(&root_path, env).unwrap_or(root_path);
+            let root_is_appsec = canon_root.join("scripts/run-appsec-cockpit").is_file()
+                || manifest_is_appsec_cockpit(&canon_root.join(".claude-plugin/plugin.json"))
+                || manifest_is_appsec_cockpit(&canon_root.join(".codex-plugin/plugin.json"))
+                || manifest_is_appsec_cockpit(&canon_root.join("plugin.json"));
+            if root_is_appsec
+                && (canon_target == canon_root || canon_target.starts_with(&canon_root))
             {
                 return true;
             }
         }
     }
 
-    let norm = canon_target.to_string_lossy().replace('\\', "/");
-    let in_plugin_cache = norm.contains("/.codex/plugins/cache/")
-        || norm.contains("/.claude/plugins/cache/")
-        || norm.contains("/.gemini/config/plugins/")
-        || norm.contains("/.antigravity/plugins/");
-    in_plugin_cache && (norm.ends_with("/appsec-cockpit") || norm.contains("/appsec-cockpit/"))
+    false
 }
 
 pub fn is_plugin_dir(path: &Path) -> bool {
     is_plugin_dir_with_env(path, &SystemEnv)
 }
 
-pub fn inside_dir(candidate: &Path, parent: &Path) -> bool {
+fn paths_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut c_comps = candidate.components();
+        let mut p_comps = parent.components();
+        loop {
+            match (p_comps.next(), c_comps.next()) {
+                (None, _) => return true,
+                (Some(_), None) => return false,
+                (Some(pc), Some(cc)) => {
+                    if !pc
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&cc.as_os_str().to_string_lossy())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == parent || candidate.starts_with(parent)
+    }
+}
+
+pub fn inside_dir_with_env(candidate: &Path, parent: &Path, env: &dyn Env) -> bool {
     let c_lex = normalize_lexical(candidate);
     let p_lex = normalize_lexical(parent);
-    if c_lex == p_lex || c_lex.starts_with(&p_lex) {
+    if paths_equal_or_inside(&c_lex, &p_lex) {
         return true;
     }
-    if let (Ok(c_can), Ok(p_can)) = (canonical_or_missing(candidate), canonical_or_missing(parent)) {
-        return c_can == p_can || c_can.starts_with(&p_can);
+    if let (Ok(c_can), Ok(p_can)) = (
+        canonical_or_missing_with_env(candidate, env),
+        canonical_or_missing_with_env(parent, env),
+    ) {
+        return paths_equal_or_inside(&c_can, &p_can);
     }
     false
+}
+
+pub fn inside_dir(candidate: &Path, parent: &Path) -> bool {
+    inside_dir_with_env(candidate, parent, &SystemEnv)
 }
 
 pub fn validate_project_dir_with_env(raw: &str, env: &dyn Env) -> Result<PathBuf, String> {
@@ -239,8 +374,12 @@ pub fn validate_project_dir_with_env(raw: &str, env: &dyn Env) -> Result<PathBuf
             abs.display()
         ));
     }
-    let canon = fs::canonicalize(&abs)
-        .map_err(|e| format!("Failed canonicalizing target project `{}`: {e}", abs.display()))?;
+    let canon = fs::canonicalize(&abs).map_err(|e| {
+        format!(
+            "Failed canonicalizing target project `{}`: {e}",
+            abs.display()
+        )
+    })?;
     if !canon.is_dir() {
         return Err(format!(
             "Target project `{}` is not a directory.",
@@ -277,9 +416,8 @@ fn default_state_candidate_for_hash(hash16: &str, subdir: &str, env: &dyn Env) -
             .join(subdir)
             .join(hash16)
     } else if let Some(home) = home_dir_with_env(env) {
-        let leaf = if subdir == "projects" { "state" } else { subdir };
-        home.join(".local/share/appsec-cockpit")
-            .join(leaf)
+        home.join(".local/state/appsec-cockpit")
+            .join(subdir)
             .join(hash16)
     } else {
         std::env::temp_dir()
@@ -287,6 +425,33 @@ fn default_state_candidate_for_hash(hash16: &str, subdir: &str, env: &dyn Env) -
             .join(subdir)
             .join(hash16)
     }
+}
+
+fn legacy_state_candidate_for_hash(hash16: &str, subdir: &str, env: &dyn Env) -> Option<PathBuf> {
+    let home = home_dir_with_env(env)?;
+    let leaf = if subdir == "projects" {
+        "state"
+    } else {
+        subdir
+    };
+    Some(
+        home.join(".local/share/appsec-cockpit")
+            .join(leaf)
+            .join(hash16),
+    )
+}
+
+fn select_existing_or_new_state_candidate(
+    new_candidate: PathBuf,
+    legacy_candidate: Option<PathBuf>,
+) -> PathBuf {
+    if fs::symlink_metadata(&new_candidate).is_err()
+        && let Some(legacy) = legacy_candidate
+        && fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        return legacy;
+    }
+    new_candidate
 }
 
 fn validate_external_state_candidate_with_env(
@@ -319,10 +484,8 @@ fn validate_external_state_candidate_with_env(
     for proj in projects {
         let lex_proj = normalize_lexical(proj);
         let canon_proj = canonical_or_missing_with_env(proj, env)?;
-        if lex_state == lex_proj
-            || lex_state.starts_with(&lex_proj)
-            || canon_state == canon_proj
-            || canon_state.starts_with(&canon_proj)
+        if paths_equal_or_inside(&lex_state, &lex_proj)
+            || paths_equal_or_inside(&canon_state, &canon_proj)
         {
             return Err(format!(
                 "Refusing state_dir `{}` inside target project `{}`; AppSec state must stay strictly outside the target repository.",
@@ -334,18 +497,9 @@ fn validate_external_state_candidate_with_env(
     Ok(canon_state)
 }
 
-fn create_private_state_dir(validated: &Path, label: &str) -> Result<(), String> {
-    if fs::symlink_metadata(validated).is_ok() {
-        // Never chmod pre-existing directories (e.g. an existing APPSEC_STATE_DIR not created by us).
+fn create_private_single_dir(dir: &Path, label: &str) -> Result<(), String> {
+    if fs::symlink_metadata(dir).is_ok() {
         return Ok(());
-    }
-    if let Some(parent) = validated.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "Failed creating parent directory for {label} `{}`: {e}",
-                validated.display()
-            )
-        })?;
     }
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -353,21 +507,38 @@ fn create_private_state_dir(validated: &Path, label: &str) -> Result<(), String>
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    match builder.create(validated) {
+    match builder.create(dir) {
         Ok(()) => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(validated, fs::Permissions::from_mode(0o700));
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
             }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(format!(
-            "Failed creating {label} `{}`: {e}",
-            validated.display()
-        )),
+        Err(e) => Err(format!("Failed creating {label} `{}`: {e}", dir.display())),
     }
+}
+
+fn create_private_state_dir(validated: &Path, label: &str) -> Result<(), String> {
+    if fs::symlink_metadata(validated).is_ok() {
+        // Never chmod pre-existing directories (e.g. an existing APPSEC_STATE_DIR not created by us).
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = validated;
+    while fs::symlink_metadata(cur).is_err() {
+        missing.push(cur);
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        create_private_single_dir(dir, label)?;
+    }
+    Ok(())
 }
 
 /// Resolve an external AppSec state directory outside `project`, creating it cleanly.
@@ -377,22 +548,22 @@ pub fn resolve_state_dir_with_env(
     env: &dyn Env,
 ) -> Result<PathBuf, String> {
     let canon_project = canonical_or_missing_with_env(project, env)?;
-    let candidate = if let Some(explicit) =
-        explicit_state_dir.map(str::trim).filter(|s| !s.is_empty())
-    {
-        if explicit.contains('\0') {
-            return Err("Invalid NUL byte in state_dir.".to_string());
-        }
-        PathBuf::from(explicit)
-    } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
-        PathBuf::from(env_state)
-    } else {
-        let hash16 = sha256_prefix16(&canon_project.to_string_lossy());
-        default_state_candidate_for_hash(&hash16, "projects", env)
-    };
+    let candidate =
+        if let Some(explicit) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            if explicit.contains('\0') {
+                return Err("Invalid NUL byte in state_dir.".to_string());
+            }
+            PathBuf::from(explicit)
+        } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
+            PathBuf::from(env_state)
+        } else {
+            let hash16 = sha256_prefix16(&canon_project.to_string_lossy());
+            let new_cand = default_state_candidate_for_hash(&hash16, "projects", env);
+            let legacy_cand = legacy_state_candidate_for_hash(&hash16, "projects", env);
+            select_existing_or_new_state_candidate(new_cand, legacy_cand)
+        };
 
-    let validated =
-        validate_external_state_candidate_with_env(&candidate, &[&canon_project], env)?;
+    let validated = validate_external_state_candidate_with_env(&candidate, &[&canon_project], env)?;
     create_private_state_dir(&validated, "external AppSec state directory")?;
     Ok(validated)
 }
@@ -411,7 +582,9 @@ pub fn peek_existing_state_dir_with_env(project: &Path, env: &dyn Env) -> Option
         PathBuf::from(env_state)
     } else {
         let hash16 = sha256_prefix16(&canon_project.to_string_lossy());
-        default_state_candidate_for_hash(&hash16, "projects", env)
+        let new_cand = default_state_candidate_for_hash(&hash16, "projects", env);
+        let legacy_cand = legacy_state_candidate_for_hash(&hash16, "projects", env);
+        select_existing_or_new_state_candidate(new_cand, legacy_cand)
     };
     let validated =
         validate_external_state_candidate_with_env(&candidate, &[&canon_project], env).ok()?;
@@ -440,29 +613,30 @@ pub fn resolve_portfolio_state_dir_with_env(
         canons.push(canonical_or_missing_with_env(p, env)?);
     }
     let refs: Vec<&Path> = canons.iter().map(PathBuf::as_path).collect();
-    let candidate = if let Some(explicit) =
-        explicit_state_dir.map(str::trim).filter(|s| !s.is_empty())
-    {
-        if explicit.contains('\0') {
-            return Err("Invalid NUL byte in state_dir.".to_string());
-        }
-        PathBuf::from(explicit)
-    } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
-        PathBuf::from(env_state)
-    } else {
-        let mut sorted: Vec<String> = canons
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        sorted.sort();
-        let key = if sorted.is_empty() {
-            "portfolio-global".to_string()
+    let candidate =
+        if let Some(explicit) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            if explicit.contains('\0') {
+                return Err("Invalid NUL byte in state_dir.".to_string());
+            }
+            PathBuf::from(explicit)
+        } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
+            PathBuf::from(env_state)
         } else {
-            sorted.join("\n")
+            let mut sorted: Vec<String> = canons
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            sorted.sort();
+            let key = if sorted.is_empty() {
+                "portfolio-global".to_string()
+            } else {
+                sorted.join("\n")
+            };
+            let hash16 = sha256_prefix16(&key);
+            let new_cand = default_state_candidate_for_hash(&hash16, "portfolio", env);
+            let legacy_cand = legacy_state_candidate_for_hash(&hash16, "portfolio", env);
+            select_existing_or_new_state_candidate(new_cand, legacy_cand)
         };
-        let hash16 = sha256_prefix16(&key);
-        default_state_candidate_for_hash(&hash16, "portfolio", env)
-    };
     let validated = validate_external_state_candidate_with_env(&candidate, &refs, env)?;
     create_private_state_dir(&validated, "external portfolio state directory")?;
     Ok(validated)
@@ -484,22 +658,23 @@ pub fn resolve_threat_intel_state_dir_with_env(
     if let Some(proj) = project {
         return resolve_state_dir_with_env(proj, explicit_state_dir, env);
     }
-    let candidate = if let Some(explicit) =
-        explicit_state_dir.map(str::trim).filter(|s| !s.is_empty())
-    {
-        if explicit.contains('\0') {
-            return Err("Invalid NUL byte in state_dir.".to_string());
-        }
-        PathBuf::from(explicit)
-    } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
-        PathBuf::from(env_state)
-    } else if let Some(xdg_state) = env.non_empty("XDG_STATE_HOME") {
-        PathBuf::from(xdg_state).join("appsec-cockpit/threat-intel")
-    } else if let Some(home) = home_dir_with_env(env) {
-        home.join(".local/share/appsec-cockpit/threat-intel")
-    } else {
-        std::env::temp_dir().join("appsec-cockpit/threat-intel")
-    };
+    let candidate =
+        if let Some(explicit) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            if explicit.contains('\0') {
+                return Err("Invalid NUL byte in state_dir.".to_string());
+            }
+            PathBuf::from(explicit)
+        } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
+            PathBuf::from(env_state)
+        } else if let Some(xdg_state) = env.non_empty("XDG_STATE_HOME") {
+            PathBuf::from(xdg_state).join("appsec-cockpit/threat-intel")
+        } else if let Some(home) = home_dir_with_env(env) {
+            let new_cand = home.join(".local/state/appsec-cockpit/threat-intel");
+            let legacy_cand = home.join(".local/share/appsec-cockpit/threat-intel");
+            select_existing_or_new_state_candidate(new_cand, Some(legacy_cand))
+        } else {
+            std::env::temp_dir().join("appsec-cockpit/threat-intel")
+        };
     let validated = validate_external_state_candidate_with_env(&candidate, &[], env)?;
     create_private_state_dir(&validated, "threat-intel state directory")?;
     Ok(validated)
@@ -532,6 +707,17 @@ fn reject_symlink_or_non_file(path: &Path) -> Result<(), String> {
 
 pub fn create_private_log_file(path: &Path) -> Result<fs::File, String> {
     reject_symlink_or_non_file(path)?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.len() > 256 * 1024
+    {
+        let rotated = PathBuf::from(format!("{}.1", path.display()));
+        reject_symlink_or_non_file(&rotated)?;
+        #[cfg(windows)]
+        if fs::symlink_metadata(&rotated).is_ok() {
+            let _ = fs::remove_file(&rotated);
+        }
+        let _ = fs::rename(path, &rotated);
+    }
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).append(true);
     #[cfg(unix)]
@@ -555,36 +741,82 @@ pub fn create_private_log_file(path: &Path) -> Result<fs::File, String> {
             path.display()
         ));
     }
-    if meta.len() > 256 * 1024 {
-        let _ = file.set_len(0);
-    }
     Ok(file)
 }
 
 pub fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
     reject_symlink_or_non_file(path)?;
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        let nofollow = unix_o_nofollow();
-        if nofollow != 0 {
-            opts.custom_flags(nofollow);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_tag = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+
+    let mut attempt: u32 = 0;
+    let (mut file, tmp_path) = loop {
+        let candidate = parent.join(format!(
+            ".{file_tag}.tmp.{}.{nanos}.{attempt}",
+            std::process::id()
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            let nofollow = unix_o_nofollow();
+            if nofollow != 0 {
+                opts.custom_flags(nofollow);
+            }
         }
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("Failed writing `{}`: {e}", path.display()))?;
+        match opts.open(&candidate) {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 32 => {
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed creating temp file for `{}`: {e}",
+                    path.display()
+                ));
+            }
+        }
+    };
+
     let meta = file
         .metadata()
-        .map_err(|e| format!("Failed inspecting `{}`: {e}", path.display()))?;
+        .map_err(|e| format!("Failed inspecting temp file for `{}`: {e}", path.display()))?;
     if !meta.is_file() {
+        let _ = fs::remove_file(&tmp_path);
         return Err(format!("Refusing non-regular file `{}`.", path.display()));
     }
-    file.write_all(contents.as_bytes())
-        .map_err(|e| format!("Failed writing `{}`: {e}", path.display()))?;
+
+    if let Err(e) = file
+        .write_all(contents.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing `{}`: {e}", path.display()));
+    }
+    drop(file);
+
+    reject_symlink_or_non_file(path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_path);
+    })?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed atomically replacing `{}`: {e}",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -637,11 +869,14 @@ mod tests {
         env.set("APPSEC_STATE_DIR", existing.as_os_str());
         let resolved = resolve_state_dir_with_env(&proj, None, &env).unwrap();
         let mode_after = fs::metadata(&resolved).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode_after, 0o755, "must not chmod pre-existing APPSEC_STATE_DIR");
+        assert_eq!(
+            mode_after, 0o755,
+            "must not chmod pre-existing APPSEC_STATE_DIR"
+        );
 
         let new_portfolio = tmp.path().join("new-portfolio");
         let p_res = resolve_portfolio_state_dir_with_env(
-            &[proj.clone()],
+            std::slice::from_ref(&proj),
             Some(new_portfolio.to_str().unwrap()),
             &env,
         )
@@ -673,5 +908,77 @@ mod tests {
         assert!(create_private_log_file(&link).is_err());
         assert!(write_private_file(&link, "overwrite").is_err());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    #[test]
+    fn unified_state_dir_and_legacy_fallback_and_log_rotation() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let mut env = MockEnv::new(tmp.path(), &tmp.path().join("bin/appsec-cockpit"));
+        env.set("HOME", &home);
+
+        // New default uses ~/.local/state/appsec-cockpit/projects/<hash16>.
+        let resolved = resolve_state_dir_with_env(&proj, None, &env).unwrap();
+        assert!(
+            resolved
+                .to_string_lossy()
+                .contains(".local/state/appsec-cockpit/projects/"),
+            "unexpected state dir: {}",
+            resolved.display()
+        );
+
+        // Legacy ~/.local/share/appsec-cockpit/state/<hash16> is used when present and new path absent.
+        let proj2 = tmp.path().join("legacy-repo");
+        fs::create_dir_all(&proj2).unwrap();
+        let canon2 = canonical_or_missing_with_env(&proj2, &env).unwrap();
+        let h2 = sha256_prefix16(&canon2.to_string_lossy());
+        let legacy_dir = home.join(".local/share/appsec-cockpit/state").join(&h2);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let peeked = peek_existing_state_dir_with_env(&proj2, &env).unwrap();
+        assert_eq!(peeked, fs::canonicalize(&legacy_dir).unwrap());
+        let resolved2 = resolve_state_dir_with_env(&proj2, None, &env).unwrap();
+        assert_eq!(resolved2, peeked);
+
+        // Atomic write_private_file overwrites cleanly without leaving temp files behind.
+        let priv_file = resolved.join("meta.json");
+        write_private_file(&priv_file, "{\"ok\":1}").unwrap();
+        write_private_file(&priv_file, "{\"ok\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&priv_file).unwrap(), "{\"ok\":2}");
+
+        // Log rotation moves oversized server.log -> server.log.1 instead of truncating in place.
+        let log_file = resolved.join("server.log");
+        fs::write(&log_file, vec![b'a'; 256 * 1024 + 10]).unwrap();
+        drop(create_private_log_file(&log_file).unwrap());
+        assert!(resolved.join("server.log.1").is_file());
+        assert_eq!(fs::metadata(&log_file).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_and_plugin_subdir_detection() {
+        let tmp = TempDir::new().unwrap();
+        let env = MockEnv::new(tmp.path(), &tmp.path().join("bin/appsec-cockpit"));
+        let target = tmp.path().join("missing-target");
+        let link = tmp.path().join("dangling");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let resolved = canonical_or_missing_with_env(&link.join("child"), &env).unwrap();
+        assert!(resolved.ends_with("missing-target/child"));
+
+        let self_plugin = tmp.path().join("self-plugin");
+        let self_sub = self_plugin.join("src/nested");
+        fs::create_dir_all(self_plugin.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(&self_sub).unwrap();
+        fs::write(
+            self_plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"appsec-cockpit"}"#,
+        )
+        .unwrap();
+        assert!(is_plugin_dir_with_env(&self_sub, &env));
+        assert!(validate_project_dir_with_env(self_sub.to_str().unwrap(), &env).is_err());
     }
 }

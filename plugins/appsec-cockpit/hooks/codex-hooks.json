@@ -27,7 +27,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|exec_command|shell",
+        "matcher": "Bash|exec_command|shell|shell_command|local_shell|write_stdin",
         "hooks": [
           {
             "type": "command",
@@ -38,7 +38,7 @@
         ]
       },
       {
-        "matcher": "Read|Grep|Glob",
+        "matcher": "Read|Grep|Glob|read_file|grep_search|find_by_name|view_file|grep_files|find_files|list_dir",
         "hooks": [
           {
             "type": "command",

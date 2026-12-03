@@ -4,8 +4,7 @@ description: Run an OWASP Top 10:2021, API Top 10:2023, ASVS 4.0/5.0 (V1-V14 / V
 argument-hint: "[asvs_v5|asvs_v4] [L1|L2|L3] [scope]"
 ---
 
-Run the read-only `owasp-asvs-wstg` workflow for `$ARGUMENTS` using the `owasp-asvs-wstg` skill/subagent.
+Execute the read-only `owasp-asvs-wstg` skill/subagent ([SKILL.md](../skills/owasp-asvs-wstg/SKILL.md)) for `$ARGUMENTS`.
 
-- Call `appsec_status` (`project: "<repo-root>"`) to resolve `state_dir`, then call `appsec_scan` (`standard: "asvs_v5"` or `"asvs_v4"`), `appsec_domain_audit`, `appsec_crosswalk` (`asvs_version: "asvs_v5"` or `"asvs_v4"`), and optionally `appsec_sarif` / `appsec_sync_threat_intel`. (`L1`/`L2`/`L3` selects audit depth lens.)
-- Write `<state_dir>/artifacts/owasp-asvs-wstg-<scope>.md` and `.json` (never inside `<target>`).
-- Stop after saving artifacts and output a Context Summary + Next Steps (`variant-rule-author`, `authz-idor-matrix`, or `taint-sink-audit`).
+- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir`, `appsec_scan` (`standard: "asvs_v5"` or `"asvs_v4"`), `appsec_domain_audit`, and `appsec_crosswalk` (`asvs_version: "asvs_v5"` or `"asvs_v4"`).
+- Write `<state_dir>/artifacts/owasp-asvs-wstg-<scope>.md` and `.json` (slugified `<scope>`) and output Context Summary + Next Steps.

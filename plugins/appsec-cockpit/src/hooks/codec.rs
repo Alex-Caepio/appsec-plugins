@@ -1,7 +1,8 @@
 //! Host detection, stdin parsing, multi-root workspace inference, and tri-host JSON hook codecs.
 
+use crate::engine;
 use crate::engine::env::{Env, SystemEnv};
-use crate::engine::{self, canonical_or_missing_with_env};
+use crate::engine::state::canonical_or_missing_with_env;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -147,6 +148,29 @@ pub fn detect_host_with_env(
     Ok(Host::Claude)
 }
 
+pub fn detect_host_from_raw_bytes(
+    explicit: Option<&str>,
+    raw_bytes: &[u8],
+    env: &dyn Env,
+) -> Result<Host, String> {
+    if let Some(raw) = explicit {
+        return Host::parse(raw).ok_or_else(|| {
+            format!("Unsupported hook host `{raw}` (expected claude, codex, or antigravity).")
+        });
+    }
+    let slice = &raw_bytes[..raw_bytes.len().min(MAX_STDIN_BYTES)];
+    let preview = String::from_utf8_lossy(slice);
+    let has_camel = preview.contains("\"hookEventName\"")
+        || preview.contains("\"toolCall\"")
+        || preview.contains("\"workspacePaths\"")
+        || preview.contains("\"conversationId\"");
+    let has_snake = preview.contains("\"hook_event_name\"") || preview.contains("\"tool_input\"");
+    if has_camel && !has_snake {
+        return Ok(Host::Antigravity);
+    }
+    detect_host_with_env(None, &json!({}), env)
+}
+
 pub fn detect_host(explicit: Option<&str>, payload: &Value) -> Result<Host, String> {
     detect_host_with_env(explicit, payload, &SystemEnv)
 }
@@ -156,10 +180,7 @@ pub fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         if args[i] == flag {
-            return args
-                .get(i + 1)
-                .filter(|v| !v.starts_with("--"))
-                .cloned();
+            return args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
         }
         if let Some(rest) = args[i].strip_prefix(&prefix) {
             return Some(rest.to_string());
@@ -181,11 +202,7 @@ fn push_unique_root(roots: &mut Vec<PathBuf>, raw: &str, env: &dyn Env) {
     }
 }
 
-pub fn infer_roots_with_env(
-    extra_args: &[String],
-    payload: &Value,
-    env: &dyn Env,
-) -> Vec<PathBuf> {
+pub fn infer_roots_with_env(extra_args: &[String], payload: &Value, env: &dyn Env) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(raw) = extract_flag_value(extra_args, "--root")
         .or_else(|| extract_flag_value(extra_args, "--project"))
@@ -237,7 +254,15 @@ pub fn extract_tool_name(payload: &Value) -> Option<String> {
 pub fn is_shell_tool(name: &str) -> bool {
     matches!(
         name,
-        "bash" | "shell" | "terminal" | "run_command" | "exec_command" | "command"
+        "bash"
+            | "shell"
+            | "terminal"
+            | "run_command"
+            | "exec_command"
+            | "command"
+            | "shell_command"
+            | "local_shell"
+            | "write_stdin"
     )
 }
 
@@ -253,11 +278,17 @@ pub fn is_read_tool(name: &str) -> bool {
             | "glob"
             | "grep_search"
             | "find_by_name"
+            | "grep_files"
+            | "find_files"
+            | "list_dir"
     )
 }
 
 pub fn is_search_tool(name: &str) -> bool {
-    matches!(name, "grep" | "glob" | "grep_search" | "find_by_name")
+    matches!(
+        name,
+        "grep" | "glob" | "grep_search" | "find_by_name" | "grep_files" | "find_files" | "list_dir"
+    )
 }
 
 pub fn is_write_tool(name: &str) -> bool {
@@ -286,6 +317,18 @@ fn probe_live_cockpit_url(state_dir: &Path) -> Option<String> {
     let server_json = state_dir.join("server.json");
     let raw = fs::read_to_string(&server_json).ok()?;
     let info: Value = serde_json::from_str(&raw).ok()?;
+    let pid_file = state_dir.join("cockpit.pid");
+    if let Ok(pid_raw) = fs::read_to_string(&pid_file) {
+        let pid = pid_raw.trim().parse::<u32>().ok()?;
+        if !engine::is_pid_alive(pid) {
+            return None;
+        }
+    } else if let Some(raw_pid) = info.get("pid").and_then(Value::as_u64) {
+        let pid = u32::try_from(raw_pid).ok()?;
+        if !engine::is_pid_alive(pid) {
+            return None;
+        }
+    }
     let raw_port = info.get("port").and_then(Value::as_u64)?;
     let port = u16::try_from(raw_port).ok().filter(|&p| p > 0)?;
     let instance = info.get("instance").and_then(Value::as_str)?;
@@ -294,9 +337,8 @@ fn probe_live_cockpit_url(state_dir: &Path) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let req = format!(
-        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut resp = Vec::new();
     stream.take(32 * 1024).read_to_end(&mut resp).ok()?;

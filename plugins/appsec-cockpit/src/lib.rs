@@ -32,7 +32,9 @@ fn require_flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<
         .cloned()
         .ok_or_else(|| format!("Missing value after `{flag}`."))?;
     if val.starts_with("--") {
-        return Err(format!("Missing value after `{flag}` (found option `{val}`)."));
+        return Err(format!(
+            "Missing value after `{flag}` (found option `{val}`)."
+        ));
     }
     Ok(val)
 }
@@ -152,7 +154,10 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
         if let Some(sd) = val.get("state_dir").and_then(serde_json::Value::as_str) {
             println!("state_dir: {sd}");
         }
-        if let Some(url) = val.pointer("/cockpit/url").and_then(serde_json::Value::as_str) {
+        if let Some(url) = val
+            .pointer("/cockpit/url")
+            .and_then(serde_json::Value::as_str)
+        {
             println!("cockpit_url: {url}");
         }
     }
@@ -192,7 +197,95 @@ fn cmd_mcp(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn collect_cli_flag_values(args: &[String], names: &[&str]) -> Result<Vec<String>, String> {
+    let mut vals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if names.contains(&arg.as_str()) {
+            vals.push(require_flag_value(args, &mut i, arg)?);
+        } else if let Some((lhs, rhs)) = arg.split_once('=')
+            && names.contains(&lhs)
+        {
+            if rhs.trim().is_empty() {
+                return Err(format!("Missing value after `{lhs}=`."));
+            }
+            vals.push(rhs.to_string());
+        }
+        i += 1;
+    }
+    Ok(vals)
+}
+
+fn validate_cli_project_and_state_args(args: &[String], help_only: bool) -> Result<(), String> {
+    let raw_projects = collect_cli_flag_values(args, &["--project", "--root"])?;
+    let state_dirs = collect_cli_flag_values(args, &["--state-dir"])?;
+
+    let mut check_projects = Vec::with_capacity(raw_projects.len());
+    for raw in raw_projects {
+        check_projects.push(engine::validate_project_dir(&raw)?);
+    }
+
+    if check_projects.is_empty()
+        && !help_only
+        && let Ok(cwd) = env::current_dir()
+        && !engine::is_plugin_dir(&cwd)
+    {
+        check_projects.push(std::fs::canonicalize(&cwd).unwrap_or(cwd));
+    }
+
+    for sd in &state_dirs {
+        let _ = engine::resolve_portfolio_state_dir(&check_projects, Some(sd))?;
+    }
+
+    if state_dirs.is_empty()
+        && !help_only
+        && env::var_os("APPSEC_STATE_DIR").is_some_and(|v| !v.is_empty())
+    {
+        let _ = engine::resolve_portfolio_state_dir(&check_projects, None)?;
+    }
+
+    Ok(())
+}
+
+fn first_positional_subcommand(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if matches!(
+            arg,
+            "--project"
+                | "--root"
+                | "--state-dir"
+                | "--source"
+                | "--host"
+                | "--port"
+                | "--pid-file"
+                | "--log-file"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
 fn passthrough_appsec(args: &[String]) -> Result<i32, String> {
+    let help_only = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"));
+    validate_cli_project_and_state_args(args, help_only)?;
     let engine = engine::ensure_engine(true)?;
     let status = Command::new(&engine.path)
         .arg("appsec")
@@ -206,16 +299,16 @@ fn passthrough_appsec(args: &[String]) -> Result<i32, String> {
 }
 
 fn passthrough_serve(args: &[String]) -> Result<i32, String> {
+    let help_only = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"));
+    validate_cli_project_and_state_args(args, help_only)?;
     let engine = engine::ensure_engine(true)?;
     let has_source = args
         .iter()
         .any(|a| a == "--source" || a.starts_with("--source="));
-    let help_only = args
-        .iter()
-        .any(|a| matches!(a.as_str(), "-h" | "--help"));
-    let control_only = args
-        .first()
-        .is_some_and(|c| matches!(c.as_str(), "status" | "stop" | "update"));
+    let control_only = first_positional_subcommand(args)
+        .is_some_and(|c| matches!(c, "status" | "stop" | "update"));
 
     let mut forwarded = args.to_vec();
     if !has_source

@@ -13,8 +13,8 @@ Perform source-to-sink dataflow analysis across polyglot runtimes and document v
 
 ## Instructions
 
-1. Follow the `taint-sink-audit` skill completely in read-only target mode (`appsec_status`, `appsec_scan`, optional `appsec_verify_fix` / `appsec_remediate`).
-2. Write `<state_dir>/artifacts/taint-sink-audit-<scope>.md` using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
+1. Read and follow [SKILL.md](../skills/taint-sink-audit/SKILL.md) in read-only target mode (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`, optional `appsec_verify_fix` / `appsec_remediate`).
+2. Write `<state_dir>/artifacts/taint-sink-audit-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 3. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format

@@ -19,7 +19,7 @@ Audit workflows (`threat-model`, `authz-idor-matrix`, `taint-sink-audit`, `owasp
      - Detached sandbox verification & DSSE attestation status
    - Ask the developer to approve applying the patch to `<repo-root>`.
 3. **Apply Verified Patch (After Explicit Consent Only)**:
-   - Apply the approved unified diff cleanly to the target file(s) using standard edit tools (`Edit` / `edit_file` — note read-only audit subagents disallow edits, so apply from the main coding session after consent).
+   - Apply the approved unified diff cleanly to the target file(s) using standard edit tools (`edit_file` / `replace_file_content` — note read-only audit subagents disallow edits, so apply from the main coding session after consent).
    - Inspect surrounding callers and imports to ensure zero compilation/type regressions.
 4. **Run Project Tests & Structural Closure Verification**:
    - Run the repository's native unit/integration test suite and linter/typechecker (`cargo test`, `pytest`, `npm test`, `go test ./...`, etc.) to confirm functional behavior.
@@ -31,4 +31,4 @@ Audit workflows (`threat-model`, `authz-idor-matrix`, `taint-sink-audit`, `owasp
      - `appsec_verify_fix` closure verdict & `appsec_gate` result
      - Project test suite commands executed and exact pass counts
      - External DSSE closure attestation reference (`<state_dir>/...`)
-   - If the developer also wants automated PR gating, call `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`), show the template, and write `.github/workflows/appsec-gate.yml` or `.gitlab-ci.yml` only upon explicit approval (with `out` or user-approved edit).
+   - If the developer also wants automated PR gating, call `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`), show the template, and write `.github/workflows/appsec-gate.yml` or `.gitlab-ci.yml` using standard edit tools (`edit_file` / `write_file`) only upon explicit developer approval. Never pass an in-repo path to `appsec_ci_init`'s `out` parameter (`out` rejects target-repo paths; pass `out` only for external `<state_dir>/artifacts/` exports).

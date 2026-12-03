@@ -104,11 +104,7 @@ fn split_shell_segments_depth(cmd: &str, depth: u8, out: &mut Vec<String>) {
             continue;
         }
         // ANSI-C $'...' behaves like single-quoted for segment splitting.
-        if !in_single
-            && !in_double
-            && c == '$'
-            && chars.get(i + 1) == Some(&'\'')
-        {
+        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'\'') {
             cur.push('$');
             cur.push('\'');
             i += 2;
@@ -141,21 +137,13 @@ fn split_shell_segments_depth(cmd: &str, depth: u8, out: &mut Vec<String>) {
             continue;
         }
 
-        // Parse $(...) and `...` both unquoted AND inside double quotes.
+        // Parse $(...) and `...` both unquoted AND inside double quotes, keeping outer command intact.
         if !in_single {
             if c == '$' && chars.get(i + 1) == Some(&'(') {
                 if let Some(end) = find_matching_paren(&chars, i + 2) {
                     let inner: String = chars[i + 2..end].iter().collect();
-                    if in_double {
-                        // Keep outer command segment intact AND recursively inspect inner substitution.
-                        for ch in &chars[i..=end] {
-                            cur.push(*ch);
-                        }
-                    } else {
-                        if !cur.trim().is_empty() {
-                            out.push(cur.trim().to_string());
-                        }
-                        cur.clear();
+                    for ch in &chars[i..=end] {
+                        cur.push(*ch);
                     }
                     split_shell_segments_depth(&inner, depth + 1, out);
                     i = end + 1;
@@ -172,16 +160,12 @@ fn split_shell_segments_depth(cmd: &str, depth: u8, out: &mut Vec<String>) {
             if c == '`' {
                 if let Some(end) = find_matching_backtick(&chars, i + 1) {
                     let inner: String = chars[i + 1..end].iter().collect();
-                    let unescaped = inner.replace("\\`", "`").replace("\\$", "$").replace("\\\\", "\\");
-                    if in_double {
-                        for ch in &chars[i..=end] {
-                            cur.push(*ch);
-                        }
-                    } else {
-                        if !cur.trim().is_empty() {
-                            out.push(cur.trim().to_string());
-                        }
-                        cur.clear();
+                    let unescaped = inner
+                        .replace("\\`", "`")
+                        .replace("\\$", "$")
+                        .replace("\\\\", "\\");
+                    for ch in &chars[i..=end] {
+                        cur.push(*ch);
                     }
                     split_shell_segments_depth(&unescaped, depth + 1, out);
                     i = end + 1;
@@ -208,6 +192,14 @@ fn split_shell_segments_depth(cmd: &str, depth: u8, out: &mut Vec<String>) {
                 continue;
             }
             if c == ';' || c == '\n' || c == '|' || c == '&' {
+                if c == '&'
+                    && (chars.get(i + 1) == Some(&'>')
+                        || (i > 0 && matches!(chars[i - 1], '>' | '<')))
+                {
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                }
                 if !cur.trim().is_empty() {
                     out.push(cur.trim().to_string());
                 }
@@ -346,13 +338,22 @@ fn decode_ansi_c_escapes(chars: &[char], start: usize) -> (String, usize) {
     (out, i)
 }
 
-pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
+fn is_windows_path_prefix(cur: &str) -> bool {
+    if cur == "." || cur == ".." {
+        return true;
+    }
+    let bytes = cur.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn tokenize_shell_words_impl(segment: &str, preserve_all_backslashes: bool) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut had_token = false;
+    let mut in_win_path = false;
     let chars: Vec<char> = segment.chars().collect();
     let mut i = 0;
 
@@ -366,16 +367,35 @@ pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
             continue;
         }
         if c == '\\' && !in_single {
+            if preserve_all_backslashes {
+                if (in_double && matches!(chars.get(i + 1), Some('"' | '\\')))
+                    || (!in_double && chars.get(i + 1).is_some_and(|ch| ch.is_whitespace()))
+                {
+                    escaped = true;
+                    had_token = true;
+                    i += 1;
+                    continue;
+                }
+                cur.push(c);
+                had_token = true;
+                i += 1;
+                continue;
+            }
+            if (in_win_path || is_windows_path_prefix(&cur))
+                && !(in_double && chars.get(i + 1) == Some(&'"'))
+            {
+                in_win_path = true;
+                cur.push(c);
+                had_token = true;
+                i += 1;
+                continue;
+            }
             escaped = true;
             had_token = true;
             i += 1;
             continue;
         }
-        if !in_single
-            && !in_double
-            && c == '$'
-            && chars.get(i + 1) == Some(&'\'')
-        {
+        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'\'') {
             let (decoded, next_i) = decode_ansi_c_escapes(&chars, i + 2);
             cur.push_str(&decoded);
             had_token = true;
@@ -395,24 +415,42 @@ pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
+            if c == '$'
+                && chars.get(i + 1) == Some(&'(')
+                && let Some(end) = find_matching_paren(&chars, i + 2)
+            {
+                cur.extend(&chars[i..=end]);
+                had_token = true;
+                i = end + 1;
+                continue;
+            }
+            if c == '`'
+                && let Some(end) = find_matching_backtick(&chars, i + 1)
+            {
+                cur.extend(&chars[i..=end]);
+                had_token = true;
+                i = end + 1;
+                continue;
+            }
             if c.is_whitespace() {
                 if had_token || !cur.is_empty() {
                     tokens.push(std::mem::take(&mut cur));
                     had_token = false;
                 }
+                in_win_path = false;
                 i += 1;
                 continue;
             }
             if c == '<' || c == '>' {
                 // Flush preceding token unless it is just an fd prefix like `2` or `&`.
-                if (had_token || !cur.is_empty())
-                    && !matches!(cur.as_str(), "0" | "1" | "2" | "&")
+                if (had_token || !cur.is_empty()) && !matches!(cur.as_str(), "0" | "1" | "2" | "&")
                 {
                     tokens.push(std::mem::take(&mut cur));
                 } else {
                     cur.clear();
                 }
                 had_token = false;
+                in_win_path = false;
                 if c == '<' {
                     if chars.get(i + 1) == Some(&'<') {
                         if chars.get(i + 2) == Some(&'<') {
@@ -425,6 +463,9 @@ pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
                             tokens.push("<<".to_string());
                             i += 2;
                         }
+                    } else if chars.get(i + 1) == Some(&'>') {
+                        tokens.push("<>".to_string());
+                        i += 2;
                     } else {
                         tokens.push("<".to_string());
                         i += 1;
@@ -438,6 +479,14 @@ pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
                 } else {
                     tokens.push(">".to_string());
                     i += 1;
+                    if chars.get(i) == Some(&'&')
+                        && let Some(&after) = chars.get(i + 1)
+                        && !after.is_whitespace()
+                        && after != '-'
+                        && !after.is_ascii_digit()
+                    {
+                        i += 1;
+                    }
                 }
                 continue;
             }
@@ -452,13 +501,19 @@ pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
     tokens
 }
 
+pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
+    tokenize_shell_words_impl(segment, false)
+}
+
+pub fn tokenize_shell_words_preserving_backslash(segment: &str) -> Vec<String> {
+    tokenize_shell_words_impl(segment, true)
+}
+
 pub fn is_env_assignment(tok: &str) -> bool {
     if let Some((lhs, _)) = tok.split_once('=') {
         !lhs.is_empty()
             && !lhs.starts_with('-')
-            && lhs
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     } else {
         false
     }
@@ -539,8 +594,7 @@ fn find_heredoc_delimiter(line: &str) -> Option<(String, bool)> {
                 rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<'))
                     .next()
                     .unwrap_or("")
-                    .trim_start_matches('\\')
-                    .to_string()
+                    .replace('\\', "")
             };
             if !delim.is_empty() {
                 return Some((delim, strip_tabs));
@@ -575,15 +629,7 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
             }
             if matches!(
                 tok,
-                "if" | "then"
-                    | "elif"
-                    | "else"
-                    | "do"
-                    | "while"
-                    | "until"
-                    | "!"
-                    | "{"
-                    | "("
+                "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "("
             ) {
                 idx += 1;
                 continue;
@@ -594,7 +640,9 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
             break;
         }
         let raw_verb = tokens[idx].as_str().trim_start_matches(['(', '{']);
-        let base = raw_verb.rsplit('/').next().unwrap_or(raw_verb);
+        let base_raw = raw_verb.rsplit(['/', '\\']).next().unwrap_or(raw_verb);
+        let base_lc = base_raw.to_ascii_lowercase();
+        let base = base_lc.strip_suffix(".exe").unwrap_or(&base_lc);
         match base {
             "env" => {
                 idx += 1;
@@ -618,6 +666,22 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                     if let Some(s) = arg.strip_prefix("--split-string=") {
                         extra_scripts.push(s.to_string());
                         idx += 1;
+                        continue;
+                    }
+                    if arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && let Some(s_pos) = arg[1..].find('S')
+                    {
+                        let after = &arg[1 + s_pos + 1..];
+                        if after.is_empty() {
+                            if let Some(s) = tokens.get(idx + 1) {
+                                extra_scripts.push(s.clone());
+                            }
+                            idx += 2;
+                        } else {
+                            extra_scripts.push(after.to_string());
+                            idx += 1;
+                        }
                         continue;
                     }
                     if arg.starts_with('-') {
@@ -644,8 +708,64 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                     }
                     if matches!(
                         arg,
-                        "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U"
+                        "-u" | "-g"
+                            | "-C"
+                            | "-D"
+                            | "-h"
+                            | "-p"
+                            | "-r"
+                            | "-t"
+                            | "-T"
+                            | "-U"
+                            | "--user"
+                            | "--group"
+                            | "--host"
+                            | "--prompt"
+                            | "--role"
+                            | "--type"
+                            | "--chdir"
+                            | "--close-from"
+                            | "--other-user"
+                            | "--command-timeout"
                     ) {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "doas" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-u" | "-C") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "pkexec" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "--user" {
                         idx += 2;
                         continue;
                     }
@@ -715,7 +835,186 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                     break;
                 }
             }
-            "command" | "builtin" | "nohup" | "time" | "exec" | "setsid" | "ionice" | "chrt" => {
+            "exec" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-a" {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "chrt" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "-T" | "--sched-runtime"
+                            | "-D"
+                            | "--sched-deadline"
+                            | "-P"
+                            | "--sched-period"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    if arg.parse::<u32>().is_ok() && tokens.get(idx + 1).is_some() {
+                        idx += 1;
+                    }
+                    break;
+                }
+            }
+            "ionice" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "-c" | "--class"
+                            | "-n"
+                            | "--classdata"
+                            | "-p"
+                            | "--pid"
+                            | "-P"
+                            | "--pgid"
+                            | "-u"
+                            | "--uid"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "taskset" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-c" | "--cpu-list") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    if !arg.is_empty()
+                        && !arg.contains('/')
+                        && arg.bytes().all(|b| {
+                            b.is_ascii_hexdigit() || matches!(b, b'x' | b'X' | b',' | b'-')
+                        })
+                        && tokens.get(idx + 1).is_some()
+                    {
+                        idx += 1;
+                    }
+                    break;
+                }
+            }
+            "su" => {
+                let mut cur_i = idx + 1;
+                while cur_i < tokens.len() {
+                    let arg = tokens[cur_i].as_str();
+                    if arg == "--" {
+                        break;
+                    }
+                    if matches!(arg, "-c" | "--command") {
+                        if let Some(s) = tokens.get(cur_i + 1) {
+                            extra_scripts.push(s.clone());
+                        }
+                        cur_i += 2;
+                        continue;
+                    }
+                    if let Some(s) = arg.strip_prefix("--command=") {
+                        extra_scripts.push(s.to_string());
+                        cur_i += 1;
+                        continue;
+                    }
+                    if matches!(
+                        arg,
+                        "-s" | "--shell" | "-g" | "--group" | "-G" | "--supp-group"
+                    ) {
+                        cur_i += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        cur_i += 1;
+                        continue;
+                    }
+                    if tokens.get(cur_i + 1).is_some_and(|next| {
+                        matches!(next.as_str(), "-c" | "--command")
+                            || next.starts_with("--command=")
+                    }) {
+                        cur_i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                break;
+            }
+            "script" => {
+                let mut cur_i = idx + 1;
+                while cur_i < tokens.len() {
+                    let arg = tokens[cur_i].as_str();
+                    if matches!(arg, "-c" | "--command") {
+                        if let Some(s) = tokens.get(cur_i + 1) {
+                            extra_scripts.push(s.clone());
+                        }
+                        cur_i += 2;
+                        continue;
+                    }
+                    if let Some(s) = arg.strip_prefix("--command=") {
+                        extra_scripts.push(s.to_string());
+                        cur_i += 1;
+                        continue;
+                    }
+                    cur_i += 1;
+                }
+                break;
+            }
+            "cmd" => {
+                if let Some(c_pos) = tokens[idx + 1..]
+                    .iter()
+                    .position(|a| matches!(a.to_ascii_lowercase().as_str(), "/c" | "/k"))
+                {
+                    let start = idx + 1 + c_pos + 1;
+                    if start < tokens.len() {
+                        extra_scripts.push(tokens[start..].join(" "));
+                    }
+                }
+                break;
+            }
+            "command" | "builtin" | "nohup" | "time" | "setsid" => {
                 idx += 1;
                 while idx < tokens.len() {
                     let arg = tokens[idx].as_str();
@@ -755,7 +1054,7 @@ pub fn extract_shell_c_script(args: &[String]) -> Option<&str> {
             return None;
         }
         if !saw_c {
-            if arg == "-o" || arg == "+o" {
+            if matches!(arg, "-o" | "+o" | "-O" | "+O") {
                 i += 2;
                 continue;
             }
@@ -773,7 +1072,7 @@ pub fn extract_shell_c_script(args: &[String]) -> Option<&str> {
             return None;
         }
         // After `-c`: still skip shell flags (e.g. `bash -c -e 'cat .env'`) before script.
-        if arg == "-o" || arg == "+o" {
+        if matches!(arg, "-o" | "+o" | "-O" | "+O") {
             i += 2;
             continue;
         }
@@ -786,9 +1085,122 @@ pub fn extract_shell_c_script(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Expand simple `$VAR` / `${VAR}` references in a token using known shell variable bindings.
+fn find_matching_brace(chars: &[char], start_after_open: usize) -> Option<usize> {
+    let mut i = start_after_open;
+    let mut depth: usize = 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_braced_param(inner: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
+    let name_end = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(inner.len());
+    if name_end == 0 {
+        return None;
+    }
+    let name = &inner[..name_end];
+    let rest = &inner[name_end..];
+    if rest.is_empty() {
+        return vars.get(name).cloned();
+    }
+    if let Some(def) = rest.strip_prefix(":-") {
+        return Some(match vars.get(name) {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => expand_shell_vars_depth(def, vars, depth + 1),
+        });
+    }
+    if let Some(def) = rest.strip_prefix('-') {
+        return Some(match vars.get(name) {
+            Some(v) => v.clone(),
+            None => expand_shell_vars_depth(def, vars, depth + 1),
+        });
+    }
+    if let Some(def) = rest.strip_prefix(":=") {
+        return Some(match vars.get(name) {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => expand_shell_vars_depth(def, vars, depth + 1),
+        });
+    }
+    if let Some(def) = rest.strip_prefix('=') {
+        return Some(match vars.get(name) {
+            Some(v) => v.clone(),
+            None => expand_shell_vars_depth(def, vars, depth + 1),
+        });
+    }
+    if let Some(alt) = rest.strip_prefix(":+") {
+        return Some(match vars.get(name) {
+            Some(v) if v.is_empty() => String::new(),
+            _ => expand_shell_vars_depth(alt, vars, depth + 1),
+        });
+    }
+    if let Some(alt) = rest.strip_prefix('+') {
+        return Some(expand_shell_vars_depth(alt, vars, depth + 1));
+    }
+    if let Some(pat) = rest.strip_prefix("##").or_else(|| rest.strip_prefix('#'))
+        && let Some(val) = vars.get(name)
+    {
+        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
+        return Some(val.strip_prefix(&pat_exp).unwrap_or(val).to_string());
+    }
+    if let Some(pat) = rest.strip_prefix("%%").or_else(|| rest.strip_prefix('%'))
+        && let Some(val) = vars.get(name)
+    {
+        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
+        return Some(val.strip_suffix(&pat_exp).unwrap_or(val).to_string());
+    }
+    if let Some(body) = rest.strip_prefix("//")
+        && let Some(val) = vars.get(name)
+    {
+        let (pat, rep) = body.split_once('/').unwrap_or((body, ""));
+        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
+        let rep_exp = expand_shell_vars_depth(rep, vars, depth + 1);
+        return Some(val.replace(&pat_exp, &rep_exp));
+    }
+    if let Some(body) = rest.strip_prefix('/')
+        && let Some(val) = vars.get(name)
+    {
+        let (pat, rep) = body.split_once('/').unwrap_or((body, ""));
+        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
+        let rep_exp = expand_shell_vars_depth(rep, vars, depth + 1);
+        return Some(val.replacen(&pat_exp, &rep_exp, 1));
+    }
+    if matches!(rest, ",," | ",")
+        && let Some(val) = vars.get(name)
+    {
+        return Some(val.to_lowercase());
+    }
+    if matches!(rest, "^^" | "^")
+        && let Some(val) = vars.get(name)
+    {
+        return Some(val.to_uppercase());
+    }
+    None
+}
+
+/// Expand `$VAR` / `${VAR}` and parameter defaults/modifiers using known shell variable bindings.
 pub fn expand_shell_vars(input: &str, vars: &HashMap<String, String>) -> String {
-    if vars.is_empty() || !input.contains('$') {
+    expand_shell_vars_depth(input, vars, 0)
+}
+
+fn expand_shell_vars_depth(input: &str, vars: &HashMap<String, String>, depth: u8) -> String {
+    if depth > MAX_LEX_DEPTH || !input.contains('$') {
         return input.to_string();
     }
     let chars: Vec<char> = input.chars().collect();
@@ -797,15 +1209,11 @@ pub fn expand_shell_vars(input: &str, vars: &HashMap<String, String>) -> String 
     while i < chars.len() {
         if chars[i] == '$' {
             if chars.get(i + 1) == Some(&'{') {
-                if let Some(rel_end) = chars[i + 2..].iter().position(|&c| c == '}') {
-                    let inner: String = chars[i + 2..i + 2 + rel_end].iter().collect();
-                    let name = inner
-                        .split([':', '-', '+', '=', '?'])
-                        .next()
-                        .unwrap_or(&inner);
-                    if let Some(val) = vars.get(name) {
-                        out.push_str(val);
-                        i = i + 2 + rel_end + 1;
+                if let Some(close) = find_matching_brace(&chars, i + 2) {
+                    let inner: String = chars[i + 2..close].iter().collect();
+                    if let Some(expanded) = expand_braced_param(&inner, vars, depth) {
+                        out.push_str(&expanded);
+                        i = close + 1;
                         continue;
                     }
                 }
@@ -814,8 +1222,7 @@ pub fn expand_shell_vars(input: &str, vars: &HashMap<String, String>) -> String 
                 .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
             {
                 let mut end = i + 2;
-                while end < chars.len()
-                    && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
                 {
                     end += 1;
                 }
@@ -867,5 +1274,43 @@ mod tests {
         vars.insert("F".to_string(), ".env".to_string());
         assert_eq!(expand_shell_vars("$F", &vars), ".env");
         assert_eq!(expand_shell_vars("${F}", &vars), ".env");
+    }
+
+    #[test]
+    fn preserves_unquoted_subshells_redirects_wrappers_win_paths_and_param_defaults() {
+        let segs_sub = split_shell_segments("cat $(echo .env) && cat $(pwd)/.env");
+        assert!(segs_sub.iter().any(|s| s == "cat $(echo .env)"));
+        assert!(segs_sub.iter().any(|s| s == "cat $(pwd)/.env"));
+
+        let segs_redir = split_shell_segments("cat 2>&1 .env");
+        assert_eq!(segs_redir, vec!["cat 2>&1 .env"]);
+        let tok_rw = tokenize_shell_words("exec 3<> .env");
+        assert_eq!(tok_rw, vec!["exec", "3", "<>", ".env"]);
+
+        let empty = HashMap::new();
+        assert_eq!(expand_shell_vars("${UNSET:-.env}", &empty), ".env");
+        let mut vars = HashMap::new();
+        vars.insert("X".to_string(), "prefix.env".to_string());
+        assert_eq!(expand_shell_vars("${X#prefix}", &vars), ".env");
+
+        let win_toks = tokenize_shell_words(r"type .\.env C:\repo\.env");
+        assert_eq!(win_toks, vec!["type", r".\.env", r"C:\repo\.env"]);
+
+        let env_s = tokenize_shell_words(r#"env -iS "cat .env""#);
+        assert_eq!(
+            unwrap_command_prefix(&env_s).extra_scripts,
+            vec!["cat .env"]
+        );
+
+        let bash_ext = tokenize_shell_words("bash -O extglob -c 'cat .env'");
+        assert_eq!(extract_shell_c_script(&bash_ext[1..]), Some("cat .env"));
+
+        let sudo_long = tokenize_shell_words("sudo --user root cat .env");
+        let uw_sudo = unwrap_command_prefix(&sudo_long);
+        assert_eq!(sudo_long[uw_sudo.verb_idx], "cat");
+
+        let exec_a = tokenize_shell_words("exec -a fake cat .env");
+        let uw_exec = unwrap_command_prefix(&exec_a);
+        assert_eq!(exec_a[uw_exec.verb_idx], "cat");
     }
 }

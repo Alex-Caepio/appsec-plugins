@@ -9,9 +9,7 @@ Turn a confirmed root-cause vulnerability or broken security invariant into a pr
 
 ## Custody & Evidence Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md):
-- Call `appsec_status` (`project: "<repo-root>"`) to resolve concrete `state_dir`.
-- Write rule YAML files (`variant-rule-<id>.yaml`), test fixtures (`variant-rule-<id>-test.<ext>`), and sweep reports (`variant-rule-author-<id>.md`) **only** under **`<state_dir>/artifacts/`** (never inside `<target>`).
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): call `appsec_status` (`project: "<repo-root>"`) to resolve `state_dir`, sanitize `<id>`/`<scope>` (`[a-zA-Z0-9._-]+`, no `/`), and write rule YAML (`variant-rule-<id>.yaml`), test fixtures (`variant-rule-<id>-test.<ext>`), and sweep reports (`variant-rule-author-<id>.md`) **only** under **`<state_dir>/artifacts/`** (never inside `<target>`).
 
 ## Procedure
 
@@ -20,16 +18,18 @@ Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/refer
    - Extract the exact vulnerable API/pattern, missing guard/sanitizer, CWE, and AST shape, plus safe anti-patterns (`pattern-not`) to avoid false positives.
 2. **Author Read-Only Custom Detection Rule**:
    - Write a Semgrep YAML rule (`patterns`, `pattern-not`, `pattern-inside`, or `mode: taint`) or structured AST/regex matcher to `<state_dir>/artifacts/variant-rule-<id>.yaml` with metadata (`cwe`, `confidence`, `category: security`, remediation guidance) and zero raw secrets.
-   - *(Custom YAML rules are validated locally via Semgrep/grep; `appsec_verify_fix` checks built-in engine rules and persisted findings via `finding_id` or `rule_id` + `file` only.)*
+   - *(Custom YAML rules are validated locally via Semgrep or pattern search; `appsec_verify_fix` checks built-in engine rules and persisted findings via `finding_id` or `rule_id` + `file` only.)*
 3. **Author Positive & Negative Test Fixtures**:
    - Write minimal true-positive (`ruleid`) and false-positive (`ok`) test snippets inside `<state_dir>/artifacts/variant-rule-<id>-test.<ext>`.
 4. **Validate & Sweep Target Codebase Read-Only**:
-   - If local `semgrep` CLI is installed, validate the external rule against your fixtures and sweep `<repo-root>` read-only (`semgrep --config <state_dir>/artifacts/variant-rule-<id>.yaml <repo-root>`); otherwise sweep with read-only `Grep`/`grep` pattern searches.
+   - If local `semgrep` CLI is installed, validate the external rule against your fixtures (`semgrep --test <state_dir>/artifacts/variant-rule-<id>.yaml <state_dir>/artifacts/variant-rule-<id>-test.<ext>`) and sweep `<repo-root>` read-only (`semgrep --no-git-ignore --metrics=off --config <state_dir>/artifacts/variant-rule-<id>.yaml <repo-root>`); otherwise sweep with read-only `grep_search` / `rg` pattern searches.
    - Inspect every match directly (`Production vs Test/Fixture`, exact `Verified Code Quote`) to classify `confirmed-variant`, `safe`, or `unverified`. For persisted engine findings, optionally cross-check built-in closure via `appsec_verify_fix`.
 5. **Summarize Generalized Pattern**:
-   - Record findings with standardized fields (`ID`, `Severity`, `Confidence`, `CWE`, `OWASP/ASVS`, `Location`, `Verified Code Quote`, `Production vs Test/Fixture`), export optional SARIF via `appsec_sarif`, and summarize the anonymized pattern for human review (never auto-approve `suppression` or `accepted_risk`).
+   - Export optional SARIF via `appsec_sarif` and summarize the anonymized pattern for human review (never auto-approve `suppression` or `accepted_risk`).
 
 ## Output Template (`<state_dir>/artifacts/variant-rule-author-<id>.md`)
+
+Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/references/audit-standards.md):
 
 ```markdown
 # Variant Analysis: <Rule ID / CWE>

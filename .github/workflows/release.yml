@@ -10,9 +10,14 @@ on:
         description: "Release tag (e.g., v0.1.2)"
         required: true
       infra_engine_base_url:
-        description: "Optional base URL hosting infra-engine-<tag>-<target>.tar.gz and SHA256SUMS.txt"
+        description: "Base URL hosting infra-engine-<tag>-<target>.tar.gz and SHA256SUMS.txt"
         required: false
         default: ""
+      verify_marketplace_sha256:
+        description: "Verify Linux x86_64 Antigravity compatibility zip SHA-256 matches antigravity/marketplace.json"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -28,21 +33,25 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
+            can_test: "true"
           - target: linux-aarch64
             os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
+            can_test: "true"
           - target: darwin-arm64
             os: macos-latest
             rust_target: aarch64-apple-darwin
+            can_test: "true"
           - target: darwin-x86_64
             os: macos-latest
             rust_target: x86_64-apple-darwin
+            can_test: "false"
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: meta
         shell: bash
         run: |
@@ -52,16 +61,23 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          CARGO_VER="$(python3 -c 'import pathlib,re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", pathlib.Path("plugins/appsec-cockpit/Cargo.toml").read_text(), re.M).group(1))')"
+          if [[ "${TAG}" != "v${CARGO_VER}" ]]; then
+            echo "error: release tag '${TAG}' does not match Cargo.toml version 'v${CARGO_VER}'" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "cargo_ver=${CARGO_VER}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           targets: ${{ matrix.rust_target }}
           components: clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: plugins/appsec-cockpit
 
@@ -71,9 +87,15 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/check-manifests.py
-          if [[ -f scripts/sync-skills.py ]]; then
-            python3 scripts/sync-skills.py --check
-          fi
+          python3 scripts/sync-skills.py --check
+
+      - name: Run Clippy and Cargo tests (${{ matrix.rust_target }})
+        if: matrix.can_test == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked --target "${{ matrix.rust_target }}" -- -D warnings
+          cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked --target "${{ matrix.rust_target }}"
 
       - name: Build appsec-cockpit (${{ matrix.rust_target }})
         shell: bash
@@ -95,18 +117,30 @@ jobs:
           chmod 0755 staging/appsec-cockpit
           ARCHIVE="dist/appsec-cockpit-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
           tar -C staging -czf "${ARCHIVE}" appsec-cockpit
+          rm -rf staging
 
       - name: Package Antigravity bundle when infra-engine is available
         shell: bash
         env:
-          INFRA_BASE: ${{ inputs.infra_engine_base_url }}
+          INFRA_INPUT: ${{ inputs.infra_engine_base_url }}
+          INFRA_VAR: ${{ vars.INFRA_ENGINE_BASE_URL }}
+          VERIFY_MKT: ${{ inputs.verify_marketplace_sha256 }}
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
+          CARGO_VER="${{ steps.meta.outputs.cargo_ver }}"
           TARGET="${{ matrix.target }}"
           BIN_PATH="plugins/appsec-cockpit/target/${{ matrix.rust_target }}/release/appsec-cockpit"
+          INFRA_BASE="${INFRA_INPUT:-${INFRA_VAR}}"
           if [[ -z "${INFRA_BASE}" ]]; then
-            echo "Skipping Antigravity zip for ${TARGET}: no infra_engine_base_url supplied."
+            # Fallback for v* tag pushes: probe pre-staged release assets for the tag if hosted on GitHub Releases.
+            CANDIDATE_BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+            if curl -fsIL --proto '=https' --tlsv1.2 "${CANDIDATE_BASE}/infra-engine-${TAG}-${TARGET}.tar.gz" >/dev/null 2>&1; then
+              INFRA_BASE="${CANDIDATE_BASE}"
+            fi
+          fi
+          if [[ -z "${INFRA_BASE}" ]]; then
+            echo "::warning::Skipping Antigravity zip for ${TARGET}: set vars.INFRA_ENGINE_BASE_URL or pre-stage infra-engine-${TAG}-${TARGET}.tar.gz."
             exit 0
           fi
           mkdir -p dist/engine
@@ -127,20 +161,24 @@ jobs:
           tar -xzf "${ENGINE_TAR}" -C dist/engine
           ENGINE_BIN="$(find dist/engine -type f -name infra-engine | head -n 1)"
           chmod 0755 "${ENGINE_BIN}"
-          COMPAT_ARGS=(--no-compat-zip)
+          BUILD_ARGS=(--no-compat-zip)
           if [[ "${TARGET}" == "linux-x86_64" ]]; then
-            COMPAT_ARGS=()
+            BUILD_ARGS=()
+            MARKET_VER="$(python3 -c 'import json,pathlib; print(json.loads(pathlib.Path("antigravity/marketplace.json").read_text())["plugins"][0].get("version",""))')"
+            if [[ "${MARKET_VER}" == "${CARGO_VER}" && "${VERIFY_MKT}" != "false" ]]; then
+              BUILD_ARGS+=(--verify-marketplace-sha256)
+            fi
           fi
           ./antigravity/build-antigravity.sh \
             --dist-dir ./dist \
             --target "${TARGET}" \
             --appsec-cockpit-bin "${BIN_PATH}" \
             --infra-engine-bin "${ENGINE_BIN}" \
-            "${COMPAT_ARGS[@]}"
+            "${BUILD_ARGS[@]}"
           rm -rf dist/engine
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.target }}
           path: |
@@ -159,7 +197,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve release tag
         id: meta
@@ -174,7 +212,7 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist-artifacts
           merge-multiple: true
@@ -199,12 +237,12 @@ jobs:
           PY
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist-artifacts/*
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true

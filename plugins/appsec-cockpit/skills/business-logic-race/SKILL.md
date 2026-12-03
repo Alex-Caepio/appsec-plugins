@@ -11,9 +11,7 @@ Analyze multi-step workflows, financial/quota mutations, state machines, and web
 
 ## Custody & Evidence Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md):
-- Call `appsec_status` (`project: "<repo-root>"`) to obtain concrete `state_dir`. Write `business-logic-race-<scope>.md` strictly under **`<state_dir>/artifacts/`**.
-- Never modify `<target>` or execute load/exploit scripts against live systems.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `business-logic-race-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or execute load/exploit scripts.
 
 ## Procedure
 
@@ -29,10 +27,10 @@ Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/refer
 4. **Audit State-Machine & Numeric Boundaries**:
    - Verify transitions check `(current_state, actor_role) -> next_state` server-side rather than trusting client-supplied target state or skipping MFA/payment verification steps.
    - Check negative values, `0`/`NaN`/`Infinity`, integer overflow/truncation, floating-point currency rounding, and Unicode/case normalization collisions on unique keys.
-5. **Report Interleavings with Standardized Schema**:
-   - Document concrete `Thread A` / `Thread B` interleavings or state-skip sequences using standardized finding fields (`ID`, `Severity`, `Confidence`, `CWE`, `OWASP/ASVS`, `CVSS/KEV/EPSS`, `Location`, `Verified Code Quote`, `Production vs Test/Fixture`).
 
 ## Output Template (`<state_dir>/artifacts/business-logic-race-<scope>.md`)
+
+Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/references/audit-standards.md):
 
 ```markdown
 # Business Logic & Race Audit: <Scope>

@@ -5,19 +5,18 @@ pub mod lexer;
 pub mod policy;
 
 use crate::engine::env::{Env, SystemEnv};
+pub use codec::{HookEvent, HookResponse, Host, detect_host};
 use codec::{
     MAX_STDIN_BYTES, allow_output, build_boundary_context, context_output, deny_output,
-    detect_host_with_env, empty_object_output, extract_flag_value, extract_tool_name,
+    detect_host_from_raw_bytes, detect_host_with_env, empty_object_output, extract_tool_name,
     infer_roots_with_env, is_read_tool, is_search_tool, is_shell_tool, is_subagent_tool,
     is_write_tool, parse_stdin_lenient, parse_stdin_strict, stop_output,
 };
-pub use codec::{HookEvent, HookResponse, Host, detect_host};
 use policy::{
-    check_bash_command, check_write_inside_repo_audit_state, extract_commands, extract_paths,
-    extract_search_globs, is_sensitive_secret_dir, is_sensitive_secret_glob,
-    is_sensitive_secret_path_with_roots,
+    check_bash_command, check_write_inside_repo_audit_state, extract_commands,
+    extract_commands_for_tool, extract_paths, extract_search_globs, is_sensitive_secret_dir,
+    is_sensitive_secret_glob, is_sensitive_secret_path_with_roots,
 };
-use serde_json::json;
 use std::io::{self, Read, Write};
 
 pub fn evaluate_hook_with_env(
@@ -27,14 +26,14 @@ pub fn evaluate_hook_with_env(
     stdin_bytes: &[u8],
     env: &dyn Env,
 ) -> Result<HookResponse, String> {
-    let event = HookEvent::parse(raw_event)
-        .ok_or_else(|| format!("Unknown hook event `{raw_event}`."))?;
+    let event =
+        HookEvent::parse(raw_event).ok_or_else(|| format!("Unknown hook event `{raw_event}`."))?;
 
     let payload = if event.is_pre_tool_use() {
         match parse_stdin_strict(stdin_bytes) {
             Ok(val) => val,
             Err(reason) => {
-                let host = detect_host_with_env(explicit_host, &json!({}), env)?;
+                let host = detect_host_from_raw_bytes(explicit_host, stdin_bytes, env)?;
                 return Ok(deny_output(host, &reason));
             }
         }
@@ -59,7 +58,7 @@ pub fn evaluate_hook_with_env(
             {
                 return Ok(allow_output(host));
             }
-            for cmd in extract_commands(&payload) {
+            for cmd in extract_commands_for_tool(&payload, tool_name.as_deref()) {
                 if let Some(reason) = check_bash_command(&cmd, &roots) {
                     return Ok(deny_output(host, &reason));
                 }
@@ -137,7 +136,78 @@ pub fn evaluate_hook(
     extra_args: &[String],
     stdin_bytes: &[u8],
 ) -> Result<HookResponse, String> {
-    evaluate_hook_with_env(explicit_host, raw_event, extra_args, stdin_bytes, &SystemEnv)
+    evaluate_hook_with_env(
+        explicit_host,
+        raw_event,
+        extra_args,
+        stdin_bytes,
+        &SystemEnv,
+    )
+}
+
+fn parse_hook_cli_args(args: &[String]) -> Result<(Option<String>, String, Vec<String>), String> {
+    let mut host_flag: Option<String> = None;
+    let mut extra: Vec<String> = Vec::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--host" | "--root" | "--project") {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| format!("Missing value after `{arg}`."))?;
+            if arg == "--host" {
+                host_flag = Some(val);
+            } else {
+                extra.push(arg.to_string());
+                extra.push(val);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--host=") {
+            host_flag = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--root=") || arg.starts_with("--project=") {
+            extra.push(arg.to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            extra.push(arg.to_string());
+        } else {
+            positionals.push(arg.to_string());
+        }
+        i += 1;
+    }
+
+    let (pos_host, raw_event) = match positionals.as_slice() {
+        [] => return Err("Missing hook event argument.".to_string()),
+        [single] => {
+            if Host::parse(single).is_some() && HookEvent::parse(single).is_none() {
+                return Err("Missing hook event argument.".to_string());
+            }
+            (None, single.clone())
+        }
+        [first, second, ..] => {
+            if Host::parse(first).is_some() {
+                (Some(first.clone()), second.clone())
+            } else if host_flag.is_some() {
+                (None, first.clone())
+            } else {
+                return Err(format!(
+                    "Unsupported hook host `{first}` (expected claude, codex, or antigravity)."
+                ));
+            }
+        }
+    };
+
+    Ok((host_flag.or(pos_host), raw_event, extra))
 }
 
 pub fn run(args: &[String]) -> Result<i32, String> {
@@ -149,16 +219,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
 
-    let (explicit_host, rest) = if Host::parse(&args[0]).is_some() {
-        (Some(args[0].as_str()), &args[1..])
-    } else {
-        (None, args)
-    };
-    let Some(raw_event) = rest.first().map(String::as_str) else {
-        return Err("Missing hook event argument.".to_string());
-    };
-    let extra = &rest[1..];
-    let host_flag = extract_flag_value(extra, "--host");
+    let (explicit_host, raw_event, extra) = parse_hook_cli_args(args)?;
 
     let mut stdin_bytes = Vec::new();
     io::stdin()
@@ -166,12 +227,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         .read_to_end(&mut stdin_bytes)
         .map_err(|e| format!("Failed reading hook stdin: {e}"))?;
 
-    let resp = evaluate_hook(
-        host_flag.as_deref().or(explicit_host),
-        raw_event,
-        extra,
-        &stdin_bytes,
-    )?;
+    let resp = evaluate_hook(explicit_host.as_deref(), &raw_event, &extra, &stdin_bytes)?;
     if !resp.stdout.is_empty() {
         let mut out = io::stdout().lock();
         out.write_all(resp.stdout.as_bytes())
@@ -191,7 +247,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
     use crate::engine::env::mock::MockEnv;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::fs;
     use tempfile::TempDir;
 
@@ -206,12 +262,14 @@ mod tests {
 
         // >1 MiB PreToolUse payload -> deny.
         let big = vec![b' '; MAX_STDIN_BYTES + 16];
-        let resp = evaluate_hook_with_env(Some("claude"), "pre-write-edit", &[], &big, &env).unwrap();
+        let resp =
+            evaluate_hook_with_env(Some("claude"), "pre-write-edit", &[], &big, &env).unwrap();
         let v: Value = serde_json::from_str(&resp.stdout).unwrap();
         assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
 
         // Malformed JSON PreToolUse -> deny.
-        let bad = evaluate_hook_with_env(Some("antigravity"), "pre-bash", &[], b"{bad", &env).unwrap();
+        let bad =
+            evaluate_hook_with_env(Some("antigravity"), "pre-bash", &[], b"{bad", &env).unwrap();
         let v_bad: Value = serde_json::from_str(&bad.stdout).unwrap();
         assert_eq!(v_bad["decision"], "deny");
 
@@ -361,5 +419,71 @@ mod tests {
         .unwrap();
         let v_glob: Value = serde_json::from_str(&resp_glob.stdout).unwrap();
         assert_eq!(v_glob["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    #[test]
+    fn flag_ordering_raw_antigravity_error_and_codex_tools() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let env = MockEnv::new(&repo, &tmp.path().join("bin/appsec-cockpit"));
+
+        let parsed = parse_hook_cli_args(&[
+            "--host".to_string(),
+            "codex".to_string(),
+            "pre-bash".to_string(),
+            "--root".to_string(),
+            repo.display().to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.0.as_deref(), Some("codex"));
+        assert_eq!(parsed.1, "pre-bash");
+        assert_eq!(
+            parsed.2,
+            vec!["--root".to_string(), repo.display().to_string()]
+        );
+
+        // Raw malformed Antigravity PreToolUse without explicit host still outputs Antigravity JSON.
+        let agy_raw_malformed = b"{\"hookEventName\":\"PreToolUse\",\"toolCall\":{";
+        let resp_mal =
+            evaluate_hook_with_env(None, "pre-bash", &[], agy_raw_malformed, &env).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_mal.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        // Codex `write_stdin` and `list_dir` tools are enforced cleanly.
+        let pty_leak = json!({
+            "cwd": repo,
+            "tool_name": "write_stdin",
+            "tool_input": { "session_id": 1, "chars": "cat .env\n" }
+        })
+        .to_string();
+        let resp_pty =
+            evaluate_hook_with_env(Some("codex"), "pre-bash", &[], pty_leak.as_bytes(), &env)
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_pty.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        let list_ssh = json!({
+            "cwd": repo,
+            "tool_name": "list_dir",
+            "tool_input": { "path": repo.join(".ssh") }
+        })
+        .to_string();
+        let resp_list = evaluate_hook_with_env(
+            Some("codex"),
+            "pre-read-edit",
+            &[],
+            list_ssh.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_list.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
     }
 }

@@ -82,12 +82,31 @@ def read_cargo_version(repo_root: pathlib.Path) -> str:
     return match.group(1)
 
 
-def read_launcher_version(path: pathlib.Path) -> str:
+def read_launcher_var(path: pathlib.Path, var_name: str) -> str:
     text = path.read_text(encoding="utf-8")
-    match = re.search(r'^VERSION="([^"]+)"', text, re.MULTILINE)
+    match = re.search(rf'^{re.escape(var_name)}="([^"]+)"', text, re.MULTILINE)
     if not match:
-        raise AssertionError(f"Unable to parse VERSION from {path}")
+        raise AssertionError(f"Unable to parse {var_name} from {path}")
     return match.group(1)
+
+
+def read_rust_const(path: pathlib.Path, const_name: str) -> str:
+    text = path.read_text(encoding="utf-8")
+    match = re.search(rf'pub\s+const\s+{re.escape(const_name)}:\s*&str\s*=\s*"([^"]+)"', text, re.DOTALL)
+    if not match:
+        # Handle multi-line Rust const string declarations.
+        match = re.search(
+            rf'pub\s+const\s+{re.escape(const_name)}:\s*&str\s*=\s*\n?\s*"([^"]+)"',
+            text,
+            re.MULTILINE,
+        )
+    if not match:
+        raise AssertionError(f"Unable to parse {const_name} from {path}")
+    return match.group(1)
+
+
+def read_launcher_version(path: pathlib.Path) -> str:
+    return read_launcher_var(path, "VERSION")
 
 
 def assert_no_noop_hooks(rel: str, commands: list[str]) -> None:
@@ -148,7 +167,25 @@ def validate_codex_hooks(data: dict) -> None:
             all_cmds.append(cmd)
 
     joined_matchers = "|".join(matchers)
-    for required_tool in ("Bash", "Read", "Grep", "Glob", "Edit", "MultiEdit", "Write", "NotebookEdit"):
+    for required_tool in (
+        "Bash",
+        "exec_command",
+        "shell",
+        "shell_command",
+        "local_shell",
+        "write_stdin",
+        "Read",
+        "Grep",
+        "Glob",
+        "read_file",
+        "grep_search",
+        "find_by_name",
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "NotebookEdit",
+        "apply_patch",
+    ):
         if required_tool not in joined_matchers:
             raise AssertionError(f"codex-hooks.json PreToolUse matchers missing `{required_tool}`")
 
@@ -199,11 +236,28 @@ def validate_antigravity_hooks(data: dict) -> None:
                 "view_file_outline",
                 "view_code_item",
                 "grep_search",
+                "find_by_name",
+                "list_dir",
+                "write_to_file",
+                "write_file",
+                "replace_file_content",
+                "edit_file",
+                "multi_replace_file_content",
+                "notebook_edit",
             ):
                 if req not in joined:
                     raise AssertionError(f"antigravity hooks.json PreToolUse missing `{req}`")
     if not (saw_session_start and saw_pre):
         raise AssertionError("antigravity hooks.json must include SessionStart and PreToolUse")
+    for cmd in all_cmds:
+        if "${PLUGIN_ROOT}" in cmd or "${CLAUDE_PLUGIN_ROOT}" in cmd:
+            raise AssertionError(
+                f"antigravity hooks.json command must not rely on unexpanded plugin-root vars: {cmd}"
+            )
+        if not cmd.startswith("./scripts/run-appsec-cockpit "):
+            raise AssertionError(
+                f"antigravity hooks.json command must use `./scripts/run-appsec-cockpit ...`: {cmd}"
+            )
     assert_no_noop_hooks("antigravity/appsec-cockpit/hooks.json", all_cmds)
 
 
@@ -306,6 +360,9 @@ def main() -> int:
     sha = agy_entry.get("source", {}).get("sha256", "")
     if not re.fullmatch(r"[0-9a-f]{64}", sha):
         raise AssertionError(f"antigravity/marketplace.json invalid sha256: {sha!r}")
+    agy_url = str(agy_entry.get("source", {}).get("url", ""))
+    if f"/v{cargo_ver}/" not in agy_url:
+        raise AssertionError(f"antigravity/marketplace.json source.url `{agy_url}` missing `/v{cargo_ver}/`")
 
     claude_plug = manifests["plugins/appsec-cockpit/.claude-plugin/plugin.json"]
     if claude_plug.get("version") != cargo_ver:
@@ -348,12 +405,18 @@ def main() -> int:
     unknown_keys = set(agy_plug.keys()) - EXPECTED_ANTIGRAVITY_PLUGIN_KEYS
     if unknown_keys:
         raise AssertionError(f"antigravity/appsec-cockpit/plugin.json has unsupported keys: {sorted(unknown_keys)}")
+    if agy_plug.get("name") != "appsec-cockpit":
+        raise AssertionError("antigravity/appsec-cockpit/plugin.json name must be `appsec-cockpit`")
     if agy_plug.get("version") != cargo_ver:
         raise AssertionError("antigravity/appsec-cockpit/plugin.json version mismatch")
+    for field in ("homepage", "repository"):
+        if not str(agy_plug.get(field, "")).startswith("https://"):
+            raise AssertionError(f"antigravity/appsec-cockpit/plugin.json missing `{field}`")
     if not (repo_root / "antigravity" / "appsec-cockpit" / agy_plug["logo"]).is_file():
         raise AssertionError("antigravity/appsec-cockpit/plugin.json logo missing")
-    if len(agy_plug.get("suggestedPrompts", [])) > 3:
-        raise AssertionError("antigravity/appsec-cockpit/plugin.json suggestedPrompts exceeds 3")
+    prompts = agy_plug.get("suggestedPrompts", [])
+    if len(prompts) > 3 or any(not isinstance(p, str) or not p.strip() for p in prompts):
+        raise AssertionError("antigravity/appsec-cockpit/plugin.json suggestedPrompts invalid")
 
     agy_mcp = manifests["antigravity/appsec-cockpit/mcp_config.json"]["mcpServers"]["appsec-cockpit"]
     if agy_mcp.get("command") != "${PLUGIN_ROOT}/scripts/run-appsec-cockpit" or "cwd" in agy_mcp:
@@ -392,7 +455,34 @@ def main() -> int:
         subprocess.run(["bash", "-n", str(script)], check=True)
         if script.name == "run-appsec-cockpit" and read_launcher_version(script) != cargo_ver:
             raise AssertionError(f"Launcher VERSION mismatch in {script}")
-    print("[OK] Shell scripts syntax-checked and launcher parity verified")
+
+    # Verify cross-file release checksum and URL consistency across launcher, Rust core, packager, and README.
+    launch_cockpit_sha = read_launcher_var(p_launch, "APPSEC_COCKPIT_SHA256")
+    launch_engine_sha = read_launcher_var(p_launch, "INFRA_ENGINE_SHA256")
+    locator_rs = repo_root / "plugins" / "appsec-cockpit" / "src" / "engine" / "locator.rs"
+    rust_engine_sha = read_rust_const(locator_rs, "INFRA_ENGINE_SHA256")
+    rust_engine_url = read_rust_const(locator_rs, "INFRA_ENGINE_RELEASE_URL")
+    if launch_engine_sha != rust_engine_sha:
+        raise AssertionError(
+            f"INFRA_ENGINE_SHA256 mismatch: launcher ({launch_engine_sha}) != locator.rs ({rust_engine_sha})"
+        )
+    if f"/v{cargo_ver}/" not in rust_engine_url:
+        raise AssertionError(f"locator.rs INFRA_ENGINE_RELEASE_URL `{rust_engine_url}` missing `/v{cargo_ver}/`")
+    build_sh_text = (repo_root / "antigravity" / "build-antigravity.sh").read_text(encoding="utf-8")
+    for expected_entry in (
+        f'"appsec-cockpit-v{cargo_ver}-linux-x86_64.tar.gz": "{launch_cockpit_sha}"',
+        f'"infra-engine-v{cargo_ver}-linux-x86_64.tar.gz": "{launch_engine_sha}"',
+    ):
+        if expected_entry not in build_sh_text:
+            raise AssertionError(f"antigravity/build-antigravity.sh missing checksum entry: {expected_entry}")
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    for sha_label, sha_val in (
+        ("APPSEC_COCKPIT_SHA256", launch_cockpit_sha),
+        ("INFRA_ENGINE_SHA256", launch_engine_sha),
+    ):
+        if sha_val not in readme_text:
+            raise AssertionError(f"README.md missing {sha_label} ({sha_val})")
+    print("[OK] Shell scripts syntax-checked and launcher/SHA-256 parity verified")
 
     p_logo = (repo_root / "plugins" / "appsec-cockpit" / "assets" / "logo.svg").read_bytes()
     a_logo = (repo_root / "antigravity" / "appsec-cockpit" / "assets" / "logo.svg").read_bytes()

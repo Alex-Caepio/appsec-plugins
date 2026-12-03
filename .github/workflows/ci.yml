@@ -24,15 +24,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: plugins/appsec-cockpit
 
@@ -45,14 +46,15 @@ jobs:
           bash -n antigravity/build-antigravity.sh
           cmp -s plugins/appsec-cockpit/scripts/run-appsec-cockpit antigravity/appsec-cockpit/scripts/run-appsec-cockpit
 
-      - name: Validate manifests, hooks & skill parity
+      - name: Validate manifests, hooks & skill parity (with PyYAML)
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/check-manifests.py
-          if [[ -f scripts/sync-skills.py ]]; then
-            python3 scripts/sync-skills.py --check
-          fi
+          python3 -m venv .venv-ci
+          trap 'rm -rf .venv-ci' EXIT
+          .venv-ci/bin/pip install --quiet pyyaml
+          .venv-ci/bin/python scripts/check-manifests.py
+          .venv-ci/bin/python scripts/sync-skills.py --check
 
       - name: Check formatting (advisory)
         if: matrix.os == 'ubuntu-latest'
@@ -64,3 +66,23 @@ jobs:
 
       - name: Run Cargo tests
         run: cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked
+
+      - name: Smoke-test Antigravity packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path plugins/appsec-cockpit/Cargo.toml --locked --bin appsec-cockpit
+          TMP_AGY="$(mktemp -d)"
+          trap 'rm -rf "${TMP_AGY}"' EXIT
+          cat > "${TMP_AGY}/infra-engine" <<'EOF'
+          #!/bin/sh
+          echo 'Commands: appsec, serve'
+          EOF
+          chmod +x "${TMP_AGY}/infra-engine"
+          ./antigravity/build-antigravity.sh \
+            --dist-dir "${TMP_AGY}/dist" \
+            --appsec-cockpit-bin plugins/appsec-cockpit/target/debug/appsec-cockpit \
+            --infra-engine-bin "${TMP_AGY}/infra-engine" \
+            --no-build
+          test -f "${TMP_AGY}/dist/SHA256SUMS.txt"
+          ls "${TMP_AGY}/dist/"appsec-cockpit-antigravity-*.zip >/dev/null

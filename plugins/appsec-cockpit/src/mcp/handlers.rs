@@ -1,6 +1,9 @@
-//! Tool dispatch handlers, path/CLI validation, CI template generation, and Cockpit process lifecycle.
+//! Tool dispatch handlers, path/CLI validation, session pagination cache, CI templates, and Cockpit lifecycle.
 
-use super::schema::{DEFAULT_COCKPIT_PORT, canonical_tool_name, reject_flag_injection, tools_list, validate_args};
+use super::schema::{
+    DEFAULT_COCKPIT_PORT, UI_PAGE_TOOL_NAME, canonical_tool_name, reject_flag_injection,
+    tools_list, validate_args,
+};
 use super::ui::UI_RESOURCE_URI;
 use crate::engine::{
     self, INFRA_ENGINE_RELEASE_URL, INFRA_ENGINE_SHA256, ResolvedEngine, VERSION,
@@ -9,14 +12,132 @@ use crate::engine::{
 use crate::hooks::policy::is_sensitive_secret_path_with_roots;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+const MAX_STRUCTURED_BYTES: usize = 768 * 1024;
+const MAX_CACHE_ENTRIES: usize = 16;
+const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 300;
+
+pub struct ToolExecution {
+    pub payload: Value,
+    pub summary_note: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct CachedEntry {
+    state_dir: String,
+    project: Option<String>,
+    scan_or_gate: Option<Value>,
+    portfolio: Option<Value>,
+}
+
+#[derive(Default)]
+struct SessionCache {
+    order: Vec<String>,
+    entries: HashMap<String, CachedEntry>,
+    latest_scan_key: Option<String>,
+    latest_portfolio_key: Option<String>,
+}
+
+static SESSION_CACHE: LazyLock<Mutex<SessionCache>> =
+    LazyLock::new(|| Mutex::new(SessionCache::default()));
+
+pub fn default_tool_timeout() -> Duration {
+    let secs = std::env::var("APPSEC_TOOL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 3600))
+        .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+pub fn tool_timeout_for(args: &Value) -> Duration {
+    let base = default_tool_timeout();
+    if let Some(req_secs) = args.get("timeout").and_then(Value::as_u64) {
+        base.max(Duration::from_secs(req_secs.saturating_add(15)))
+    } else {
+        base
+    }
+}
+
+fn cache_payload(state_dir: &Path, project: Option<&Path>, is_portfolio: bool, payload: &Value) {
+    let key = state_dir.display().to_string();
+    let proj_str = project.map(|p| p.display().to_string());
+    let mut cache = SESSION_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.entries.contains_key(&key) {
+        if cache.order.len() >= MAX_CACHE_ENTRIES {
+            let oldest = cache.order.remove(0);
+            cache.entries.remove(&oldest);
+            if cache.latest_scan_key.as_deref() == Some(oldest.as_str()) {
+                cache.latest_scan_key = None;
+            }
+            if cache.latest_portfolio_key.as_deref() == Some(oldest.as_str()) {
+                cache.latest_portfolio_key = None;
+            }
+        }
+        cache.order.push(key.clone());
+    }
+    let entry = cache
+        .entries
+        .entry(key.clone())
+        .or_insert_with(|| CachedEntry {
+            state_dir: key.clone(),
+            ..CachedEntry::default()
+        });
+    if proj_str.is_some() {
+        entry.project = proj_str;
+    } else if entry.project.is_none() {
+        entry.project = payload
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+    if is_portfolio {
+        entry.portfolio = Some(payload.clone());
+        cache.latest_portfolio_key = Some(key);
+    } else {
+        entry.scan_or_gate = Some(payload.clone());
+        cache.latest_scan_key = Some(key);
+    }
+}
+
+fn lookup_rule_and_file_from_cache(state_dir: &Path, finding_id: &str) -> Option<(String, String)> {
+    let key = state_dir.display().to_string();
+    let cache = SESSION_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = cache.entries.get(&key)?;
+    let scan_val = entry.scan_or_gate.as_ref()?;
+    let findings = scan_val.get("findings").and_then(Value::as_array)?;
+    let f = findings.iter().find(|f| {
+        f["id"].as_str() == Some(finding_id)
+            || f["digest"].as_str() == Some(finding_id)
+            || f["canonical_key"].as_str() == Some(finding_id)
+    })?;
+    let rule = f["rule_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let file = f["file"]
+        .as_str()
+        .or_else(|| f["path"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((rule.to_string(), file.to_string()))
+}
 
 static COCKPIT_CHILDREN: Mutex<Vec<(PathBuf, Child)>> = Mutex::new(Vec::new());
 
@@ -160,7 +281,10 @@ impl CliArgs {
 /// so dangling or target-escaping symlinks cannot bypass overwrite checks.
 fn validate_external_out_path(raw_out: &str, project: Option<&Path>) -> Result<PathBuf, String> {
     let trimmed = raw_out.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r')
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
     {
         return Err("Invalid empty or control-character `out` path.".to_string());
     }
@@ -195,11 +319,7 @@ fn validate_external_out_path(raw_out: &str, project: Option<&Path>) -> Result<P
             proj.display()
         ));
     }
-    if engine::is_plugin_dir(&canon)
-        || canon
-            .parent()
-            .is_some_and(engine::is_plugin_dir)
-    {
+    if canon.ancestors().any(engine::is_plugin_dir) {
         return Err(format!(
             "Refusing `out` path `{}` inside plugin directory.",
             canon.display()
@@ -219,9 +339,14 @@ fn validate_input_file_path(
     project: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r')
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
     {
-        return Err(format!("Invalid empty or control-character `{field}` path."));
+        return Err(format!(
+            "Invalid empty or control-character `{field}` path."
+        ));
     }
     if trimmed.starts_with('-') {
         return Err(format!("Argument `{field}` must not start with `-`."));
@@ -244,20 +369,26 @@ fn validate_input_file_path(
 
     let roots: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
     if is_sensitive_secret_path_with_roots(&abs.to_string_lossy(), &roots, true) {
-        return Err(format!(
-            "Refusing sensitive secret file path in `{field}`."
-        ));
+        return Err(format!("Refusing sensitive secret file path in `{field}`."));
     }
 
-    let canon = fs::canonicalize(&abs)
-        .map_err(|e| format!("Input file `{field}` (`{}`) is unreadable: {e}", abs.display()))?;
+    let canon = fs::canonicalize(&abs).map_err(|e| {
+        format!(
+            "Input file `{field}` (`{}`) is unreadable: {e}",
+            abs.display()
+        )
+    })?;
     if is_sensitive_secret_path_with_roots(&canon.to_string_lossy(), &roots, true) {
         return Err(format!(
             "Refusing symlinked sensitive secret file in `{field}`."
         ));
     }
-    let meta = fs::metadata(&canon)
-        .map_err(|e| format!("Failed inspecting `{field}` file `{}`: {e}", canon.display()))?;
+    let meta = fs::metadata(&canon).map_err(|e| {
+        format!(
+            "Failed inspecting `{field}` file `{}`: {e}",
+            canon.display()
+        )
+    })?;
     if !meta.is_file() {
         return Err(format!(
             "Argument `{field}` (`{}`) must be a regular file.",
@@ -267,43 +398,322 @@ fn validate_input_file_path(
     Ok(canon)
 }
 
-fn parse_json_or_wrap(raw: &str) -> Value {
-    serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| json!({ "raw_output": raw.trim() }))
-}
-
-fn format_engine_error(out: &engine::CommandOutput) -> String {
-    if !out.stderr.trim().is_empty() {
-        out.stderr.trim().to_string()
-    } else if !out.stdout.trim().is_empty() {
-        out.stdout.trim().to_string()
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), String> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err("Tool execution cancelled.".to_string())
     } else {
-        format!("infra-engine appsec exited with status {}", out.exit_code)
+        Ok(())
     }
 }
 
-fn run_appsec_json(
+fn parse_json_or_wrap(raw: &str) -> Value {
+    serde_json::from_str::<Value>(raw.trim())
+        .unwrap_or_else(|_| json!({ "raw_output": raw.trim() }))
+}
+
+fn format_engine_status_error(exit_code: i32, stdout: &str, stderr: &str) -> String {
+    if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_string()
+    } else {
+        format!("infra-engine appsec exited with status {exit_code}")
+    }
+}
+
+fn run_appsec_json_with_control(
     engine: &ResolvedEngine,
     cli_args: &[String],
     allow_exit2: bool,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(i32, Value), String> {
-    let out = engine::run_infra_appsec(&engine.path, cli_args)?;
-    let exit_ok = out.exit_code == 0 || (allow_exit2 && out.exit_code == 2);
+    check_cancelled(cancelled)?;
+    let (exit_code, stdout, stderr) =
+        engine::run_infra_appsec_with_control(engine, cli_args, timeout, cancelled)?;
+    let exit_ok = exit_code == 0 || (allow_exit2 && exit_code == 2);
     if !exit_ok {
-        return Err(format_engine_error(&out));
+        return Err(format_engine_status_error(exit_code, &stdout, &stderr));
     }
-    let val = parse_json_or_wrap(&out.stdout);
-    Ok((out.exit_code, val))
+    Ok((exit_code, parse_json_or_wrap(&stdout)))
 }
 
-fn attach_state_metadata(mut val: Value, state_dir: &Path, exit_code: Option<i32>) -> Value {
+fn attach_state_metadata(
+    mut val: Value,
+    state_dir: &Path,
+    project: Option<&Path>,
+    exit_code: Option<i32>,
+) -> Value {
     if let Some(obj) = val.as_object_mut() {
         obj.entry("state_dir")
             .or_insert_with(|| json!(state_dir.display().to_string()));
+        if let Some(proj) = project {
+            obj.entry("project")
+                .or_insert_with(|| json!(proj.display().to_string()));
+        }
         if let Some(code) = exit_code {
             obj.insert("exit_code".to_string(), json!(code));
         }
     }
     val
+}
+
+fn severity_rank(sev: &str) -> u8 {
+    match sev.trim().to_ascii_lowercase().as_str() {
+        "critical" => 5,
+        "high" => 4,
+        "medium" => 3,
+        "low" => 2,
+        "info" => 1,
+        _ => 0,
+    }
+}
+
+fn value_contains_icase(val: &Value, needle_lc: &str) -> bool {
+    match val {
+        Value::String(s) => s.to_ascii_lowercase().contains(needle_lc),
+        Value::Number(n) => n.to_string().to_ascii_lowercase().contains(needle_lc),
+        Value::Array(arr) => arr.iter().any(|item| value_contains_icase(item, needle_lc)),
+        Value::Object(map) => map.values().any(|v| value_contains_icase(v, needle_lc)),
+        _ => false,
+    }
+}
+
+fn filter_findings_payload(mut val: Value, args: &Value) -> Value {
+    let summary_only = opt_bool(args, "summary_only").unwrap_or(false);
+    let min_sev = opt_str(args, "min_severity").map(severity_rank);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    let Some(orig_findings) = val.get("findings").and_then(Value::as_array).cloned() else {
+        return enforce_payload_budget(val);
+    };
+    let total_findings = orig_findings.len();
+    let has_controls = summary_only || min_sev.is_some() || limit.is_some() || offset > 0;
+    if !has_controls {
+        return enforce_payload_budget(val);
+    }
+
+    let mut filtered: Vec<Value> = if let Some(min_rank) = min_sev {
+        orig_findings
+            .into_iter()
+            .filter(|f| {
+                let s = f.get("severity").and_then(Value::as_str).unwrap_or("");
+                severity_rank(s) >= min_rank
+            })
+            .collect()
+    } else {
+        orig_findings
+    };
+    let filtered_total = filtered.len();
+
+    let (slice, truncated) = if summary_only {
+        (Vec::new(), total_findings > 0)
+    } else {
+        let start = offset.min(filtered_total);
+        let end = match limit {
+            Some(lim) => start.saturating_add(lim).min(filtered_total),
+            None => filtered_total,
+        };
+        let is_trunc = start > 0 || end < filtered_total || filtered_total < total_findings;
+        (filtered.drain(start..end).collect(), is_trunc)
+    };
+    let returned = slice.len();
+
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("findings".to_string(), Value::Array(slice));
+        obj.insert("total_findings".to_string(), json!(total_findings));
+        obj.insert("filtered_findings".to_string(), json!(filtered_total));
+        obj.insert("returned_findings".to_string(), json!(returned));
+        if offset > 0 {
+            obj.insert("offset".to_string(), json!(offset));
+        }
+        if summary_only {
+            obj.insert("summary_only".to_string(), json!(true));
+            if let Some(sa) = obj.get_mut("secret_audit").and_then(Value::as_object_mut)
+                && let Some(receipts) = sa.get("receipts").and_then(Value::as_array)
+            {
+                let count = receipts.len();
+                sa.insert("receipts_count".to_string(), json!(count));
+                sa.insert("receipts".to_string(), json!([]));
+            }
+        }
+        obj.insert("truncated".to_string(), json!(truncated));
+        if truncated {
+            obj.insert("ui_page_available".to_string(), json!(true));
+        }
+    }
+
+    enforce_payload_budget(val)
+}
+
+fn filter_named_array_payload(mut val: Value, key: &str, args: &Value) -> Value {
+    let summary_only = opt_bool(args, "summary_only").unwrap_or(false);
+    let min_sev = opt_str(args, "min_severity").map(severity_rank);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    let Some(orig) = val.get(key).and_then(Value::as_array).cloned() else {
+        return enforce_payload_budget(val);
+    };
+    let total = orig.len();
+    if !(summary_only || min_sev.is_some() || limit.is_some() || offset > 0) {
+        return enforce_payload_budget(val);
+    }
+
+    let mut filtered: Vec<Value> = if let Some(min_rank) = min_sev {
+        orig.into_iter()
+            .filter(|item| {
+                let sev = item
+                    .get("severity")
+                    .or_else(|| item.get("max_severity"))
+                    .or_else(|| item.get("risk_level"))
+                    .and_then(Value::as_str);
+                sev.is_none_or(|s| severity_rank(s) >= min_rank)
+            })
+            .collect()
+    } else {
+        orig
+    };
+    let filtered_total = filtered.len();
+    let (slice, truncated) = if summary_only {
+        (Vec::new(), total > 0)
+    } else {
+        let start = offset.min(filtered_total);
+        let end = match limit {
+            Some(lim) => start.saturating_add(lim).min(filtered_total),
+            None => filtered_total,
+        };
+        (
+            filtered.drain(start..end).collect(),
+            start > 0 || end < filtered_total || filtered_total < total,
+        )
+    };
+    let returned = slice.len();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(key.to_string(), Value::Array(slice));
+        obj.insert(format!("total_{key}"), json!(total));
+        obj.insert(format!("returned_{key}"), json!(returned));
+        obj.insert("truncated".to_string(), json!(truncated));
+        if truncated && key == "projects" {
+            obj.insert("ui_page_available".to_string(), json!(true));
+        }
+    }
+    enforce_payload_budget(val)
+}
+
+fn shrink_array_to_budget(
+    val: &mut Value,
+    pointer: &str,
+    max_bytes: usize,
+) -> Option<(usize, usize)> {
+    let orig = val.pointer(pointer).and_then(Value::as_array).cloned()?;
+    let total = orig.len();
+    if total == 0 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = total;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if let Some(arr) = val.pointer_mut(pointer).and_then(Value::as_array_mut) {
+            *arr = orig[..mid].to_vec();
+        }
+        if serde_json::to_vec(val).is_ok_and(|v| v.len() <= max_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if let Some(arr) = val.pointer_mut(pointer).and_then(Value::as_array_mut) {
+        *arr = orig[..lo].to_vec();
+    }
+    Some((total, lo))
+}
+
+fn enforce_payload_budget(mut val: Value) -> Value {
+    if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+        return val;
+    }
+
+    if let Some((total, kept)) = shrink_array_to_budget(&mut val, "/findings", MAX_STRUCTURED_BYTES)
+        && kept < total
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.entry("total_findings").or_insert_with(|| json!(total));
+        obj.insert("returned_findings".to_string(), json!(kept));
+        obj.insert("truncated".to_string(), json!(true));
+        obj.insert("ui_page_available".to_string(), json!(true));
+    }
+    if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+        return val;
+    }
+
+    for ptr in ["/secret_audit/receipts", "/projects", "/controls"] {
+        if let Some((total, kept)) = shrink_array_to_budget(&mut val, ptr, MAX_STRUCTURED_BYTES)
+            && kept < total
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("truncated".to_string(), json!(true));
+            if ptr != "/controls" {
+                obj.insert("ui_page_available".to_string(), json!(true));
+            }
+        }
+        if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+            return val;
+        }
+    }
+
+    for field in ["markdown", "template", "raw_output", "diff", "patch"] {
+        if let Some(s) = val.get(field).and_then(Value::as_str).map(str::to_string)
+            && s.len() > MAX_STRUCTURED_BYTES / 2
+        {
+            let suffix = "\n... [truncated to fit 768 KiB MCP budget]";
+            let target = (MAX_STRUCTURED_BYTES / 2).saturating_sub(suffix.len());
+            let mut end = target.min(s.len());
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            let prefix = &s[..end];
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(field.to_string(), json!(format!("{prefix}{suffix}")));
+                obj.insert("truncated".to_string(), json!(true));
+            }
+        }
+        if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+            return val;
+        }
+    }
+    val
+}
+
+fn cap_sarif_budget(mut val: Value) -> (Value, bool) {
+    if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+        return (val, false);
+    }
+    let runs_len = val
+        .get("runs")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut trimmed = false;
+    for idx in 0..runs_len {
+        let ptr = format!("/runs/{idx}/results");
+        if let Some((total, kept)) = shrink_array_to_budget(&mut val, &ptr, MAX_STRUCTURED_BYTES)
+            && kept < total
+        {
+            trimmed = true;
+        }
+        if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+            return (val, trimmed);
+        }
+    }
+    (val, trimmed)
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
@@ -327,6 +737,61 @@ fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn parse_content_length(head: &str) -> Option<usize> {
+    head.lines().find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            val.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn http_response_complete(buf: &[u8]) -> bool {
+    let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&buf[..sep]) else {
+        return false;
+    };
+    let body = &buf[sep + 4..];
+    if let Some(len) = parse_content_length(head) {
+        return body.len() >= len;
+    }
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    is_chunked && decode_chunked_body(body).is_some()
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    const MAX_HTTP_BYTES: usize = 128 * 1024;
+    let mut resp = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while resp.len() < MAX_HTTP_BYTES {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_HTTP_BYTES - resp.len());
+                resp.extend_from_slice(&chunk[..take]);
+                if http_response_complete(&resp) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                if resp.is_empty() {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    Some(resp)
+}
+
 fn parse_http_json_body(resp: &[u8]) -> Option<Value> {
     let sep = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&resp[..sep]).ok()?;
@@ -342,6 +807,9 @@ fn parse_http_json_body(resp: &[u8]) -> Option<Value> {
     if is_chunked {
         let decoded = decode_chunked_body(raw_body)?;
         serde_json::from_slice::<Value>(&decoded).ok()
+    } else if let Some(len) = parse_content_length(head) {
+        let capped = &raw_body[..len.min(raw_body.len())];
+        serde_json::from_slice::<Value>(capped).ok()
     } else {
         serde_json::from_slice::<Value>(raw_body).ok()
     }
@@ -360,12 +828,10 @@ fn probe_cockpit_health(state_dir: &Path) -> Option<Value> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
-    let req = format!(
-        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
-    let mut resp = Vec::new();
-    stream.take(128 * 1024).read_to_end(&mut resp).ok()?;
+    let resp = read_http_response(&mut stream)?;
     let body = parse_http_json_body(&resp)?;
     if body.get("ok") == Some(&json!(true))
         && body.get("instance").and_then(Value::as_str) == Some(instance)
@@ -401,19 +867,27 @@ fn pick_cockpit_port(requested: Option<u64>) -> Result<u16, String> {
     Ok(free)
 }
 
-fn handle_status(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
+fn handle_status(
+    args: &Value,
+    active_root: Option<&Path>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     reap_finished_children();
     let explicit_project = opt_str(args, "project");
     let explicit_state = opt_str(args, "state_dir");
     let project = match explicit_project {
         Some(p) => Some(engine::validate_project_dir(p)?),
-        None => active_root
+        None if explicit_state.is_none() => active_root
             .filter(|r| !engine::is_plugin_dir(r) && r.is_dir())
             .map(Path::to_path_buf),
-    };
-    let state_dir = match project.as_ref() {
-        Some(p) => Some(engine::resolve_state_dir(p, explicit_state)?),
         None => None,
+    };
+    let state_dir = match (&project, explicit_state) {
+        (Some(p), s) => Some(engine::resolve_state_dir(p, s)?),
+        (None, Some(s)) => Some(engine::resolve_threat_intel_state_dir(None, Some(s))?),
+        (None, None) => None,
     };
 
     let (engine_res, engine_error) = match engine::locate_engine_local() {
@@ -427,7 +901,7 @@ fn handle_status(args: &Value, active_root: Option<&Path>) -> Result<Value, Stri
             let mut cli = CliArgs::new("portfolio");
             cli.push_path("--project", proj);
             cli.push_path("--state-dir", sd);
-            match run_appsec_json(eng, &cli.0, false) {
+            match run_appsec_json_with_control(eng, &cli.0, false, timeout, cancelled) {
                 Ok((_, v)) => Some(v),
                 Err(e) => Some(json!({ "ok": false, "error": e })),
             }
@@ -453,7 +927,12 @@ fn handle_status(args: &Value, active_root: Option<&Path>) -> Result<Value, Stri
     }))
 }
 
-fn handle_scan(args: &Value) -> Result<Value, String> {
+fn handle_scan(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ToolExecution, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -479,11 +958,37 @@ fn handle_scan(args: &Value) -> Result<Value, String> {
     cli.push_safe_str(args, "standard", "--standard")?;
     cli.push_safe_str(args, "format", "--format")?;
 
-    let (code, val) = run_appsec_json(&engine, &cli.0, false)?;
-    Ok(attach_state_metadata(val, &state_dir, Some(code)))
+    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    if opt_str(args, "format") == Some("sarif") {
+        let (capped, trimmed) = cap_sarif_budget(val);
+        let note = format!(
+            "state_dir={}, exit_code={code}{}",
+            state_dir.display(),
+            if trimmed {
+                ", sarif_results_truncated=true"
+            } else {
+                ""
+            }
+        );
+        return Ok(ToolExecution {
+            payload: capped,
+            summary_note: Some(note),
+        });
+    }
+    let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
+    cache_payload(&state_dir, Some(&project), false, &enriched);
+    Ok(ToolExecution {
+        payload: filter_findings_payload(enriched, args),
+        summary_note: None,
+    })
 }
 
-fn handle_domain_audit(args: &Value) -> Result<Value, String> {
+fn handle_domain_audit(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -495,11 +1000,17 @@ fn handle_domain_audit(args: &Value) -> Result<Value, String> {
     cli.push_path("--state-dir", &state_dir);
     cli.push_safe_str(args, "mode", "--mode")?;
 
-    let (code, val) = run_appsec_json(&engine, &cli.0, false)?;
-    Ok(attach_state_metadata(val, &state_dir, Some(code)))
+    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
+    Ok(enforce_payload_budget(enriched))
 }
 
-fn handle_redteam(args: &Value) -> Result<Value, String> {
+fn handle_redteam(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -516,12 +1027,13 @@ fn handle_redteam(args: &Value) -> Result<Value, String> {
     cli.push_joined_list(args, "stdio_allowlist", "--stdio-allowlist")?;
     cli.push_joined_list(args, "families", "--families")?;
     cli.push_joined_list(args, "target_servers", "--target-servers")?;
-    if let Some(timeout) = args.get("timeout").and_then(Value::as_u64) {
+    if let Some(t) = args.get("timeout").and_then(Value::as_u64) {
         cli.push_raw("--timeout");
-        cli.push_raw(timeout.to_string());
+        cli.push_raw(t.to_string());
     }
-    let (code, val) = run_appsec_json(&engine, &cli.0, false)?;
-    Ok(attach_state_metadata(val, &state_dir, Some(code)))
+    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
+    Ok(enforce_payload_budget(enriched))
 }
 
 fn normalize_asvs_standard(raw: &str) -> Result<&'static str, String> {
@@ -534,7 +1046,12 @@ fn normalize_asvs_standard(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-fn handle_crosswalk(args: &Value) -> Result<Value, String> {
+fn handle_crosswalk(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -544,34 +1061,43 @@ fn handle_crosswalk(args: &Value) -> Result<Value, String> {
     let mut cli = CliArgs::new("crosswalk");
     cli.push_path("--project", &project);
     cli.push_path("--state-dir", &state_dir);
-    if let Some(asvs) = opt_str(args, "asvs_version") {
+    if let Some(asvs) = opt_str(args, "standard").or_else(|| opt_str(args, "asvs_version")) {
         cli.push_raw("--standard");
         cli.push_raw(normalize_asvs_standard(asvs)?);
     }
     cli.push_safe_str(args, "framework", "--framework")?;
     cli.push_safe_str(args, "format", "--format")?;
 
-    let out = engine::run_infra_appsec(&engine.path, &cli.0)?;
-    if out.exit_code != 0 {
-        return Err(format_engine_error(&out));
+    let (exit_code, stdout, stderr) =
+        engine::run_infra_appsec_with_control(&engine, &cli.0, timeout, cancelled)?;
+    if exit_code != 0 {
+        return Err(format_engine_status_error(exit_code, &stdout, &stderr));
     }
     if opt_str(args, "format") == Some("md") {
-        Ok(json!({
+        Ok(enforce_payload_budget(json!({
             "ok": true,
             "format": "md",
+            "project": project,
             "state_dir": state_dir,
-            "markdown": out.stdout,
-        }))
+            "markdown": stdout,
+        })))
     } else {
-        Ok(attach_state_metadata(
-            parse_json_or_wrap(&out.stdout),
+        let enriched = attach_state_metadata(
+            parse_json_or_wrap(&stdout),
             &state_dir,
-            Some(out.exit_code),
-        ))
+            Some(&project),
+            Some(exit_code),
+        );
+        Ok(filter_named_array_payload(enriched, "controls", args))
     }
 }
 
-fn handle_sarif(args: &Value) -> Result<Value, String> {
+fn handle_sarif(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ToolExecution, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -582,6 +1108,7 @@ fn handle_sarif(args: &Value) -> Result<Value, String> {
     cli.push_path("--project", &project);
     cli.push_path("--state-dir", &state_dir);
     cli.push_safe_str(args, "base", "--base")?;
+    cli.push_safe_str(args, "target", "--target")?;
     if let Some(baseline) = opt_str(args, "baseline") {
         let validated = validate_input_file_path(baseline, "baseline", Some(&project))?;
         cli.push_path("--baseline", &validated);
@@ -602,17 +1129,33 @@ fn handle_sarif(args: &Value) -> Result<Value, String> {
         cli.push_path("--out", p);
     }
 
-    let (code, val) = run_appsec_json(&engine, &cli.0, false)?;
+    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
     if let Some(p) = out_file {
-        Ok(json!({
-            "ok": true,
-            "out": p,
-            "state_dir": state_dir,
-            "exit_code": code,
-            "summary": val,
-        }))
+        Ok(ToolExecution {
+            payload: enforce_payload_budget(json!({
+                "ok": true,
+                "out": p,
+                "state_dir": state_dir,
+                "exit_code": code,
+                "summary": val,
+            })),
+            summary_note: None,
+        })
     } else {
-        Ok(attach_state_metadata(val, &state_dir, Some(code)))
+        let (capped, trimmed) = cap_sarif_budget(val);
+        let note = format!(
+            "state_dir={}, exit_code={code}{}",
+            state_dir.display(),
+            if trimmed {
+                ", sarif_results_truncated=true"
+            } else {
+                ""
+            }
+        );
+        Ok(ToolExecution {
+            payload: capped,
+            summary_note: Some(note),
+        })
     }
 }
 
@@ -621,11 +1164,19 @@ fn lookup_rule_and_file_from_scan(
     project: &Path,
     state_dir: &Path,
     finding_id: &str,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(String, String), String> {
+    if let Some(hit) = lookup_rule_and_file_from_cache(state_dir, finding_id) {
+        return Ok(hit);
+    }
     let mut scan_cli = CliArgs::new("scan");
     scan_cli.push_path("--project", project);
     scan_cli.push_path("--state-dir", state_dir);
-    let (_, scan_val) = run_appsec_json(engine, &scan_cli.0, false)?;
+    let (code, scan_val) =
+        run_appsec_json_with_control(engine, &scan_cli.0, false, timeout, cancelled)?;
+    let enriched = attach_state_metadata(scan_val.clone(), state_dir, Some(project), Some(code));
+    cache_payload(state_dir, Some(project), false, &enriched);
     let findings = scan_val["findings"]
         .as_array()
         .ok_or_else(|| "Scan did not return a `findings` array.".to_string())?;
@@ -643,16 +1194,24 @@ fn lookup_rule_and_file_from_scan(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Matched finding has no `rule_id`; pass `rule_id` explicitly.".to_string())?;
+        .ok_or_else(|| {
+            "Matched finding has no `rule_id`; pass `rule_id` explicitly.".to_string()
+        })?;
     let file = f["file"]
         .as_str()
+        .or_else(|| f["path"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Matched finding has no `file`; pass `file` explicitly.".to_string())?;
     Ok((rule.to_string(), file.to_string()))
 }
 
-fn handle_verify_fix(args: &Value) -> Result<Value, String> {
+fn handle_verify_fix(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -671,7 +1230,7 @@ fn handle_verify_fix(args: &Value) -> Result<Value, String> {
             let fid = finding_id.as_deref().ok_or_else(|| {
                 "Provide `rule_id` and `file`, or `finding_id` to look them up.".to_string()
             })?;
-            lookup_rule_and_file_from_scan(&engine, &project, &state_dir, fid)?
+            lookup_rule_and_file_from_scan(&engine, &project, &state_dir, fid, timeout, cancelled)?
         }
         _ => {
             return Err("Both `rule_id` and `file` are required together.".to_string());
@@ -691,16 +1250,22 @@ fn handle_verify_fix(args: &Value) -> Result<Value, String> {
     }
     cli.push_safe_str(args, "target", "--target")?;
     cli.push_safe_str(args, "commit", "--commit")?;
-    if let Some(timeout) = args.get("timeout").and_then(Value::as_u64) {
+    if let Some(t) = args.get("timeout").and_then(Value::as_u64) {
         cli.push_raw("--timeout");
-        cli.push_raw(timeout.to_string());
+        cli.push_raw(t.to_string());
     }
 
-    let (code, val) = run_appsec_json(&engine, &cli.0, true)?;
-    Ok(attach_state_metadata(val, &state_dir, Some(code)))
+    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
+    let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
+    Ok(enforce_payload_budget(enriched))
 }
 
-fn handle_remediate(args: &Value) -> Result<Value, String> {
+fn handle_remediate(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -725,21 +1290,28 @@ fn handle_remediate(args: &Value) -> Result<Value, String> {
         cli.push_path("--out", p);
     }
 
-    let (code, val) = run_appsec_json(&engine, &cli.0, true)?;
+    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
     if let Some(p) = out_file {
-        Ok(json!({
+        Ok(enforce_payload_budget(json!({
             "ok": code == 0,
             "exit_code": code,
+            "project": project,
             "out": p,
             "state_dir": state_dir,
             "result": val,
-        }))
+        })))
     } else {
-        Ok(attach_state_metadata(val, &state_dir, Some(code)))
+        let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
+        Ok(enforce_payload_budget(enriched))
     }
 }
 
-fn handle_gate(args: &Value) -> Result<Value, String> {
+fn handle_gate(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ToolExecution, String> {
+    check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
@@ -777,21 +1349,50 @@ fn handle_gate(args: &Value) -> Result<Value, String> {
     cli.push_safe_str(args, "standard", "--standard")?;
     cli.push_safe_str(args, "format", "--format")?;
 
-    let (code, mut val) = run_appsec_json(&engine, &cli.0, true)?;
+    let (code, mut val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
+    if opt_str(args, "format") == Some("sarif") {
+        let (capped, trimmed) = cap_sarif_budget(val);
+        let note = format!(
+            "exit_code={code}, gate_passed={}, blocked={}, state_dir={}{}",
+            code == 0,
+            code == 2,
+            state_dir.display(),
+            if trimmed {
+                ", sarif_results_truncated=true"
+            } else {
+                ""
+            }
+        );
+        return Ok(ToolExecution {
+            payload: capped,
+            summary_note: Some(note),
+        });
+    }
+
     if let Some(obj) = val.as_object_mut() {
         obj.insert("exit_code".into(), json!(code));
         obj.insert("gate_passed".into(), json!(code == 0));
         obj.insert("blocked".into(), json!(code == 2));
         obj.insert("state_dir".into(), json!(state_dir.display().to_string()));
+        obj.entry("project")
+            .or_insert_with(|| json!(project.display().to_string()));
     }
-    Ok(val)
+    cache_payload(&state_dir, Some(&project), false, &val);
+    Ok(ToolExecution {
+        payload: filter_findings_payload(val, args),
+        summary_note: None,
+    })
 }
 
-fn handle_portfolio(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
+fn handle_portfolio(
+    args: &Value,
+    active_root: Option<&Path>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let mut raw_projects = opt_string_list(args, "projects")?;
-    if let Some(single) = opt_str(args, "project")
-        && !raw_projects.iter().any(|p| p == single)
-    {
+    if let Some(single) = opt_str(args, "project") {
         raw_projects.push(reject_flag_injection("project", single)?);
     }
     if raw_projects.is_empty()
@@ -801,19 +1402,23 @@ fn handle_portfolio(args: &Value, active_root: Option<&Path>) -> Result<Value, S
         raw_projects.push(root.display().to_string());
     }
 
-    let mut projects = Vec::with_capacity(raw_projects.len());
+    let mut projects: Vec<PathBuf> = Vec::with_capacity(raw_projects.len());
     for raw in &raw_projects {
-        projects.push(engine::validate_project_dir(raw)?);
+        let canon = engine::validate_project_dir(raw)?;
+        if !projects.contains(&canon) {
+            projects.push(canon);
+        }
     }
     let state_dir = engine::resolve_portfolio_state_dir(&projects, opt_str(args, "state_dir"))?;
 
-    if projects.is_empty() && engine::locate_engine_local()?.is_none() {
+    if projects.is_empty() && opt_str(args, "state_dir").is_none() {
+        let engine_ready = engine::locate_engine_local()?.is_some();
         return Ok(json!({
             "ok": true,
             "projects_total": 0,
             "projects": [],
             "needs_project_selection": true,
-            "engine_ready": false,
+            "engine_ready": engine_ready,
             "state_dir": state_dir,
         }));
     }
@@ -833,27 +1438,41 @@ fn handle_portfolio(args: &Value, active_root: Option<&Path>) -> Result<Value, S
     cli.push_bool_flag(args, "scan", "--scan");
     cli.push_safe_str(args, "format", "--format")?;
 
-    let out = engine::run_infra_appsec(&engine.path, &cli.0)?;
-    if out.exit_code != 0 {
-        return Err(format_engine_error(&out));
+    let (exit_code, stdout, stderr) =
+        engine::run_infra_appsec_with_control(&engine, &cli.0, timeout, cancelled)?;
+    if exit_code != 0 {
+        return Err(format_engine_status_error(exit_code, &stdout, &stderr));
     }
     if opt_str(args, "format") == Some("md") {
-        Ok(json!({
+        Ok(enforce_payload_budget(json!({
             "ok": true,
             "format": "md",
             "state_dir": state_dir,
-            "markdown": out.stdout,
-        }))
+            "markdown": stdout,
+        })))
     } else {
-        Ok(attach_state_metadata(
-            parse_json_or_wrap(&out.stdout),
+        let enriched = attach_state_metadata(
+            parse_json_or_wrap(&stdout),
             &state_dir,
-            Some(out.exit_code),
-        ))
+            projects.first().map(PathBuf::as_path),
+            Some(exit_code),
+        );
+        cache_payload(
+            &state_dir,
+            projects.first().map(PathBuf::as_path),
+            true,
+            &enriched,
+        );
+        Ok(filter_named_array_payload(enriched, "projects", args))
     }
 }
 
-fn handle_sync_threat_intel(args: &Value) -> Result<Value, String> {
+fn handle_sync_threat_intel(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let project = opt_str(args, "project")
         .map(engine::validate_project_dir)
         .transpose()?;
@@ -874,8 +1493,13 @@ fn handle_sync_threat_intel(args: &Value) -> Result<Value, String> {
     }
     cli.push_bool_flag(args, "dry_run", "--dry-run");
 
-    let (code, val) = run_appsec_json(&engine, &cli.0, false)?;
-    Ok(attach_state_metadata(val, &state_dir, Some(code)))
+    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    Ok(attach_state_metadata(
+        val,
+        &state_dir,
+        project.as_deref(),
+        Some(code),
+    ))
 }
 
 fn builtin_ci_template(platform: &str) -> Result<&'static str, String> {
@@ -893,7 +1517,7 @@ fn builtin_ci_template(platform: &str) -> Result<&'static str, String> {
             "      contents: read\n",
             "      security-events: write\n",
             "    steps:\n",
-            "      - uses: actions/checkout@v4\n",
+            "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2\n",
             "      - name: Run AppSec Cockpit Gate\n",
             "        run: |\n",
             "          mkdir -p \"${RUNNER_TEMP}/appsec-state\"\n",
@@ -940,8 +1564,15 @@ fn write_external_ci_file(path: &Path, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_ci_init(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
-    let platform_raw = opt_str(args, "platform").ok_or_else(|| "Missing `platform`.".to_string())?;
+fn handle_ci_init(
+    args: &Value,
+    active_root: Option<&Path>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
+    let platform_raw =
+        opt_str(args, "platform").ok_or_else(|| "Missing `platform`.".to_string())?;
     let platform = reject_flag_injection("platform", platform_raw)?;
     let project = opt_str(args, "project")
         .map(engine::validate_project_dir)
@@ -949,13 +1580,9 @@ fn handle_ci_init(args: &Value, active_root: Option<&Path>) -> Result<Value, Str
     let custody_project = project.as_deref().or(active_root);
 
     let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
-    let out_file = if !dry_run {
-        opt_str(args, "out")
-            .map(|raw| validate_external_out_path(raw, custody_project))
-            .transpose()?
-    } else {
-        None
-    };
+    let out_file = opt_str(args, "out")
+        .map(|raw| validate_external_out_path(raw, custody_project))
+        .transpose()?;
 
     let (template, source_mode) = match engine::locate_engine_local() {
         Ok(Some(eng)) => {
@@ -964,16 +1591,20 @@ fn handle_ci_init(args: &Value, active_root: Option<&Path>) -> Result<Value, Str
                 "--platform".to_string(),
                 platform.clone(),
             ];
-            let out = engine::run_infra_appsec(&eng.path, &cli)?;
-            if out.exit_code != 0 {
-                return Err(format_engine_error(&out));
+            let (exit_code, stdout, stderr) =
+                engine::run_infra_appsec_with_control(&eng, &cli, timeout, cancelled)?;
+            if exit_code != 0 {
+                return Err(format_engine_status_error(exit_code, &stdout, &stderr));
             }
-            (out.stdout, "infra_engine")
+            (stdout, "infra_engine")
         }
-        Ok(None) | Err(_) => (builtin_ci_template(&platform)?.to_string(), "builtin_fallback"),
+        Ok(None) | Err(_) => (
+            builtin_ci_template(&platform)?.to_string(),
+            "builtin_fallback",
+        ),
     };
 
-    if let Some(ref dest) = out_file {
+    if !dry_run && let Some(ref dest) = out_file {
         write_external_ci_file(dest, &template)?;
     }
 
@@ -988,7 +1619,8 @@ fn handle_ci_init(args: &Value, active_root: Option<&Path>) -> Result<Value, Str
     }))
 }
 
-fn handle_cockpit_url(args: &Value) -> Result<Value, String> {
+fn handle_cockpit_url(args: &Value, cancelled: Option<&AtomicBool>) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     reap_finished_children();
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
@@ -1061,6 +1693,12 @@ fn handle_cockpit_url(args: &Value) -> Result<Value, String> {
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&pid_path);
+            return Err("Tool execution cancelled.".to_string());
+        }
         if let Some(mut live) = probe_cockpit_health(&state_dir) {
             if let Some(obj) = live.as_object_mut() {
                 obj.insert("ok".into(), json!(true));
@@ -1131,9 +1769,10 @@ fn handle_cockpit_stop(args: &Value, active_root: Option<&Path>) -> Result<Value
     let explicit_state = opt_str(args, "state_dir");
     let project = match explicit_project {
         Some(p) => Some(engine::validate_project_dir(p)?),
-        None => active_root
+        None if explicit_state.is_none() => active_root
             .filter(|r| !engine::is_plugin_dir(r) && r.is_dir())
             .map(Path::to_path_buf),
+        None => None,
     };
     let state_dir = match (&project, explicit_state) {
         (Some(p), s) => engine::resolve_state_dir(p, s)?,
@@ -1208,7 +1847,8 @@ fn handle_cockpit_stop(args: &Value, active_root: Option<&Path>) -> Result<Value
     }))
 }
 
-fn handle_ensure_engine(args: &Value) -> Result<Value, String> {
+fn handle_ensure_engine(args: &Value, cancelled: Option<&AtomicBool>) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let check_only = opt_bool(args, "check_only").unwrap_or(false);
     if check_only {
         let local = engine::locate_engine_local()?;
@@ -1236,6 +1876,148 @@ fn handle_ensure_engine(args: &Value) -> Result<Value, String> {
     }))
 }
 
+fn handle_ui_findings_page(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
+    let kind = opt_str(args, "kind").unwrap_or("findings");
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let search_lc = opt_str(args, "search").map(str::to_ascii_lowercase);
+    let min_sev = opt_str(args, "severity")
+        .filter(|s| !s.eq_ignore_ascii_case("all"))
+        .map(severity_rank);
+
+    let explicit_state = opt_str(args, "state_dir");
+    let proj_opt = match opt_str(args, "project") {
+        Some(p) => Some(engine::validate_project_dir(p)?),
+        None if explicit_state.is_none() => active_root
+            .filter(|r| !engine::is_plugin_dir(r) && r.is_dir())
+            .map(Path::to_path_buf),
+        None => None,
+    };
+
+    let resolved_state = match (explicit_state, proj_opt.as_deref()) {
+        (Some(sd), proj) => engine::resolve_threat_intel_state_dir(proj, Some(sd)).ok(),
+        (None, Some(proj)) => engine::peek_existing_state_dir(proj),
+        (None, None) => None,
+    };
+
+    let cache = SESSION_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let entry = resolved_state
+        .as_ref()
+        .and_then(|sd| cache.entries.get(&sd.display().to_string()))
+        .or_else(|| {
+            proj_opt.as_ref().and_then(|proj| {
+                let p_str = proj.display().to_string();
+                cache.order.iter().rev().find_map(|k| {
+                    let e = cache.entries.get(k)?;
+                    let has_kind = match kind {
+                        "portfolio" => e.portfolio.is_some(),
+                        _ => e.scan_or_gate.is_some(),
+                    };
+                    if has_kind && e.project.as_deref() == Some(p_str.as_str()) {
+                        Some(e)
+                    } else {
+                        None
+                    }
+                })
+            })
+        })
+        .or_else(|| {
+            let key = if kind == "portfolio" {
+                cache.latest_portfolio_key.as_ref()
+            } else {
+                cache.latest_scan_key.as_ref()
+            };
+            key.and_then(|k| cache.entries.get(k))
+        });
+
+    let Some(entry) = entry else {
+        return Ok(json!({
+            "ok": true,
+            "kind": kind,
+            "cached": false,
+            "total": 0,
+            "filtered_total": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": false,
+            "items": [],
+        }));
+    };
+
+    let source_items: Vec<Value> = match kind {
+        "secret_receipts" => entry
+            .scan_or_gate
+            .as_ref()
+            .and_then(|v| v.pointer("/secret_audit/receipts"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        "portfolio" => entry
+            .portfolio
+            .as_ref()
+            .and_then(|v| v.get("projects"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => entry
+            .scan_or_gate
+            .as_ref()
+            .and_then(|v| v.get("findings"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let total = source_items.len();
+
+    let filtered: Vec<Value> = source_items
+        .into_iter()
+        .filter(|item| {
+            if let Some(min_rank) = min_sev {
+                let item_sev = item
+                    .get("severity")
+                    .or_else(|| item.get("max_severity"))
+                    .or_else(|| item.get("risk_level"))
+                    .and_then(Value::as_str);
+                if item_sev.is_some_and(|s| severity_rank(s) < min_rank)
+                    || (kind == "findings" && item_sev.is_none())
+                {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = search_lc {
+                return value_contains_icase(item, needle);
+            }
+            true
+        })
+        .collect();
+
+    let filtered_total = filtered.len();
+    let start = offset.min(filtered_total);
+    let end = start.saturating_add(limit).min(filtered_total);
+    let items: Vec<Value> = filtered[start..end].to_vec();
+
+    Ok(enforce_payload_budget(json!({
+        "ok": true,
+        "kind": kind,
+        "cached": true,
+        "state_dir": entry.state_dir,
+        "project": entry.project,
+        "total": total,
+        "filtered_total": filtered_total,
+        "offset": start,
+        "limit": limit,
+        "has_more": end < filtered_total,
+        "items": items,
+    })))
+}
+
 pub fn is_known_tool(raw_name: &str) -> bool {
     let name = canonical_tool_name(raw_name);
     tools_list()
@@ -1243,11 +2025,7 @@ pub fn is_known_tool(raw_name: &str) -> bool {
         .any(|s| s["name"].as_str() == Some(name))
 }
 
-fn apply_active_root_default(
-    spec: &Value,
-    arguments: &Value,
-    active_root: Option<&Path>,
-) -> Value {
+fn apply_active_root_default(spec: &Value, arguments: &Value, active_root: Option<&Path>) -> Value {
     let Some(root) = active_root.filter(|r| !engine::is_plugin_dir(r) && r.is_dir()) else {
         return arguments.clone();
     };
@@ -1266,11 +2044,13 @@ fn apply_active_root_default(
     }
 }
 
-pub fn call_tool(
+pub fn call_tool_for_transport(
     raw_name: &str,
     arguments: &Value,
     active_root: Option<&Path>,
-) -> Result<Value, String> {
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ToolExecution, String> {
     let name = canonical_tool_name(raw_name);
     let specs = tools_list();
     let spec = specs
@@ -1280,24 +2060,78 @@ pub fn call_tool(
     let effective_args = apply_active_root_default(spec, arguments, active_root);
     validate_args(spec, &effective_args)?;
 
+    let wrap = |res: Result<Value, String>| {
+        res.map(|payload| ToolExecution {
+            payload,
+            summary_note: None,
+        })
+    };
+
     match name {
-        "appsec_status" => handle_status(&effective_args, active_root),
-        "appsec_scan" => handle_scan(&effective_args),
-        "appsec_domain_audit" => handle_domain_audit(&effective_args),
-        "appsec_redteam" => handle_redteam(&effective_args),
-        "appsec_crosswalk" => handle_crosswalk(&effective_args),
-        "appsec_sarif" => handle_sarif(&effective_args),
-        "appsec_verify_fix" => handle_verify_fix(&effective_args),
-        "appsec_remediate" => handle_remediate(&effective_args),
-        "appsec_gate" => handle_gate(&effective_args),
-        "appsec_portfolio" => handle_portfolio(&effective_args, active_root),
-        "appsec_sync_threat_intel" => handle_sync_threat_intel(&effective_args),
-        "appsec_ci_init" => handle_ci_init(&effective_args, active_root),
-        "appsec_cockpit_url" => handle_cockpit_url(&effective_args),
-        "appsec_cockpit_stop" => handle_cockpit_stop(&effective_args, active_root),
-        "appsec_ensure_engine" => handle_ensure_engine(&effective_args),
+        "appsec_status" => wrap(handle_status(
+            &effective_args,
+            active_root,
+            timeout,
+            cancelled,
+        )),
+        "appsec_scan" => handle_scan(&effective_args, timeout, cancelled),
+        "appsec_domain_audit" => wrap(handle_domain_audit(&effective_args, timeout, cancelled)),
+        "appsec_redteam" => wrap(handle_redteam(&effective_args, timeout, cancelled)),
+        "appsec_crosswalk" => wrap(handle_crosswalk(&effective_args, timeout, cancelled)),
+        "appsec_sarif" => handle_sarif(&effective_args, timeout, cancelled),
+        "appsec_verify_fix" => wrap(handle_verify_fix(&effective_args, timeout, cancelled)),
+        "appsec_remediate" => wrap(handle_remediate(&effective_args, timeout, cancelled)),
+        "appsec_gate" => handle_gate(&effective_args, timeout, cancelled),
+        "appsec_portfolio" => wrap(handle_portfolio(
+            &effective_args,
+            active_root,
+            timeout,
+            cancelled,
+        )),
+        "appsec_sync_threat_intel" => wrap(handle_sync_threat_intel(
+            &effective_args,
+            timeout,
+            cancelled,
+        )),
+        "appsec_ci_init" => wrap(handle_ci_init(
+            &effective_args,
+            active_root,
+            timeout,
+            cancelled,
+        )),
+        "appsec_cockpit_url" => wrap(handle_cockpit_url(&effective_args, cancelled)),
+        "appsec_cockpit_stop" => wrap(handle_cockpit_stop(&effective_args, active_root)),
+        "appsec_ensure_engine" => wrap(handle_ensure_engine(&effective_args, cancelled)),
+        _ if name == UI_PAGE_TOOL_NAME => {
+            wrap(handle_ui_findings_page(&effective_args, active_root))
+        }
         _ => Err(format!("Unknown MCP tool `{raw_name}`.")),
     }
+}
+
+pub fn call_tool_with_control(
+    raw_name: &str,
+    arguments: &Value,
+    active_root: Option<&Path>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    call_tool_for_transport(raw_name, arguments, active_root, timeout, cancelled)
+        .map(|exec| exec.payload)
+}
+
+pub fn call_tool(
+    raw_name: &str,
+    arguments: &Value,
+    active_root: Option<&Path>,
+) -> Result<Value, String> {
+    call_tool_with_control(
+        raw_name,
+        arguments,
+        active_root,
+        default_tool_timeout(),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1321,19 +2155,27 @@ mod tests {
             assert!(err.contains("symlink"));
         }
 
-        // Relative `.github/workflows/appsec.yml` resolves inside `project` and is denied.
-        let ci_err = call_tool(
-            "appsec_ci_init",
-            &json!({
-                "platform": "github",
-                "project": proj,
-                "out": ".github/workflows/appsec.yml",
-                "dry_run": false
-            }),
-            None,
-        )
-        .unwrap_err();
-        assert!(ci_err.contains("inside target repository"));
+        // Relative `.github/workflows/appsec.yml` resolves inside `project` and is denied even in dry_run.
+        for dry in [false, true] {
+            let ci_err = call_tool(
+                "appsec_ci_init",
+                &json!({
+                    "platform": "github",
+                    "project": proj,
+                    "out": ".github/workflows/appsec.yml",
+                    "dry_run": dry
+                }),
+                None,
+            )
+            .unwrap_err();
+            assert!(ci_err.contains("inside target repository"));
+        }
+
+        // Nested directory inside plugin checkout is denied.
+        let nested_plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp/evil.yml");
+        let plug_err =
+            validate_external_out_path(nested_plugin.to_str().unwrap(), None).unwrap_err();
+        assert!(plug_err.contains("inside plugin directory"));
 
         // Flag injection blocked.
         let flag_err = call_tool(
@@ -1346,11 +2188,13 @@ mod tests {
     }
 
     #[test]
-    fn cockpit_stop_is_idempotent_when_stopped() {
+    fn cockpit_stop_is_idempotent_when_stopped_and_respects_standalone_state_dir() {
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("repo");
+        let other = tmp.path().join("other-repo");
         let ext = tmp.path().join("state");
         fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
         let res = call_tool(
             "appsec_cockpit_stop",
             &json!({ "project": proj, "state_dir": ext }),
@@ -1360,5 +2204,108 @@ mod tests {
         assert_eq!(res["ok"], true);
         assert_eq!(res["running"], false);
         assert_eq!(res["status"], "already_stopped");
+
+        // Passing explicit state_dir without project must not attribute active_root as project.
+        let res2 = call_tool(
+            "appsec_cockpit_stop",
+            &json!({ "state_dir": ext }),
+            Some(&other),
+        )
+        .unwrap();
+        assert!(res2["project"].is_null());
+    }
+
+    #[test]
+    fn sarif_budget_preserves_clean_root_and_ui_page_filters_cached_findings() {
+        let huge_results: Vec<Value> = (0..1200)
+            .map(|i| {
+                json!({
+                    "ruleId": format!("rule.{i}"),
+                    "level": "warning",
+                    "message": { "text": "x".repeat(900) }
+                })
+            })
+            .collect();
+        let sarif = json!({
+            "version": "2.1.0",
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "runs": [{ "results": huge_results }]
+        });
+        let (capped, trimmed) = cap_sarif_budget(sarif);
+        assert!(trimmed);
+        assert_eq!(capped["version"], "2.1.0");
+        assert!(capped.get("state_dir").is_none());
+        assert!(capped.get("exit_code").is_none());
+        assert!(serde_json::to_vec(&capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("cached-repo");
+        let sd = tmp.path().join("cached-state");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        let scan_payload = json!({
+            "ok": true,
+            "project": proj,
+            "state_dir": sd,
+            "findings_count": 3,
+            "findings": [
+                {"id": "f1", "rule_id": "sql.inj", "severity": "critical", "file": "a.rs"},
+                {"id": "f2", "rule_id": "xss.dom", "severity": "high", "file": "b.ts"},
+                {"id": "f3", "rule_id": "info.note", "severity": "low", "file": "c.py"}
+            ]
+        });
+        cache_payload(&sd, Some(&proj), false, &scan_payload);
+        let page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({
+                "state_dir": sd,
+                "kind": "findings",
+                "severity": "high",
+                "search": "xss",
+                "offset": 0,
+                "limit": 10
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["filtered_total"], 1);
+        assert_eq!(page["items"][0]["id"], "f2");
+    }
+
+    #[test]
+    fn http_health_reader_stops_immediately_at_content_length() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let body = r#"{"ok":true,"instance":"inst-1"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            // Intentionally keep socket open briefly to verify client doesn't block for read timeout.
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(1200)))
+            .unwrap();
+        client
+            .write_all(b"GET /api/health HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let started = Instant::now();
+        let raw = read_http_response(&mut client).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(180));
+        let body = parse_http_json_body(&raw).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["instance"], "inst-1");
+        server.join().unwrap();
     }
 }

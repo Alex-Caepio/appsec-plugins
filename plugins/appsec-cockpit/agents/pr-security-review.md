@@ -12,9 +12,9 @@ Inspect changed files, callers, middleware, differential `appsec_gate` results, 
 
 ## Instructions
 
-1. Follow the `pr-security-review` skill (`appsec_status`, `appsec_scan`, `appsec_gate`, `appsec_verify_fix`, optional `appsec_remediate`).
+1. Read and follow [SKILL.md](../skills/pr-security-review/SKILL.md) (`appsec_status`, `appsec_scan`, `appsec_gate`, `appsec_verify_fix`, optional `appsec_remediate`).
 2. Never mutate the target working tree or branches.
-3. Write `<state_dir>/artifacts/pr-security-review-<scope>.md` using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
+3. Write `<state_dir>/artifacts/pr-security-review-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 4. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format

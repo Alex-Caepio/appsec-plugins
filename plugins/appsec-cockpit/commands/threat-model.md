@@ -4,9 +4,7 @@ description: Build a read-only polyglot threat model (assets, trust boundaries, 
 argument-hint: "[scope, service, or target project path]"
 ---
 
-Run the read-only `threat-model` workflow for `$ARGUMENTS` using the `threat-model` skill/subagent.
+Execute the read-only `threat-model` skill/subagent ([SKILL.md](../skills/threat-model/SKILL.md)) for `$ARGUMENTS`.
 
-- Pass explicit `project: "<repo-root>"` to `appsec_status` (to resolve `state_dir`), `appsec_scan`, `appsec_domain_audit`, and `appsec_crosswalk`.
-- Never write inside `<target>`; store `<state_dir>/artifacts/threat-model-<scope>.md` strictly in external state.
-- Never read raw `.env` or private key files directly.
-- Stop after saving the threat model and output a Context Summary + Next Steps (`authz-idor-matrix`, `taint-sink-audit`, `business-logic-race`, or `crypto-secrets-audit`).
+- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir`, `appsec_scan` (`standard: "asvs_v5"`), `appsec_domain_audit`, and `appsec_crosswalk` (`asvs_version: "asvs_v5"`).
+- Write `<state_dir>/artifacts/threat-model-<scope>.md` (slugified `<scope>`) and output Context Summary + Next Steps.

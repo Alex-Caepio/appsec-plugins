@@ -4,8 +4,7 @@ description: Audit Dockerfiles, Compose, Kubernetes/Helm/Kustomize, RBAC/Network
 argument-hint: "[workflow, manifest, K8s/IAM, or supply-chain scope]"
 ---
 
-Run the read-only `iac-cicd-supply-chain` workflow for `$ARGUMENTS` using the `iac-cicd-supply-chain` skill/subagent.
+Execute the read-only `iac-cicd-supply-chain` skill/subagent ([SKILL.md](../skills/iac-cicd-supply-chain/SKILL.md)) for `$ARGUMENTS`.
 
-- Call `appsec_status` (to resolve `state_dir`), `appsec_domain_audit` (`project: "<repo-root>"`, `mode: "iac_cicd"`), and `appsec_scan` (`project: "<repo-root>"`) without executing `docker build`, `terraform`, or CI runners.
-- Write `<state_dir>/artifacts/iac-cicd-supply-chain-<scope>.md` (redacted secrets only, never inside `<target>`).
-- Stop after saving the report and output a Context Summary + Next Steps (`variant-rule-author`, `ai-mcp-security`, or `owasp-asvs-wstg`).
+- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir`, `appsec_domain_audit` (`mode: "iac_cicd"`), and `appsec_scan` (`standard: "asvs_v5"`), without executing builds or Terraform.
+- Write `<state_dir>/artifacts/iac-cicd-supply-chain-<scope>.md` (slugified `<scope>`) and output Context Summary + Next Steps.

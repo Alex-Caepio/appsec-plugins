@@ -1,15 +1,57 @@
-use appsec_cockpit::engine::{INFRA_ENGINE_SHA256, canonical_or_missing, sha256_hex};
-use appsec_cockpit::mcp::{call_tool, tools_list};
+use appsec_cockpit::engine::env::Env;
+use appsec_cockpit::engine::state::{peek_existing_state_dir_with_env, resolve_state_dir_with_env};
+use appsec_cockpit::engine::{
+    INFRA_ENGINE_SHA256, VERSION, canonical_or_missing, is_pid_alive, sha256_hex,
+};
+use appsec_cockpit::hooks::policy::check_bash_command;
+use appsec_cockpit::mcp::{
+    UI_MIME_TYPE, UI_PAGE_TOOL_NAME, UI_RESOURCE_URI, call_tool, read_resource, resources_list,
+    tools_list,
+};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
+
+struct TestEnv {
+    vars: BTreeMap<String, OsString>,
+    cwd: PathBuf,
+    exe: PathBuf,
+}
+
+impl TestEnv {
+    fn with_home(home: &Path, cwd: &Path) -> Self {
+        let mut vars = BTreeMap::new();
+        vars.insert("HOME".to_string(), home.as_os_str().to_os_string());
+        Self {
+            vars,
+            cwd: cwd.to_path_buf(),
+            exe: PathBuf::from(bin_path()),
+        }
+    }
+}
+
+impl Env for TestEnv {
+    fn var_os(&self, key: &str) -> Option<OsString> {
+        self.vars.get(key).cloned()
+    }
+
+    fn current_dir(&self) -> Result<PathBuf, String> {
+        Ok(self.cwd.clone())
+    }
+
+    fn current_exe(&self) -> Result<PathBuf, String> {
+        Ok(self.exe.clone())
+    }
+}
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_appsec-cockpit")
@@ -45,7 +87,9 @@ fn cockpit_source_dir() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         let candidate = PathBuf::from(home).join("Desktop/AI-Infrastructure");
         if candidate.join("harness/web/index.html").is_file()
-            && candidate.join("runtime-rust/target/wasm-ui/abi-manifest.json").is_file()
+            && candidate
+                .join("runtime-rust/target/wasm-ui/abi-manifest.json")
+                .is_file()
         {
             return Some(candidate);
         }
@@ -85,7 +129,11 @@ fn make_sample_vuln_repo(dir: &Path) {
         "<?php\nclass UserController {\n  public function show($id) {\n    return DB::select(\"SELECT * FROM users WHERE id = \" . $id);\n  }\n}\n",
     )
     .unwrap();
-    fs::write(dir.join(".env.example"), "APP_ENV=local\nDB_HOST=127.0.0.1\n").unwrap();
+    fs::write(
+        dir.join(".env.example"),
+        "APP_ENV=local\nDB_HOST=127.0.0.1\n",
+    )
+    .unwrap();
     fs::write(dir.join(".env"), "APP_SECRET=demo-placeholder-value\n").unwrap();
 }
 
@@ -113,7 +161,10 @@ fn sha256_and_state_dir_isolation_contracts() {
     )
     .unwrap_err();
     assert!(err.contains("outside"), "unexpected error: {err}");
-    assert!(!inside_missing.exists(), "must never create dir inside repo");
+    assert!(
+        !inside_missing.exists(),
+        "must never create dir inside repo"
+    );
 
     let err_same =
         appsec_cockpit::engine::resolve_state_dir(&canon_proj, Some(canon_proj.to_str().unwrap()))
@@ -340,7 +391,10 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
             &xdg_state,
         );
         assert_eq!(code, 0, "stderr: {stderr}");
-        assert!(stdout.trim().is_empty(), "expected quiet hook for ordinary repo, got: {stdout}");
+        assert!(
+            stdout.trim().is_empty(),
+            "expected quiet hook for ordinary repo, got: {stdout}"
+        );
     }
     let (code, agy_ss, _) = run_hook_cli(
         &["antigravity", "session-start"],
@@ -352,14 +406,22 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
     assert_eq!(serde_json::from_str::<Value>(&agy_ss).unwrap(), json!({}));
 
     // 2. Malformed stdin on PreToolUse fails closed (`deny`) cleanly without crashing.
-    let (code, mal_out, _) =
-        run_hook_cli(&["claude", "pre-bash"], Some("{not-json"), &home, &xdg_state);
+    let (code, mal_out, _) = run_hook_cli(
+        &["claude", "pre-bash"],
+        Some("{not-json"),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(code, 0);
     let mal_json: Value = serde_json::from_str(&mal_out).unwrap();
     assert_eq!(mal_json["hookSpecificOutput"]["permissionDecision"], "deny");
 
-    let (code_agy_mal, agy_mal_out, _) =
-        run_hook_cli(&["antigravity", "pre-write-edit"], Some("{not-json"), &home, &xdg_state);
+    let (code_agy_mal, agy_mal_out, _) = run_hook_cli(
+        &["antigravity", "pre-write-edit"],
+        Some("{not-json"),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(code_agy_mal, 0);
     assert_eq!(
         serde_json::from_str::<Value>(&agy_mal_out).unwrap()["decision"],
@@ -388,7 +450,8 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
             "tool_input": { "command": cmd }
         })
         .to_string();
-        let (c, out, _) = run_hook_cli(&["claude", "pre-bash"], Some(&claude_in), &home, &xdg_state);
+        let (c, out, _) =
+            run_hook_cli(&["claude", "pre-bash"], Some(&claude_in), &home, &xdg_state);
         assert_eq!(c, 0);
         assert!(out.is_empty(), "false positive on `{cmd}`: {out}");
 
@@ -398,7 +461,12 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
             "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
         })
         .to_string();
-        let (c2, out2, _) = run_hook_cli(&["antigravity", "pre-bash"], Some(&agy_in), &home, &xdg_state);
+        let (c2, out2, _) = run_hook_cli(
+            &["antigravity", "pre-bash"],
+            Some(&agy_in),
+            &home,
+            &xdg_state,
+        );
         assert_eq!(c2, 0);
         assert_eq!(
             serde_json::from_str::<Value>(&out2).unwrap()["decision"],
@@ -433,7 +501,8 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
                 "tool_input": { "command": cmd }
             })
             .to_string();
-            let (code, out, _) = run_hook_cli(&[host, "pre-bash"], Some(&payload), &home, &xdg_state);
+            let (code, out, _) =
+                run_hook_cli(&[host, "pre-bash"], Some(&payload), &home, &xdg_state);
             assert_eq!(code, 0);
             let v: Value = serde_json::from_str(&out).expect("JSON deny output");
             assert_eq!(
@@ -447,8 +516,12 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
             "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
         })
         .to_string();
-        let (code, out, _) =
-            run_hook_cli(&["antigravity", "pre-bash"], Some(&agy_payload), &home, &xdg_state);
+        let (code, out, _) = run_hook_cli(
+            &["antigravity", "pre-bash"],
+            Some(&agy_payload),
+            &home,
+            &xdg_state,
+        );
         assert_eq!(code, 0);
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["decision"], "deny", "agy cmd=`{cmd}` out={out}");
@@ -465,11 +538,14 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
         run_hook_cli(&["codex", "pre-bash"], Some(&read_env), &home, &xdg_state);
     assert!(bash_on_read.is_empty());
 
-    let (_, read_deny, _) =
-        run_hook_cli(&["codex", "pre-read-edit"], Some(&read_env), &home, &xdg_state);
+    let (_, read_deny, _) = run_hook_cli(
+        &["codex", "pre-read-edit"],
+        Some(&read_env),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(
-        serde_json::from_str::<Value>(&read_deny).unwrap()["hookSpecificOutput"]
-            ["permissionDecision"],
+        serde_json::from_str::<Value>(&read_deny).unwrap()["hookSpecificOutput"]["permissionDecision"],
         "deny"
     );
 
@@ -479,8 +555,12 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
         "tool_input": { "file_path": repo.join(".env.example") }
     })
     .to_string();
-    let (_, read_ok, _) =
-        run_hook_cli(&["codex", "pre-read-edit"], Some(&read_example), &home, &xdg_state);
+    let (_, read_ok, _) = run_hook_cli(
+        &["codex", "pre-read-edit"],
+        Some(&read_example),
+        &home,
+        &xdg_state,
+    );
     assert!(read_ok.is_empty());
 
     // 6. pre-write-edit blocks writing audit state inside target repo, allows normal code edits.
@@ -493,8 +573,12 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
         }
     })
     .to_string();
-    let (_, write_deny, _) =
-        run_hook_cli(&["antigravity", "pre-write-edit"], Some(&write_audit), &home, &xdg_state);
+    let (_, write_deny, _) = run_hook_cli(
+        &["antigravity", "pre-write-edit"],
+        Some(&write_audit),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&write_deny).unwrap()["decision"],
         "deny"
@@ -509,26 +593,27 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
         }
     })
     .to_string();
-    let (_, write_ok, _) =
-        run_hook_cli(&["antigravity", "pre-write-edit"], Some(&write_code), &home, &xdg_state);
+    let (_, write_ok, _) = run_hook_cli(
+        &["antigravity", "pre-write-edit"],
+        Some(&write_code),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&write_ok).unwrap()["decision"],
         "allow"
     );
 
     // 7. When external state exists for repo, session-start / stop emit concise boundary context.
-    let state_for_repo = appsec_cockpit::engine::resolve_state_dir(
-        &fs::canonicalize(&repo).unwrap(),
-        None,
-    );
-    // Test with explicit XDG_STATE_HOME in subprocess.
-    let proj_hash =
-        &sha256_hex(fs::canonicalize(&repo).unwrap().to_string_lossy().as_bytes())[..16];
-    let ext_dir = xdg_state
-        .join("appsec-cockpit/projects")
-        .join(proj_hash);
+    // Test with explicit XDG_STATE_HOME in subprocess without mutating runner $HOME.
+    let proj_hash = &sha256_hex(
+        fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .as_bytes(),
+    )[..16];
+    let ext_dir = xdg_state.join("appsec-cockpit/projects").join(proj_hash);
     fs::create_dir_all(&ext_dir).unwrap();
-    drop(state_for_repo);
 
     let (code, ctx_claude, _) = run_hook_cli(
         &["claude", "session-start"],
@@ -569,7 +654,10 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
             &xdg_state,
         );
         assert_eq!(code, 0);
-        assert!(stop_out.trim().is_empty(), "stop on {host} leaked output: {stop_out}");
+        assert!(
+            stop_out.trim().is_empty(),
+            "stop on {host} leaked output: {stop_out}"
+        );
     }
     let (code, stop_agy, _) = run_hook_cli(
         &["antigravity", "stop"],
@@ -593,10 +681,17 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
         }
     })
     .to_string();
-    let (code, cap_deny, _) =
-        run_hook_cli(&["antigravity", "pre-read-edit"], Some(&agy_cap_read), &home, &xdg_state);
+    let (code, cap_deny, _) = run_hook_cli(
+        &["antigravity", "pre-read-edit"],
+        Some(&agy_cap_read),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(code, 0);
-    assert_eq!(serde_json::from_str::<Value>(&cap_deny).unwrap()["decision"], "deny");
+    assert_eq!(
+        serde_json::from_str::<Value>(&cap_deny).unwrap()["decision"],
+        "deny"
+    );
 
     let agy_cap_write = json!({
         "hookEventName": "PreToolUse",
@@ -607,20 +702,36 @@ fn tri_host_hooks_block_secrets_and_repo_state_without_breaking_ordinary_repos()
         }
     })
     .to_string();
-    let (code, cap_w_deny, _) =
-        run_hook_cli(&["antigravity", "pre-write-edit"], Some(&agy_cap_write), &home, &xdg_state);
+    let (code, cap_w_deny, _) = run_hook_cli(
+        &["antigravity", "pre-write-edit"],
+        Some(&agy_cap_write),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(code, 0);
-    assert_eq!(serde_json::from_str::<Value>(&cap_w_deny).unwrap()["decision"], "deny");
+    assert_eq!(
+        serde_json::from_str::<Value>(&cap_w_deny).unwrap()["decision"],
+        "deny"
+    );
+}
+
+fn send_rpc_line(stdin: &mut std::process::ChildStdin, line: &str) {
+    writeln!(stdin, "{line}").expect("write JSON-RPC line");
+    stdin.flush().expect("flush JSON-RPC stdin");
+}
+
+fn read_rpc_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read JSON-RPC response");
+    assert_ne!(n, 0, "unexpected EOF waiting for JSON-RPC response");
+    serde_json::from_str::<Value>(line.trim()).expect("valid JSON-RPC response")
 }
 
 #[test]
-fn mcp_tools_list_has_exact_15_tools_and_protocol_handshake() {
+fn mcp_tools_list_has_exact_16_tools_and_protocol_handshake() {
     let list = tools_list();
-    assert_eq!(list.len(), 15);
-    let names: Vec<&str> = list
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    assert_eq!(list.len(), 16);
+    let names: Vec<&str> = list.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
         vec![
@@ -639,10 +750,23 @@ fn mcp_tools_list_has_exact_15_tools_and_protocol_handshake() {
             "appsec_cockpit_url",
             "appsec_cockpit_stop",
             "appsec_ensure_engine",
+            UI_PAGE_TOOL_NAME,
         ]
     );
 
     let tmp = TempDir::new().unwrap();
+    let root_repo = tmp.path().join("negotiated-repo");
+    fs::create_dir_all(&root_repo).unwrap();
+    let canon_root = fs::canonicalize(&root_repo).unwrap();
+    let root_uri = {
+        let s = root_repo.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    };
+
     let mut child = Command::new(bin_path())
         .arg("mcp")
         .env("HOME", tmp.path())
@@ -659,118 +783,137 @@ fn mcp_tools_list_has_exact_15_tools_and_protocol_handshake() {
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap());
 
-    let writer = std::thread::spawn(move || {
-        // Calling tools/list before initialize must return -32002.
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list" })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2024-11-05", "capabilities": { "roots": { "listChanged": true } } }
-            })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" })
-        )
-        .unwrap();
-        writeln!(stdin, "not-valid-json").unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 4, "method": "unknown/method" })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "appsec_nonexistent" } })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 6, "method": "resources/list" })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": { "uri": "ui://appsec-cockpit/cockpit.html" } })
-        )
-        .unwrap();
-        // >8 MiB oversized frame must return -32700 without terminating the server loop.
-        let huge = "a".repeat(8 * 1024 * 1024 + 64);
-        writeln!(stdin, "{huge}").unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" })
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-    });
+    // Calling tools/list before initialize must return -32002.
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list" }).to_string(),
+    );
+    let pre_init = read_rpc_line(&mut reader);
+    assert_eq!(pre_init["id"], 0);
+    assert_eq!(pre_init["error"]["code"], -32002);
 
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    while reader.read_line(&mut line).unwrap() > 0 {
-        lines.push(serde_json::from_str::<Value>(line.trim()).unwrap());
-        line.clear();
-    }
-    writer.join().unwrap();
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": { "roots": { "listChanged": true } } }
+        })
+        .to_string(),
+    );
+    let init_resp = read_rpc_line(&mut reader);
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "appsec-cockpit");
+    assert_eq!(init_resp["result"]["capabilities"]["resources"], json!({}));
+
+    // Server triggers `roots/list` upon `notifications/initialized` when capabilities.roots is present.
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+    );
+    let roots_req = read_rpc_line(&mut reader);
+    assert_eq!(roots_req["method"], "roots/list");
+    assert_eq!(roots_req["id"], "appsec-roots-1");
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": roots_req["id"],
+            "result": { "roots": [{ "uri": root_uri }] }
+        })
+        .to_string(),
+    );
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }).to_string(),
+    );
+    let ping_resp = read_rpc_line(&mut reader);
+    assert_eq!(ping_resp["id"], 2);
+    assert_eq!(ping_resp["result"], json!({}));
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }).to_string(),
+    );
+    let list_resp = read_rpc_line(&mut reader);
+    assert_eq!(list_resp["id"], 3);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 16);
+
+    // Calling `appsec_status` without explicit `project` inherits `negotiated_root`.
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "appsec_status", "arguments": {} } }).to_string(),
+    );
+    let status_resp = read_rpc_line(&mut reader);
+    assert_eq!(status_resp["id"], 9);
+    assert_eq!(status_resp["result"]["isError"], false);
+    assert_eq!(
+        status_resp["result"]["structuredContent"]["project"],
+        json!(canon_root)
+    );
+
+    send_rpc_line(&mut stdin, "not-valid-json");
+    let parse_err = read_rpc_line(&mut reader);
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "unknown/method" }).to_string(),
+    );
+    let unk_method = read_rpc_line(&mut reader);
+    assert_eq!(unk_method["id"], 4);
+    assert_eq!(unk_method["error"]["code"], -32601);
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "appsec_nonexistent" } }).to_string(),
+    );
+    let unk_tool = read_rpc_line(&mut reader);
+    assert_eq!(unk_tool["id"], 5);
+    assert_eq!(unk_tool["error"]["code"], -32602);
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "resources/list" }).to_string(),
+    );
+    let res_list = read_rpc_line(&mut reader);
+    assert_eq!(res_list["id"], 6);
+    assert_eq!(res_list["result"]["resources"][0]["uri"], UI_RESOURCE_URI);
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": { "uri": UI_RESOURCE_URI } }).to_string(),
+    );
+    let res_read = read_rpc_line(&mut reader);
+    assert_eq!(res_read["id"], 7);
+    assert_eq!(res_read["result"]["contents"][0]["mimeType"], UI_MIME_TYPE);
+
+    // >8 MiB oversized frame must return -32700 without terminating the server loop.
+    let huge = "a".repeat(8 * 1024 * 1024 + 64);
+    send_rpc_line(&mut stdin, &huge);
+    let huge_err = read_rpc_line(&mut reader);
+    assert_eq!(huge_err["error"]["code"], -32700);
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" }).to_string(),
+    );
+    let final_ping = read_rpc_line(&mut reader);
+    assert_eq!(final_ping["id"], 8);
+    assert_eq!(final_ping["result"], json!({}));
+
+    drop(stdin);
+    let mut extra = String::new();
+    assert_eq!(
+        reader.read_line(&mut extra).unwrap(),
+        0,
+        "notifications and roots/list responses must produce zero extra frames: {extra}"
+    );
     let status = child.wait().unwrap();
     assert!(status.success());
-    assert_eq!(lines.len(), 11, "notification must produce zero responses");
-    assert_eq!(lines[0]["id"], 0);
-    assert_eq!(lines[0]["error"]["code"], -32002);
-    assert_eq!(lines[1]["id"], 1);
-    assert_eq!(lines[1]["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(lines[1]["result"]["serverInfo"]["name"], "appsec-cockpit");
-    assert_eq!(lines[1]["result"]["capabilities"]["resources"], json!({}));
-    assert_eq!(lines[2]["id"], 2);
-    assert_eq!(lines[2]["result"], json!({}));
-    assert_eq!(lines[3]["id"], 3);
-    assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 15);
-    assert_eq!(lines[4]["error"]["code"], -32700);
-    assert_eq!(lines[5]["id"], 4);
-    assert_eq!(lines[5]["error"]["code"], -32601);
-    assert_eq!(lines[6]["id"], 5);
-    assert_eq!(lines[6]["error"]["code"], -32602);
-    assert_eq!(lines[7]["id"], 6);
-    assert_eq!(
-        lines[7]["result"]["resources"][0]["uri"],
-        "ui://appsec-cockpit/cockpit.html"
-    );
-    assert_eq!(lines[8]["id"], 7);
-    assert_eq!(
-        lines[8]["result"]["contents"][0]["mimeType"],
-        "text/html;profile=mcp-app"
-    );
-    assert_eq!(lines[9]["error"]["code"], -32700);
-    assert_eq!(lines[10]["id"], 8);
-    assert_eq!(lines[10]["result"], json!({}));
 
     // Direct call_tool schema rejection check.
     let err = call_tool("appsec_scan", &json!({"project": "/tmp", "bogus": 1}), None).unwrap_err();
@@ -930,6 +1073,15 @@ fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
     );
     assert_eq!(sarif_ok["result"]["isError"], false);
     assert_eq!(sarif_ok["result"]["structuredContent"]["version"], "2.1.0");
+    let sarif_obj = sarif_ok["result"]["structuredContent"].as_object().unwrap();
+    assert!(!sarif_obj.contains_key("state_dir"));
+    assert!(!sarif_obj.contains_key("exit_code"));
+    assert!(
+        sarif_ok["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("state_dir=")
+    );
 
     // 4. appsec_gate -> preserves exit code 2 cleanly in structured JSON (`isError: false`)!
     let gate = rpc(
@@ -940,9 +1092,15 @@ fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
             "arguments": { "project": repo, "fail_on": "high" }
         }),
     );
-    assert_eq!(gate["result"]["isError"], false, "gate must not crash: {gate}");
+    assert_eq!(
+        gate["result"]["isError"], false,
+        "gate must not crash: {gate}"
+    );
     let gate_sc = &gate["result"]["structuredContent"];
-    assert_eq!(gate_sc["exit_code"], 2, "gate should preserve exit 2: {gate_sc}");
+    assert_eq!(
+        gate_sc["exit_code"], 2,
+        "gate should preserve exit 2: {gate_sc}"
+    );
     assert_eq!(gate_sc["gate_passed"], false);
     assert_eq!(gate_sc["blocked"], true);
 
@@ -995,10 +1153,12 @@ fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
         }),
     );
     assert_eq!(ci["result"]["isError"], false);
-    assert!(ci["result"]["structuredContent"]["template"]
-        .as_str()
-        .unwrap()
-        .contains("appsec-gate"));
+    assert!(
+        ci["result"]["structuredContent"]["template"]
+            .as_str()
+            .unwrap()
+            .contains("appsec-gate")
+    );
 
     let intel = rpc(
         15,
@@ -1075,7 +1235,10 @@ fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
         s2.flush().unwrap();
         r2.read_line(&mut line).unwrap();
         let start_resp: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(start_resp["result"]["isError"], false, "cockpit start err: {start_resp}");
+        assert_eq!(
+            start_resp["result"]["isError"], false,
+            "cockpit start err: {start_resp}"
+        );
         let sc = &start_resp["result"]["structuredContent"];
         assert_eq!(sc["running"], true);
         let cockpit_port = sc["port"].as_u64().unwrap() as u16;
@@ -1093,16 +1256,14 @@ fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
         .unwrap();
         let mut http_buf = String::new();
         conn.take(4096).read_to_string(&mut http_buf).unwrap();
-        assert!(http_buf.starts_with("HTTP/1.1 200"), "unexpected HTTP: {http_buf}");
+        assert!(
+            http_buf.starts_with("HTTP/1.1 200"),
+            "unexpected HTTP: {http_buf}"
+        );
 
         // Cleanly stop cockpit server via `appsec-cockpit serve stop` so no daemon leaks after test.
         let stop_out = Command::new(bin_path())
-            .args([
-                "serve",
-                "stop",
-                "--state-dir",
-                state_path.to_str().unwrap(),
-            ])
+            .args(["serve", "stop", "--state-dir", state_path.to_str().unwrap()])
             .env("APPSEC_INFRA_ENGINE", &cached_engine)
             .output()
             .unwrap();
@@ -1263,7 +1424,6 @@ fn launcher_script_resolves_bundled_cached_and_verified_release_downloads() {
     }
 }
 
-
 #[test]
 fn hook_security_regressions_and_trajectory_bloat_guards() {
     let tmp = TempDir::new().unwrap();
@@ -1276,7 +1436,11 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
     fs::create_dir_all(&ws1).unwrap();
     make_sample_vuln_repo(&repo);
     fs::create_dir_all(repo.join("docs")).unwrap();
-    fs::write(repo.join("server.pem"), "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n").unwrap();
+    fs::write(
+        repo.join("server.pem"),
+        "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
     fs::write(
         repo.join("docs/public-cert.pem"),
         "-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----\n",
@@ -1332,7 +1496,8 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
             "tool_input": { "command": cmd }
         })
         .to_string();
-        let (code, out, _) = run_hook_cli(&["codex", "pre-bash"], Some(&codex_in), &home, &xdg_state);
+        let (code, out, _) =
+            run_hook_cli(&["codex", "pre-bash"], Some(&codex_in), &home, &xdg_state);
         assert_eq!(code, 0);
         let v: Value = serde_json::from_str(&out).expect("JSON deny output");
         assert_eq!(
@@ -1350,11 +1515,14 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
             "tool_input": { "file_path": repo.join("docs/leak.txt") }
         })
         .to_string();
-        let (_, sym_out, _) =
-            run_hook_cli(&["claude", "pre-read-edit"], Some(&sym_read), &home, &xdg_state);
+        let (_, sym_out, _) = run_hook_cli(
+            &["claude", "pre-read-edit"],
+            Some(&sym_read),
+            &home,
+            &xdg_state,
+        );
         assert_eq!(
-            serde_json::from_str::<Value>(&sym_out).unwrap()["hookSpecificOutput"]
-                ["permissionDecision"],
+            serde_json::from_str::<Value>(&sym_out).unwrap()["hookSpecificOutput"]["permissionDecision"],
             "deny"
         );
     }
@@ -1368,8 +1536,7 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
         .to_string();
         let (_, out, _) = run_hook_cli(&["claude", "pre-read-edit"], Some(&req), &home, &xdg_state);
         assert_eq!(
-            serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]
-                ["permissionDecision"],
+            serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]["permissionDecision"],
             "deny",
             "expected deny reading `{secret_file}`"
         );
@@ -1384,8 +1551,12 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
         }
     })
     .to_string();
-    let (_, grep_ok_out, _) =
-        run_hook_cli(&["antigravity", "pre-read-edit"], Some(&ok_grep), &home, &xdg_state);
+    let (_, grep_ok_out, _) = run_hook_cli(
+        &["antigravity", "pre-read-edit"],
+        Some(&ok_grep),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&grep_ok_out).unwrap()["decision"],
         "allow"
@@ -1397,11 +1568,14 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
         "tool_input": { "path": repo, "pattern": "**/.env*" }
     })
     .to_string();
-    let (_, glob_deny, _) =
-        run_hook_cli(&["claude", "pre-read-edit"], Some(&bad_glob), &home, &xdg_state);
+    let (_, glob_deny, _) = run_hook_cli(
+        &["claude", "pre-read-edit"],
+        Some(&bad_glob),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(
-        serde_json::from_str::<Value>(&glob_deny).unwrap()["hookSpecificOutput"]
-            ["permissionDecision"],
+        serde_json::from_str::<Value>(&glob_deny).unwrap()["hookSpecificOutput"]["permissionDecision"],
         "deny"
     );
 
@@ -1414,8 +1588,12 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
         }
     })
     .to_string();
-    let (_, outline_deny, _) =
-        run_hook_cli(&["antigravity", "pre-read-edit"], Some(&bad_outline), &home, &xdg_state);
+    let (_, outline_deny, _) = run_hook_cli(
+        &["antigravity", "pre-read-edit"],
+        Some(&bad_outline),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&outline_deny).unwrap()["decision"],
         "deny"
@@ -1436,11 +1614,14 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
             }
         })
         .to_string();
-        let (_, patch_out, _) =
-            run_hook_cli(&["codex", "pre-write-edit"], Some(&patch_req), &home, &xdg_state);
+        let (_, patch_out, _) = run_hook_cli(
+            &["codex", "pre-write-edit"],
+            Some(&patch_req),
+            &home,
+            &xdg_state,
+        );
         assert_eq!(
-            serde_json::from_str::<Value>(&patch_out).unwrap()["hookSpecificOutput"]
-                ["permissionDecision"],
+            serde_json::from_str::<Value>(&patch_out).unwrap()["hookSpecificOutput"]["permissionDecision"],
             "deny",
             "expected apply_patch deny on `{target}`"
         );
@@ -1455,8 +1636,12 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
         }
     })
     .to_string();
-    let (_, ws1_deny, _) =
-        run_hook_cli(&["antigravity", "pre-write-edit"], Some(&ws1_write), &home, &xdg_state);
+    let (_, ws1_deny, _) = run_hook_cli(
+        &["antigravity", "pre-write-edit"],
+        Some(&ws1_write),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&ws1_deny).unwrap()["decision"],
         "deny"
@@ -1470,18 +1655,25 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
         "tool_input": { "file_path": repo.join("src/Large.txt"), "content": big_content }
     })
     .to_string();
-    let (code_big, big_out, _) =
-        run_hook_cli(&["claude", "pre-write-edit"], Some(&oversized), &home, &xdg_state);
+    let (code_big, big_out, _) = run_hook_cli(
+        &["claude", "pre-write-edit"],
+        Some(&oversized),
+        &home,
+        &xdg_state,
+    );
     assert_eq!(code_big, 0);
     assert_eq!(
-        serde_json::from_str::<Value>(&big_out).unwrap()["hookSpecificOutput"]
-            ["permissionDecision"],
+        serde_json::from_str::<Value>(&big_out).unwrap()["hookSpecificOutput"]["permissionDecision"],
         "deny"
     );
 
     // 5. `PreInvocation` avoids trajectory bloat and stale `server.json` is never advertised.
-    let proj_hash =
-        &sha256_hex(fs::canonicalize(&repo).unwrap().to_string_lossy().as_bytes())[..16];
+    let proj_hash = &sha256_hex(
+        fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .as_bytes(),
+    )[..16];
     let ext_dir = xdg_state.join("appsec-cockpit/projects").join(proj_hash);
     fs::create_dir_all(&ext_dir).unwrap();
     fs::write(
@@ -1510,7 +1702,10 @@ fn hook_security_regressions_and_trajectory_bloat_guards() {
         &home,
         &xdg_state,
     );
-    assert_eq!(serde_json::from_str::<Value>(&pre_inv_clean).unwrap(), json!({}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&pre_inv_clean).unwrap(),
+        json!({})
+    );
 }
 
 #[test]
@@ -1529,7 +1724,10 @@ fn negative_path_engine_and_mcp_validation_contracts() {
     let marker = tmp.path().join("pwned-cwd-marker");
     write_executable(
         &untrusted_repo.join("bin/infra-engine"),
-        &format!("#!/bin/sh\ntouch {}\necho 'Commands: appsec, serve'\n", marker.display()),
+        &format!(
+            "#!/bin/sh\ntouch {}\necho 'Commands: appsec, serve'\n",
+            marker.display()
+        ),
     );
     let cwd_check = Command::new(bin_path())
         .current_dir(&untrusted_repo)
@@ -1637,6 +1835,20 @@ fn negative_path_engine_and_mcp_validation_contracts() {
     assert_eq!(ci_dry["ok"], true);
     assert!(ci_dry["template"].as_str().unwrap().contains("appsec-gate"));
 
+    // Even under `dry_run: true`, `out` inside target repository must be refused.
+    let ci_dry_in_repo = call_tool(
+        "appsec_ci_init",
+        &json!({
+            "platform": "github",
+            "project": third_party,
+            "out": ".github/workflows/appsec.yml",
+            "dry_run": true
+        }),
+        None,
+    )
+    .unwrap_err();
+    assert!(ci_dry_in_repo.contains("inside target repository"));
+
     #[cfg(unix)]
     {
         let victim = tmp.path().join("external-victim.txt");
@@ -1677,17 +1889,70 @@ fn negative_path_engine_and_mcp_validation_contracts() {
         "both launcher scripts must stay byte-identical"
     );
 
-    // 6. Verify MCP annotations and Antigravity UI metadata.
+    // 6. Verify MCP annotations, UI resource binding, and Antigravity UI metadata.
     let specs = tools_list();
     let get_spec = |n: &str| specs.iter().find(|s| s["name"] == n).unwrap();
-    assert_eq!(get_spec("appsec_redteam")["annotations"]["readOnlyHint"], false);
-    assert_eq!(get_spec("appsec_redteam")["annotations"]["openWorldHint"], true);
-    assert_eq!(get_spec("appsec_sarif")["annotations"]["destructiveHint"], true);
-    assert_eq!(get_spec("appsec_ci_init")["annotations"]["destructiveHint"], true);
-    assert_eq!(get_spec("appsec_remediate")["annotations"]["destructiveHint"], true);
     assert_eq!(
-        get_spec("appsec_portfolio")["_meta"]["ui"]["resourceUri"],
-        "ui://appsec-cockpit/cockpit.html"
+        get_spec("appsec_redteam")["annotations"]["readOnlyHint"],
+        false
+    );
+    assert_eq!(
+        get_spec("appsec_redteam")["annotations"]["openWorldHint"],
+        true
+    );
+    assert_eq!(
+        get_spec("appsec_sarif")["annotations"]["readOnlyHint"],
+        false
+    );
+    assert_eq!(
+        get_spec("appsec_sarif")["annotations"]["destructiveHint"],
+        false
+    );
+    assert_eq!(
+        get_spec("appsec_verify_fix")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        get_spec("appsec_remediate")["annotations"]["destructiveHint"],
+        false
+    );
+    assert_eq!(
+        get_spec("appsec_ci_init")["annotations"]["destructiveHint"],
+        true
+    );
+    assert_eq!(
+        get_spec("appsec_cockpit_stop")["annotations"]["destructiveHint"],
+        true
+    );
+    assert_eq!(
+        get_spec("appsec_cockpit_stop")["annotations"]["idempotentHint"],
+        true
+    );
+    for ui_tool in [
+        "appsec_status",
+        "appsec_scan",
+        "appsec_domain_audit",
+        "appsec_redteam",
+        "appsec_crosswalk",
+        "appsec_verify_fix",
+        "appsec_remediate",
+        "appsec_gate",
+        "appsec_portfolio",
+    ] {
+        assert_eq!(
+            get_spec(ui_tool)["_meta"]["ui"]["resourceUri"],
+            UI_RESOURCE_URI,
+            "expected UI resource binding on `{ui_tool}`"
+        );
+    }
+    assert_eq!(
+        get_spec(UI_PAGE_TOOL_NAME)["_meta"]["ui"]["visibility"],
+        json!(["app"])
+    );
+    assert!(
+        get_spec(UI_PAGE_TOOL_NAME)["_meta"]["ui"]
+            .get("resourceUri")
+            .is_none()
     );
     assert_eq!(
         get_spec("appsec_portfolio")["_meta"]["com.google.antigravity/ui"]["entrypoints"]
@@ -1856,4 +2121,923 @@ exit 0
     drop(stdin);
     let st = mcp.wait().unwrap();
     assert!(st.success());
+}
+
+#[test]
+fn hook_manifests_and_constant_parity_contracts() {
+    let root = repo_root();
+    let parse_json = |rel: &str| -> Value {
+        let raw = fs::read_to_string(root.join(rel)).unwrap();
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON in {rel}: {e}"))
+    };
+
+    let collect_matchers = |arr: &Value| -> Vec<(String, String)> {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let matcher = entry["matcher"].as_str().unwrap().to_string();
+                let cmd = entry["hooks"][0]["command"].as_str().unwrap().to_string();
+                (matcher, cmd)
+            })
+            .collect()
+    };
+
+    let claude_hooks = parse_json("plugins/appsec-cockpit/hooks/hooks.json");
+    let claude_pre = collect_matchers(&claude_hooks["hooks"]["PreToolUse"]);
+    assert_eq!(claude_pre.len(), 3);
+    assert_eq!(claude_pre[0].0, "Bash");
+    assert!(claude_pre[0].1.ends_with("hook claude pre-bash"));
+    assert_eq!(claude_pre[1].0, "Read|Grep|Glob");
+    assert!(claude_pre[1].1.ends_with("hook claude pre-read-edit"));
+    assert_eq!(claude_pre[2].0, "Write|Edit|MultiEdit|NotebookEdit");
+    assert!(claude_pre[2].1.ends_with("hook claude pre-write-edit"));
+
+    let codex_hooks = parse_json("plugins/appsec-cockpit/hooks/codex-hooks.json");
+    let codex_pre = collect_matchers(&codex_hooks["hooks"]["PreToolUse"]);
+    assert_eq!(codex_pre.len(), 3);
+    assert_eq!(
+        codex_pre[0].0,
+        "Bash|exec_command|shell|shell_command|local_shell|write_stdin"
+    );
+    assert!(codex_pre[0].1.ends_with("hook codex pre-bash"));
+    assert_eq!(
+        codex_pre[1].0,
+        "Read|Grep|Glob|read_file|grep_search|find_by_name|view_file|grep_files|find_files|list_dir"
+    );
+    assert!(codex_pre[1].1.ends_with("hook codex pre-read-edit"));
+    assert_eq!(
+        codex_pre[2].0,
+        "Edit|MultiEdit|Write|NotebookEdit|apply_patch"
+    );
+    assert!(codex_pre[2].1.ends_with("hook codex pre-write-edit"));
+
+    let agy_hooks = parse_json("antigravity/appsec-cockpit/hooks.json");
+    let agy_pre = collect_matchers(&agy_hooks["appsec-cockpit-guard"]["PreToolUse"]);
+    assert_eq!(agy_pre.len(), 3);
+    assert_eq!(agy_pre[0].0, "run_command");
+    assert!(agy_pre[0].1.ends_with("hook antigravity pre-bash"));
+    assert_eq!(
+        agy_pre[1].0,
+        "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir"
+    );
+    assert!(agy_pre[1].1.ends_with("hook antigravity pre-read-edit"));
+    assert_eq!(
+        agy_pre[2].0,
+        "write_to_file|write_file|replace_file_content|edit_file|multi_replace_file_content|notebook_edit"
+    );
+    assert!(agy_pre[2].1.ends_with("hook antigravity pre-write-edit"));
+
+    let launcher_text =
+        fs::read_to_string(root.join("plugins/appsec-cockpit/scripts/run-appsec-cockpit")).unwrap();
+    let extract_sh_var = |src: &str, name: &str| -> String {
+        let prefix = format!("{name}=\"");
+        src.lines()
+            .find_map(|line| {
+                let rest = line.trim().strip_prefix(&prefix)?;
+                rest.strip_suffix('"').map(str::to_string)
+            })
+            .unwrap_or_else(|| panic!("missing `{name}` in launcher script"))
+    };
+    let launcher_ver = extract_sh_var(&launcher_text, "VERSION");
+    let launcher_cockpit_sha = extract_sh_var(&launcher_text, "APPSEC_COCKPIT_SHA256");
+    let launcher_engine_sha = extract_sh_var(&launcher_text, "INFRA_ENGINE_SHA256");
+    assert_eq!(launcher_ver, VERSION);
+    assert_eq!(launcher_engine_sha, INFRA_ENGINE_SHA256);
+
+    let build_sh = fs::read_to_string(root.join("antigravity/build-antigravity.sh")).unwrap();
+    let cockpit_entry =
+        format!("\"appsec-cockpit-v{VERSION}-linux-x86_64.tar.gz\": \"{launcher_cockpit_sha}\"");
+    let engine_entry =
+        format!("\"infra-engine-v{VERSION}-linux-x86_64.tar.gz\": \"{INFRA_ENGINE_SHA256}\"");
+    assert!(build_sh.contains(&cockpit_entry), "missing {cockpit_entry}");
+    assert!(build_sh.contains(&engine_entry), "missing {engine_entry}");
+}
+
+#[test]
+fn hook_bypass_and_false_positive_regression_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_state = tmp.path().join("xdg-state");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    make_sample_vuln_repo(&repo);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("logs")).unwrap();
+    fs::create_dir_all(repo.join("config")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(
+        repo.join("src/secret_rsa_id_parser.rs"),
+        "pub fn parse_id() {}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("logs/server.log"), "ok\n").unwrap();
+    fs::write(repo.join("config/server.json"), "{}\n").unwrap();
+    fs::write(
+        repo.join("docs/cacert.pem"),
+        "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("docs/mixed-public.pem"),
+        "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nFAKEKEY\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+
+    let roots = [repo.clone()];
+    // 1. Wave 1 bypass fixes MUST be denied.
+    for cmd in [
+        "env -iS 'cat .env'",
+        "sudo --user root cat .env",
+        "exec -a fake cat .env",
+        "bash -O extglob -c 'cat .env'",
+        "grep root .e[n]v",
+        "cat .env | xargs -I{} sh -c 'cat {}'",
+        "printf '%s' .env | parallel cat",
+        "cat <<EOF .env\nhi\nEOF",
+        "cat 3<>.env",
+        "cat 2>&1 .env",
+        "echo hi && echo ${MISSING:-$(cat .env)}",
+        "python3 -c 'open(\".en\" \"v\").read()'",
+        "perl -e 'print `cat .env`'",
+        "ruby -e 'puts File.read(\".env\")'",
+        "php -r 'readfile(\".env\");'",
+        "powershell -Command Get-Content .env",
+        "certutil -encode .env /tmp/out.b64",
+        "git show HEAD:.env",
+        "python3 -c 'import pathlib; pathlib.Path(\".appsec-audit\").mkdir()'",
+        "infra-engine appsec scan --root . --state-dir .appsec-audit",
+        "infra-engine appsec scan --project . --state-dir /tmp/ext --state-dir .appsec-audit",
+        "echo {} > server.log",
+        "echo {} > server.json",
+    ] {
+        assert!(
+            check_bash_command(cmd, &roots).is_some(),
+            "expected bash policy deny for `{cmd}`"
+        );
+    }
+
+    // 2. False positives eliminated in Wave 1 MUST be allowed.
+    for safe_cmd in [
+        "grep foo src/a.rs 2>&1",
+        "echo foo | grep bar",
+        "cat README.md | xargs wc -l",
+        "git branch -D feature/old",
+        "git tag -d v0.0.1",
+        "git log -S secret_token --stat",
+        "git status .env",
+        "git check-ignore .env",
+        "git ls-files .env",
+        "git rm --cached .env",
+        "cat src/secret_rsa_id_parser.rs",
+        "echo {} > logs/server.log",
+        "echo {} > config/server.json",
+    ] {
+        assert_eq!(
+            check_bash_command(safe_cmd, &roots),
+            None,
+            "unexpected bash false positive on `{safe_cmd}`"
+        );
+    }
+
+    // 3. `.pem` content inspection + code extensions on pre-read-edit + nested server.json/log on pre-write-edit.
+    // Claude `allow_output` emits exit code 0 with empty stdout (`""`).
+    let assert_claude_allow = |event: &str, payload: &Value, label: &str| {
+        let req = payload.to_string();
+        let (code, out, err) = run_hook_cli(&["claude", event], Some(&req), &home, &xdg_state);
+        assert_eq!(code, 0, "expected exit 0 for `{label}`: {err}");
+        assert!(
+            out.is_empty(),
+            "expected empty allow output on Claude `{label}`, got: {out}"
+        );
+    };
+
+    assert_claude_allow(
+        "pre-read-edit",
+        &json!({
+            "cwd": repo,
+            "tool_name": "Read",
+            "tool_input": { "file_path": repo.join("docs/cacert.pem") }
+        }),
+        "docs/cacert.pem",
+    );
+
+    let agy_cacert = json!({
+        "hookEventName": "PreToolUse",
+        "workspacePaths": [&repo],
+        "toolCall": {
+            "name": "view_file",
+            "args": { "AbsolutePath": repo.join("docs/cacert.pem") }
+        }
+    })
+    .to_string();
+    let (code_agy_cert, out_agy_cert, _) = run_hook_cli(
+        &["antigravity", "pre-read-edit"],
+        Some(&agy_cacert),
+        &home,
+        &xdg_state,
+    );
+    assert_eq!(code_agy_cert, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_agy_cert).unwrap()["decision"],
+        "allow"
+    );
+
+    let mixed_pem_req = json!({
+        "cwd": repo,
+        "tool_name": "Read",
+        "tool_input": { "file_path": repo.join("docs/mixed-public.pem") }
+    })
+    .to_string();
+    let (_, mixed_out, _) = run_hook_cli(
+        &["claude", "pre-read-edit"],
+        Some(&mixed_pem_req),
+        &home,
+        &xdg_state,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&mixed_out).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    assert_claude_allow(
+        "pre-read-edit",
+        &json!({
+            "cwd": repo,
+            "tool_name": "Read",
+            "tool_input": { "file_path": repo.join("src/secret_rsa_id_parser.rs") }
+        }),
+        "src/secret_rsa_id_parser.rs",
+    );
+
+    assert_claude_allow(
+        "pre-write-edit",
+        &json!({
+            "cwd": repo,
+            "tool_name": "Write",
+            "tool_input": { "file_path": repo.join("config/server.json"), "content": "{}" }
+        }),
+        "config/server.json",
+    );
+
+    // 4. Flag ordering (`--host codex pre-bash`), `write_stdin` (`chars`) + Windows backslash, `list_dir`, `file://`, and oversized Antigravity raw JSON detection.
+    let write_stdin_payload = json!({
+        "cwd": repo,
+        "tool_name": "write_stdin",
+        "tool_input": { "session_id": 1, "chars": "type .\\.env\n" }
+    })
+    .to_string();
+    let (code_ws, out_ws, _) = run_hook_cli(
+        &["--host", "codex", "pre-bash"],
+        Some(&write_stdin_payload),
+        &home,
+        &xdg_state,
+    );
+    assert_eq!(code_ws, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_ws).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let list_dir_payload = json!({
+        "cwd": repo,
+        "tool_name": "list_dir",
+        "tool_input": { "path": ".aws" }
+    })
+    .to_string();
+    let (_, out_ld, _) = run_hook_cli(
+        &["codex", "pre-read-edit"],
+        Some(&list_dir_payload),
+        &home,
+        &xdg_state,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_ld).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let file_uri = {
+        let s = repo.join(".env").to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    };
+    let agy_file_uri = json!({
+        "hookEventName": "PreToolUse",
+        "workspacePaths": [&repo],
+        "toolCall": {
+            "name": "view_file",
+            "args": { "AbsolutePath": file_uri }
+        }
+    })
+    .to_string();
+    let (_, out_uri, _) = run_hook_cli(
+        &["antigravity", "pre-read-edit"],
+        Some(&agy_file_uri),
+        &home,
+        &xdg_state,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_uri).unwrap()["decision"],
+        "deny"
+    );
+
+    // Without explicit host flag, oversized >1 MiB Antigravity JSON must still emit Antigravity `decision: deny` shape.
+    let big_agy = json!({
+        "hookEventName": "PreToolUse",
+        "workspacePaths": [&repo],
+        "toolCall": {
+            "name": "write_file",
+            "args": { "Path": repo.join("src/Large.rs"), "CodeContent": "a".repeat(1024 * 1024 + 128) }
+        }
+    })
+    .to_string();
+    let (code_big, out_big, _) =
+        run_hook_cli(&["pre-write-edit"], Some(&big_agy), &home, &xdg_state);
+    assert_eq!(code_big, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_big).unwrap()["decision"],
+        "deny"
+    );
+}
+
+#[test]
+fn cockpit_health_probe_and_default_state_dir_contracts() {
+    assert!(!is_pid_alive(999_999));
+    assert!(is_pid_alive(std::process::id()));
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    make_sample_vuln_repo(&repo);
+    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let proj_hash = &sha256_hex(canon_repo.to_string_lossy().as_bytes())[..16];
+
+    // 1. Default external state lives at `$HOME/.local/state/appsec-cockpit/projects/<hash16>`,
+    // and live PID + `GET /api/health` advertises `Cockpit URL:`.
+    let default_state_dir = home
+        .join(".local/state/appsec-cockpit/projects")
+        .join(proj_hash);
+    fs::create_dir_all(&default_state_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = listener.local_addr().unwrap().port();
+    let health_srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while req_buf.len() < 4096 {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            req_buf.extend_from_slice(&chunk[..n]);
+            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req_str = String::from_utf8_lossy(&req_buf);
+        assert!(
+            req_str.starts_with("GET /api/health HTTP/1.1"),
+            "unexpected health probe request: {req_str}"
+        );
+        let body = json!({"ok": true, "instance": "inst-live-1"}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let live_pid = std::process::id();
+    fs::write(
+        default_state_dir.join("server.json"),
+        json!({"port": live_port, "instance": "inst-live-1", "pid": live_pid}).to_string(),
+    )
+    .unwrap();
+    fs::write(default_state_dir.join("cockpit.pid"), live_pid.to_string()).unwrap();
+
+    let run_claude_session_start = |home_dir: &Path, cwd: &Path| -> std::process::Output {
+        let body = json!({"cwd": cwd}).to_string();
+        let mut child = Command::new(bin_path())
+            .args(["hook", "claude", "session-start"])
+            .env("HOME", home_dir)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("APPSEC_STATE_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let out_live = run_claude_session_start(&home, &repo);
+    assert!(out_live.status.success());
+    let live_json: Value = serde_json::from_slice(&out_live.stdout).unwrap();
+    let live_ctx = live_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        live_ctx.contains(".local/state/appsec-cockpit/projects/"),
+        "expected XDG default state path in context: {live_ctx}"
+    );
+    assert!(
+        live_ctx.contains(&format!("Cockpit URL: http://127.0.0.1:{live_port}/.")),
+        "expected Cockpit URL in context: {live_ctx}"
+    );
+    health_srv.join().unwrap();
+
+    // 2. Dead PID skips TCP probe completely without connecting.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    dead_listener.set_nonblocking(true).unwrap();
+    fs::write(
+        default_state_dir.join("server.json"),
+        json!({"port": dead_port, "instance": "inst-dead", "pid": 999_999}).to_string(),
+    )
+    .unwrap();
+    fs::write(default_state_dir.join("cockpit.pid"), "999999").unwrap();
+
+    let out_dead = run_claude_session_start(&home, &repo);
+    assert!(out_dead.status.success());
+    let dead_stdout = String::from_utf8_lossy(&out_dead.stdout);
+    assert!(
+        !dead_stdout.contains("Cockpit URL:"),
+        "dead PID must not advertise Cockpit URL: {dead_stdout}"
+    );
+    assert!(
+        matches!(dead_listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
+        "dead PID must fast-skip before attempting TCP connect"
+    );
+
+    // 3. Legacy `~/.local/share/appsec-cockpit/state` fallback vs fresh `~/.local/state/appsec-cockpit/projects`.
+    let home2 = tmp.path().join("home-legacy");
+    let repo2 = tmp.path().join("repo-legacy");
+    fs::create_dir_all(&home2).unwrap();
+    fs::create_dir_all(&repo2).unwrap();
+    let canon_home2 = fs::canonicalize(&home2).unwrap();
+    let canon_repo2 = fs::canonicalize(&repo2).unwrap();
+    let hash2 = &sha256_hex(canon_repo2.to_string_lossy().as_bytes())[..16];
+    let env2 = TestEnv::with_home(&canon_home2, &canon_repo2);
+
+    assert_eq!(peek_existing_state_dir_with_env(&canon_repo2, &env2), None);
+    let legacy_dir = canon_home2
+        .join(".local/share/appsec-cockpit/state")
+        .join(hash2);
+    fs::create_dir_all(&legacy_dir).unwrap();
+    assert_eq!(
+        peek_existing_state_dir_with_env(&canon_repo2, &env2),
+        Some(legacy_dir.clone())
+    );
+    assert_eq!(
+        resolve_state_dir_with_env(&canon_repo2, None, &env2).unwrap(),
+        legacy_dir
+    );
+
+    let home3 = tmp.path().join("home-fresh");
+    let repo3 = tmp.path().join("repo-fresh");
+    fs::create_dir_all(&home3).unwrap();
+    fs::create_dir_all(&repo3).unwrap();
+    let canon_home3 = fs::canonicalize(&home3).unwrap();
+    let canon_repo3 = fs::canonicalize(&repo3).unwrap();
+    let hash3 = &sha256_hex(canon_repo3.to_string_lossy().as_bytes())[..16];
+    let env3 = TestEnv::with_home(&canon_home3, &canon_repo3);
+    assert_eq!(
+        resolve_state_dir_with_env(&canon_repo3, None, &env3).unwrap(),
+        canon_home3
+            .join(".local/state/appsec-cockpit/projects")
+            .join(hash3)
+    );
+}
+
+#[test]
+fn launcher_offline_cache_tamper_and_stale_lock_contracts() {
+    let launcher_src = repo_root().join("plugins/appsec-cockpit/scripts/run-appsec-cockpit");
+    let tmp = TempDir::new().unwrap();
+    let iso_plugin = tmp.path().join("plugin");
+    let iso_scripts = iso_plugin.join("scripts");
+    fs::create_dir_all(&iso_scripts).unwrap();
+    let iso_launcher = iso_scripts.join("run-appsec-cockpit");
+    fs::copy(&launcher_src, &iso_launcher).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&iso_launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let home = tmp.path().join("home");
+    let xdg_data = tmp.path().join("xdg-data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_data).unwrap();
+
+    // 1. Offline mode with no bundled/cached binary or local Cargo checkout fails clearly.
+    let offline = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_OFFLINE", "1")
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_COCKPIT_URL"),
+    );
+    assert!(!offline.status.success());
+    let offline_err = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        offline_err.contains("unable to locate or build appsec-cockpit"),
+        "expected offline error: {offline_err}"
+    );
+
+    // 2. Cached binary accepts matching SHA-256 sidecar and rejects tampered cache binary.
+    let cache_bin_dir = xdg_data.join(format!("appsec-cockpit/v{VERSION}/bin"));
+    fs::create_dir_all(&cache_bin_dir).unwrap();
+    let cache_bin = cache_bin_dir.join("appsec-cockpit");
+    let cache_sha = cache_bin_dir.join("appsec-cockpit.sha256");
+    let script_body = format!("#!/bin/sh\necho 'appsec-cockpit {VERSION}-cached'\n");
+    write_executable(&cache_bin, &script_body);
+    let good_hex = sha256_hex(script_body.as_bytes());
+    fs::write(&cache_sha, format!("{good_hex}  appsec-cockpit\n")).unwrap();
+
+    let cache_ok = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_OFFLINE", "1")
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_COCKPIT_URL"),
+    );
+    assert!(
+        cache_ok.status.success(),
+        "valid cached binary failed: {}",
+        String::from_utf8_lossy(&cache_ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cache_ok.stdout)
+            .contains(&format!("appsec-cockpit {VERSION}-cached"))
+    );
+
+    // Overwrite cached binary with tampered contents without updating sidecar -> must refuse!
+    write_executable(&cache_bin, "#!/bin/sh\necho PWNED\n");
+    let tamper = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_OFFLINE", "1")
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_COCKPIT_URL"),
+    );
+    assert!(!tamper.status.success());
+    let tamper_err = String::from_utf8_lossy(&tamper.stderr);
+    assert!(
+        tamper_err.contains("SHA-256 verification failed"),
+        "expected sidecar SHA-256 error: {tamper_err}"
+    );
+    assert!(!String::from_utf8_lossy(&tamper.stdout).contains("PWNED"));
+    fs::remove_file(&cache_bin).unwrap();
+    fs::remove_file(&cache_sha).unwrap();
+
+    // 3. Stale `.dl.lock` holding a dead PID is evicted immediately instead of waiting 30s.
+    let lock_dir = cache_bin_dir.join(".dl.lock");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::write(lock_dir.join("pid"), "999999\n").unwrap();
+    let bad_tar = tmp.path().join("bad-cockpit.tar.gz");
+    fs::write(&bad_tar, b"not-a-valid-tarball").unwrap();
+    let bad_url = format!("file://{}", bad_tar.display());
+
+    let started = Instant::now();
+    let stale_lock_run = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_COCKPIT_URL", &bad_url)
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_OFFLINE"),
+    );
+    let elapsed = started.elapsed();
+    assert!(!stale_lock_run.status.success());
+    let lock_err = String::from_utf8_lossy(&stale_lock_run.stderr);
+    assert!(
+        lock_err.contains("SHA-256 verification failed"),
+        "expected fast lock eviction then download SHA-256 check, got: {lock_err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "stale dead-PID .dl.lock took too long ({elapsed:?})"
+    );
+    assert!(!lock_dir.exists(), ".dl.lock must be cleaned up on exit");
+}
+
+#[test]
+fn mcp_protocol_pagination_cancellation_sarif_and_ui_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_data = tmp.path().join("data");
+    let xdg_state = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    let slow_repo = tmp.path().join("slow-repo");
+    let ready_file = tmp.path().join("slow-ready");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_data).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    make_sample_vuln_repo(&repo);
+    fs::create_dir_all(&slow_repo).unwrap();
+
+    let mock_engine = tmp.path().join("mock-infra-engine");
+    write_executable(
+        &mock_engine,
+        r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "Commands: memory, appsec, serve"
+  exit 0
+fi
+if [ "$1" = "appsec" ]; then
+  sub="$2"
+  shift 2
+  case "$sub" in
+    scan)
+      fmt="json"
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--format" ]; then
+          fmt="$arg"
+        fi
+        prev="$arg"
+      done
+      if [ "$fmt" = "sarif" ]; then
+        echo '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"infra-engine"}},"results":[]}]}'
+        exit 0
+      fi
+      echo '{"ok":true,"findings_count":3,"findings":[{"id":"f-crit","rule_id":"r.crit","file":"src/a.rs","severity":"critical","evidence":"critical-token"},{"id":"f-high","rule_id":"r.high","file":"src/b.rs","severity":"high","evidence":"high-token"},{"id":"f-low","rule_id":"r.low","file":"src/c.rs","severity":"low","evidence":"low-token"}]}'
+      exit 0
+      ;;
+    domain-audit)
+      case "$*" in
+        *slow-repo*)
+          if [ -n "$MOCK_READY_FILE" ]; then
+            echo "ready" > "$MOCK_READY_FILE"
+          fi
+          exec sleep 30 >/dev/null 2>&1
+          ;;
+        *)
+          echo '{"ok":true}'
+          exit 0
+          ;;
+      esac
+      ;;
+    sarif)
+      echo '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"infra-engine"}},"results":[]}]}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#,
+    );
+
+    let mut mcp = Command::new(bin_path())
+        .arg("mcp")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("APPSEC_INFRA_ENGINE", &mock_engine)
+        .env("MOCK_READY_FILE", &ready_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut reader = BufReader::new(mcp.stdout.take().unwrap());
+
+    // 1. Omitted `protocolVersion` negotiates default `"2025-06-18"`.
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "capabilities": {} } }).to_string(),
+    );
+    let init = read_rpc_line(&mut reader);
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+    );
+
+    // 2. `id: null` rejected with `-32600`; unknown resource URI rejected with `-32002` + `data.uri`.
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": Value::Null, "method": "ping" }).to_string(),
+    );
+    let null_id_err = read_rpc_line(&mut reader);
+    assert_eq!(null_id_err["error"]["code"], -32600);
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "ui://appsec-cockpit/missing.html" }
+        })
+        .to_string(),
+    );
+    let missing_res = read_rpc_line(&mut reader);
+    assert_eq!(missing_res["id"], 2);
+    assert_eq!(missing_res["error"]["code"], -32002);
+    assert_eq!(
+        missing_res["error"]["data"]["uri"],
+        "ui://appsec-cockpit/missing.html"
+    );
+
+    // 3. Filtering/pagination (`min_severity`, `limit`, `offset`, `summary_only`) + `appsec_ui_findings_page`.
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "appsec_scan",
+                "arguments": { "project": repo, "min_severity": "high", "limit": 1, "offset": 1 }
+            }
+        })
+        .to_string(),
+    );
+    let paged = read_rpc_line(&mut reader);
+    assert_eq!(paged["id"], 3);
+    assert_eq!(paged["result"]["isError"], false);
+    let paged_sc = &paged["result"]["structuredContent"];
+    assert_eq!(paged_sc["total_findings"], 3);
+    assert_eq!(paged_sc["filtered_findings"], 2);
+    assert_eq!(paged_sc["returned_findings"], 1);
+    assert_eq!(paged_sc["offset"], 1);
+    assert_eq!(paged_sc["truncated"], true);
+    assert_eq!(paged_sc["ui_page_available"], true);
+    assert_eq!(paged_sc["findings"][0]["id"], "f-high");
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "appsec_scan",
+                "arguments": { "project": repo, "summary_only": true }
+            }
+        })
+        .to_string(),
+    );
+    let summary = read_rpc_line(&mut reader);
+    assert_eq!(summary["id"], 4);
+    assert_eq!(summary["result"]["isError"], false);
+    let sum_sc = &summary["result"]["structuredContent"];
+    assert_eq!(sum_sc["summary_only"], true);
+    assert_eq!(sum_sc["total_findings"], 3);
+    assert_eq!(sum_sc["returned_findings"], 0);
+    assert_eq!(sum_sc["truncated"], true);
+    assert_eq!(sum_sc["findings"], json!([]));
+
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": UI_PAGE_TOOL_NAME,
+                "arguments": { "project": repo, "kind": "findings", "severity": "high", "search": "HIGH-TOKEN", "offset": 0, "limit": 10 }
+            }
+        })
+        .to_string(),
+    );
+    let ui_page = read_rpc_line(&mut reader);
+    assert_eq!(ui_page["id"], 5);
+    assert_eq!(ui_page["result"]["isError"], false);
+    let page_sc = &ui_page["result"]["structuredContent"];
+    assert_eq!(page_sc["ok"], true);
+    assert_eq!(page_sc["cached"], true);
+    assert_eq!(page_sc["total"], 3);
+    assert_eq!(page_sc["filtered_total"], 1);
+    assert_eq!(page_sc["has_more"], false);
+    assert_eq!(page_sc["items"][0]["id"], "f-high");
+
+    // 4. Pure SARIF 2.1.0 structuredContent (no wrapper keys on SARIF root, metadata in text note).
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "appsec_scan",
+                "arguments": { "project": repo, "format": "sarif" }
+            }
+        })
+        .to_string(),
+    );
+    let scan_sarif = read_rpc_line(&mut reader);
+    assert_eq!(scan_sarif["id"], 6);
+    assert_eq!(scan_sarif["result"]["isError"], false);
+    assert_eq!(
+        scan_sarif["result"]["structuredContent"]["version"],
+        "2.1.0"
+    );
+    let scan_sarif_obj = scan_sarif["result"]["structuredContent"]
+        .as_object()
+        .unwrap();
+    assert!(!scan_sarif_obj.contains_key("state_dir"));
+    assert!(!scan_sarif_obj.contains_key("exit_code"));
+    assert!(
+        scan_sarif["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("state_dir=")
+    );
+
+    // 5. `notifications/cancelled` aborts slow mock child and keeps `ping` responsive.
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": "appsec_domain_audit", "arguments": { "project": slow_repo } }
+        })
+        .to_string(),
+    );
+    let wait_start = Instant::now();
+    while !ready_file.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready_file.exists(), "slow mock child never started");
+
+    let cancel_start = Instant::now();
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 20 }
+        })
+        .to_string(),
+    );
+    send_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 21, "method": "ping" }).to_string(),
+    );
+    let ping_after_cancel = read_rpc_line(&mut reader);
+    assert_eq!(ping_after_cancel["id"], 21);
+    assert_eq!(ping_after_cancel["result"], json!({}));
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(5),
+        "ping stalled behind cancelled tool call"
+    );
+
+    drop(stdin);
+    let mut tail = String::new();
+    assert_eq!(
+        reader.read_line(&mut tail).unwrap(),
+        0,
+        "cancelled call must suppress its response: {tail}"
+    );
+    let st = mcp.wait().unwrap();
+    assert!(st.success());
+
+    // 6. UI resource HTML & security/accessibility contract markers.
+    let resources = resources_list();
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0]["uri"], UI_RESOURCE_URI);
+    assert_eq!(resources[0]["mimeType"], UI_MIME_TYPE);
+
+    let res = read_resource(UI_RESOURCE_URI).unwrap();
+    let html = res["contents"][0]["text"].as_str().unwrap();
+    assert!(html.contains("ev.source !== window.parent"));
+    assert!(html.contains("asvs_v5"));
+    assert!(html.contains(UI_PAGE_TOOL_NAME));
+    assert!(html.contains("role=\"tablist\""));
+    assert!(html.contains("role=\"tabpanel\""));
+    assert!(html.contains("role=\"alert\""));
+    assert!(html.contains("role=\"status\""));
+    assert!(!html.contains("__APPSEC_VERSION__"));
+    assert!(html.contains(VERSION));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
 }
