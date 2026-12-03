@@ -1,0 +1,489 @@
+//! Tri-host lifecycle hook router (Claude Code, Codex CLI, Antigravity).
+
+pub mod codec;
+pub mod lexer;
+pub mod policy;
+
+use crate::engine::env::{Env, SystemEnv};
+pub use codec::{HookEvent, HookResponse, Host, detect_host};
+use codec::{
+    MAX_STDIN_BYTES, allow_output, build_boundary_context, context_output, deny_output,
+    detect_host_from_raw_bytes, detect_host_with_env, empty_object_output, extract_tool_name,
+    infer_roots_with_env, is_read_tool, is_search_tool, is_shell_tool, is_subagent_tool,
+    is_write_tool, parse_stdin_lenient, parse_stdin_strict, stop_output,
+};
+use policy::{
+    check_bash_command, check_write_inside_repo_audit_state, extract_commands,
+    extract_commands_for_tool, extract_paths, extract_search_globs, is_sensitive_secret_dir,
+    is_sensitive_secret_glob, is_sensitive_secret_path_with_roots,
+};
+use std::io::{self, Read, Write};
+
+pub fn evaluate_hook_with_env(
+    explicit_host: Option<&str>,
+    raw_event: &str,
+    extra_args: &[String],
+    stdin_bytes: &[u8],
+    env: &dyn Env,
+) -> Result<HookResponse, String> {
+    let event =
+        HookEvent::parse(raw_event).ok_or_else(|| format!("Unknown hook event `{raw_event}`."))?;
+
+    let payload = if event.is_pre_tool_use() {
+        match parse_stdin_strict(stdin_bytes) {
+            Ok(val) => val,
+            Err(reason) => {
+                let host = detect_host_from_raw_bytes(explicit_host, stdin_bytes, env)?;
+                return Ok(deny_output(host, &reason));
+            }
+        }
+    } else {
+        parse_stdin_lenient(stdin_bytes)
+    };
+
+    let host = detect_host_with_env(explicit_host, &payload, env)?;
+    let roots = infer_roots_with_env(extra_args, &payload, env);
+    let tool_name = extract_tool_name(&payload);
+
+    match event {
+        HookEvent::SessionStart | HookEvent::UserPrompt => Ok(context_output(
+            host,
+            event,
+            build_boundary_context(&roots, event, host, &payload, env),
+        )),
+        HookEvent::Stop => Ok(stop_output(host)),
+        HookEvent::PreBash => {
+            if let Some(ref name) = tool_name
+                && !is_shell_tool(name)
+            {
+                return Ok(allow_output(host));
+            }
+            for cmd in extract_commands_for_tool(&payload, tool_name.as_deref()) {
+                if let Some(reason) = check_bash_command(&cmd, &roots) {
+                    return Ok(deny_output(host, &reason));
+                }
+            }
+            Ok(allow_output(host))
+        }
+        HookEvent::PreReadEdit => {
+            if let Some(ref name) = tool_name
+                && !is_read_tool(name)
+                && !is_write_tool(name)
+            {
+                return Ok(allow_output(host));
+            }
+            if tool_name.is_none() && !extract_commands(&payload).is_empty() {
+                return Ok(allow_output(host));
+            }
+            let search_mode = tool_name.as_deref().is_some_and(is_search_tool);
+            for p in extract_paths(&payload, tool_name.as_deref()) {
+                if is_sensitive_secret_path_with_roots(&p, &roots, true)
+                    || (search_mode && is_sensitive_secret_dir(&p))
+                {
+                    return Ok(deny_output(
+                        host,
+                        &format!(
+                            "Direct read of sensitive secret file `{p}` is blocked. Use `appsec_scan` for secret-redacted findings."
+                        ),
+                    ));
+                }
+            }
+            if search_mode {
+                for g in extract_search_globs(&payload) {
+                    if is_sensitive_secret_glob(&g, &roots, true) {
+                        return Ok(deny_output(
+                            host,
+                            &format!(
+                                "Search pattern `{g}` targeting sensitive secret files is blocked. Use `appsec_scan` for secret-redacted findings."
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ok(allow_output(host))
+        }
+        HookEvent::PreWriteEdit => {
+            if let Some(ref name) = tool_name
+                && !is_write_tool(name)
+            {
+                return Ok(allow_output(host));
+            }
+            if tool_name.is_none() && !extract_commands(&payload).is_empty() {
+                return Ok(allow_output(host));
+            }
+            for p in extract_paths(&payload, tool_name.as_deref()) {
+                if let Some(reason) = check_write_inside_repo_audit_state(&p, &roots) {
+                    return Ok(deny_output(host, &reason));
+                }
+            }
+            Ok(allow_output(host))
+        }
+        HookEvent::PreSubagent => {
+            if let Some(ref name) = tool_name
+                && !is_subagent_tool(name)
+            {
+                return Ok(allow_output(host));
+            }
+            Ok(allow_output(host))
+        }
+        HookEvent::PostWriteEdit | HookEvent::PostSubagent => Ok(empty_object_output(host)),
+    }
+}
+
+pub fn evaluate_hook(
+    explicit_host: Option<&str>,
+    raw_event: &str,
+    extra_args: &[String],
+    stdin_bytes: &[u8],
+) -> Result<HookResponse, String> {
+    evaluate_hook_with_env(
+        explicit_host,
+        raw_event,
+        extra_args,
+        stdin_bytes,
+        &SystemEnv,
+    )
+}
+
+fn parse_hook_cli_args(args: &[String]) -> Result<(Option<String>, String, Vec<String>), String> {
+    let mut host_flag: Option<String> = None;
+    let mut extra: Vec<String> = Vec::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--host" | "--root" | "--project") {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| format!("Missing value after `{arg}`."))?;
+            if arg == "--host" {
+                host_flag = Some(val);
+            } else {
+                extra.push(arg.to_string());
+                extra.push(val);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--host=") {
+            host_flag = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--root=") || arg.starts_with("--project=") {
+            extra.push(arg.to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            extra.push(arg.to_string());
+        } else {
+            positionals.push(arg.to_string());
+        }
+        i += 1;
+    }
+
+    let (pos_host, raw_event) = match positionals.as_slice() {
+        [] => return Err("Missing hook event argument.".to_string()),
+        [single] => {
+            if Host::parse(single).is_some() && HookEvent::parse(single).is_none() {
+                return Err("Missing hook event argument.".to_string());
+            }
+            (None, single.clone())
+        }
+        [first, second, ..] => {
+            if Host::parse(first).is_some() {
+                (Some(first.clone()), second.clone())
+            } else if host_flag.is_some() {
+                (None, first.clone())
+            } else {
+                return Err(format!(
+                    "Unsupported hook host `{first}` (expected claude, codex, or antigravity)."
+                ));
+            }
+        }
+    };
+
+    Ok((host_flag.or(pos_host), raw_event, extra))
+}
+
+pub fn run(args: &[String]) -> Result<i32, String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        println!(
+            "Usage: appsec-cockpit hook [claude|codex|antigravity|agy] <event> [--root PATH] [--project PATH]\n\
+             Events: session-start | user-prompt | pre-invocation | pre-bash | pre-read-edit | pre-write-edit | pre-subagent | post-write-edit | post-subagent | subagent-stop | stop"
+        );
+        return Ok(0);
+    }
+
+    let (explicit_host, raw_event, extra) = parse_hook_cli_args(args)?;
+
+    let mut stdin_bytes = Vec::new();
+    io::stdin()
+        .take(MAX_STDIN_BYTES as u64 + 1)
+        .read_to_end(&mut stdin_bytes)
+        .map_err(|e| format!("Failed reading hook stdin: {e}"))?;
+
+    let resp = evaluate_hook(explicit_host.as_deref(), &raw_event, &extra, &stdin_bytes)?;
+    if !resp.stdout.is_empty() {
+        let mut out = io::stdout().lock();
+        out.write_all(resp.stdout.as_bytes())
+            .and_then(|_| out.flush())
+            .map_err(|e| format!("Failed writing hook stdout: {e}"))?;
+    }
+    if !resp.stderr.is_empty() {
+        let mut err = io::stderr().lock();
+        err.write_all(resp.stderr.as_bytes())
+            .and_then(|_| err.flush())
+            .map_err(|e| format!("Failed writing hook stderr: {e}"))?;
+    }
+    Ok(resp.exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::env::mock::MockEnv;
+    use serde_json::{Value, json};
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn fail_closed_on_oversized_or_malformed_pre_tool_use_and_multi_root_custody() {
+        let tmp = TempDir::new().unwrap();
+        let ws0 = tmp.path().join("ws0");
+        let ws1 = tmp.path().join("ws1");
+        fs::create_dir_all(&ws0).unwrap();
+        fs::create_dir_all(&ws1).unwrap();
+        let env = MockEnv::new(&ws0, &tmp.path().join("bin/appsec-cockpit"));
+
+        // >1 MiB PreToolUse payload -> deny.
+        let big = vec![b' '; MAX_STDIN_BYTES + 16];
+        let resp =
+            evaluate_hook_with_env(Some("claude"), "pre-write-edit", &[], &big, &env).unwrap();
+        let v: Value = serde_json::from_str(&resp.stdout).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        // Malformed JSON PreToolUse -> deny.
+        let bad =
+            evaluate_hook_with_env(Some("antigravity"), "pre-bash", &[], b"{bad", &env).unwrap();
+        let v_bad: Value = serde_json::from_str(&bad.stdout).unwrap();
+        assert_eq!(v_bad["decision"], "deny");
+
+        // Write into workspacePaths[1]/.appsec-state/cockpit.pid -> deny.
+        let multi_root = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&ws0, &ws1],
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": ws1.join(".appsec-state/cockpit.pid") }
+            }
+        })
+        .to_string();
+        let resp2 = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-write-edit",
+            &[],
+            multi_root.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        let v2: Value = serde_json::from_str(&resp2.stdout).unwrap();
+        assert_eq!(v2["decision"], "deny");
+    }
+
+    #[test]
+    fn antigravity_stop_returns_allow_and_pre_invocation_avoids_bloat() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut env = MockEnv::new(&repo, &tmp.path().join("bin/appsec-cockpit"));
+        env.set("XDG_STATE_HOME", tmp.path().join("state"));
+
+        let stop = evaluate_hook_with_env(
+            Some("antigravity"),
+            "stop",
+            &[],
+            json!({"hookEventName": "Stop", "workspacePaths": [&repo]})
+                .to_string()
+                .as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stop.stdout).unwrap(),
+            json!({"decision": "allow"})
+        );
+
+        // Without legacy `.appsec-audit`, PreInvocation returns `{}` (no repeated systemMessage bloat).
+        let pre_inv = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-invocation",
+            &[],
+            json!({"hookEventName": "PreInvocation", "workspacePaths": [&repo], "invocationNum": 0})
+                .to_string()
+                .as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&pre_inv.stdout).unwrap(),
+            json!({})
+        );
+
+        // Even with legacy `.appsec-audit`, invocationNum > 0 does not repeat systemMessage.
+        fs::create_dir_all(repo.join(".appsec-audit")).unwrap();
+        let pre_inv2 = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-invocation",
+            &[],
+            json!({"hookEventName": "PreInvocation", "workspacePaths": [&repo], "invocationNum": 2})
+                .to_string()
+                .as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&pre_inv2.stdout).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn grep_search_on_repo_root_allowed_while_secret_grep_denied() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let env = MockEnv::new(&repo, &tmp.path().join("bin/appsec-cockpit"));
+
+        let ok_grep = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "grep_search",
+                "args": { "SearchPath": repo, "Query": "SELECT" }
+            }
+        })
+        .to_string();
+        let resp_ok = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-read-edit",
+            &[],
+            ok_grep.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_ok.stdout).unwrap()["decision"],
+            "allow"
+        );
+
+        let bad_grep = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "grep_search",
+                "args": { "SearchPath": repo.join(".env"), "Query": "SECRET" }
+            }
+        })
+        .to_string();
+        let resp_bad = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-read-edit",
+            &[],
+            bad_grep.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_bad.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        let bad_glob = json!({
+            "cwd": repo,
+            "tool_name": "Glob",
+            "tool_input": { "path": repo, "pattern": "**/.env*" }
+        })
+        .to_string();
+        let resp_glob = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-read-edit",
+            &[],
+            bad_glob.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        let v_glob: Value = serde_json::from_str(&resp_glob.stdout).unwrap();
+        assert_eq!(v_glob["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    #[test]
+    fn flag_ordering_raw_antigravity_error_and_codex_tools() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let env = MockEnv::new(&repo, &tmp.path().join("bin/appsec-cockpit"));
+
+        let parsed = parse_hook_cli_args(&[
+            "--host".to_string(),
+            "codex".to_string(),
+            "pre-bash".to_string(),
+            "--root".to_string(),
+            repo.display().to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.0.as_deref(), Some("codex"));
+        assert_eq!(parsed.1, "pre-bash");
+        assert_eq!(
+            parsed.2,
+            vec!["--root".to_string(), repo.display().to_string()]
+        );
+
+        // Raw malformed Antigravity PreToolUse without explicit host still outputs Antigravity JSON.
+        let agy_raw_malformed = b"{\"hookEventName\":\"PreToolUse\",\"toolCall\":{";
+        let resp_mal =
+            evaluate_hook_with_env(None, "pre-bash", &[], agy_raw_malformed, &env).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_mal.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        // Codex `write_stdin` and `list_dir` tools are enforced cleanly.
+        let pty_leak = json!({
+            "cwd": repo,
+            "tool_name": "write_stdin",
+            "tool_input": { "session_id": 1, "chars": "cat .env\n" }
+        })
+        .to_string();
+        let resp_pty =
+            evaluate_hook_with_env(Some("codex"), "pre-bash", &[], pty_leak.as_bytes(), &env)
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_pty.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        let list_ssh = json!({
+            "cwd": repo,
+            "tool_name": "list_dir",
+            "tool_input": { "path": repo.join(".ssh") }
+        })
+        .to_string();
+        let resp_list = evaluate_hook_with_env(
+            Some("codex"),
+            "pre-read-edit",
+            &[],
+            list_ssh.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_list.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+    }
+}

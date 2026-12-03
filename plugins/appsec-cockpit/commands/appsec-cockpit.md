@@ -1,18 +1,17 @@
 ---
 name: appsec-cockpit
-description: Run end-to-end AppSec Cockpit workflows (polyglot scan, ASVS 4.0/5.0 & compliance crosswalk, MCP red-team, PR gate, sandboxed DSSE remediation, portfolio rollup, or Cockpit Web UI).
-argument-hint: "\"[scan | gate | remediate <finding-id> | crosswalk | portfolio | ui | <target-path>]\""
+description: Run end-to-end AppSec Cockpit workflows (polyglot scan, ASVS 4.0/5.0 & compliance crosswalk, MCP red-team, PR gate, baseline/OpenVEX triage, sandboxed DSSE remediation, developer-approved PR handoff, portfolio rollup, or Cockpit Web UI).
+argument-hint: "[scan | gate | remediate <finding-id> | crosswalk | portfolio | baseline | ui | stop | handoff | <target-path>]"
 ---
 
-Execute the end-to-end AppSec Cockpit workflow for `$ARGUMENTS` using the `appsec-cockpit` skill (or delegate to the read-only `appsec-cockpit` agent).
+Execute the `appsec-cockpit` skill (or delegate read-only audits to the `appsec-cockpit` subagent) for `$ARGUMENTS` following [skills/appsec-cockpit/SKILL.md](../skills/appsec-cockpit/SKILL.md) and [references/audit-standards.md](../skills/appsec-cockpit/references/audit-standards.md).
 
-**Important**: Always pass explicit `project: "<repo-root>"` to `appsec_*` MCP tools (never `"."` inside plugin cache directories). Never modify target repository files or read raw `.env` / private key files; store outputs strictly in external `$APPSEC_STATE_DIR`.
-
-1. Verify runtime readiness with `appsec_status` (`project: "<repo-root>"`) and `appsec_ensure_engine` if needed.
-2. Depending on `$ARGUMENTS`:
-   - **Scan / Audit**: run `appsec_scan` (`standard: "asvs_v5"`) + `appsec_domain_audit` + `appsec_redteam` (`probe_live: false`).
-   - **Crosswalk / SARIF**: run `appsec_crosswalk` (`asvs_version: "asvs_v5"`) and `appsec_sarif` (`out` in `$APPSEC_STATE_DIR`).
-   - **PR Gate / CI**: run `appsec_gate` (`base`, `target`, `baseline`, `new_only`, `fail_on`, `fail_on_kev`, `fail_on_sla_breach`, `fail_on_epss`, `deny_license`) or `appsec_ci_init` (`github` | `gitlab`).
-   - **Fix / DSSE Remediation**: run `appsec_verify_fix` or `appsec_remediate` (`finding_id`, `verify: true`, `dsse: true`).
-   - **Portfolio / Web UI**: run `appsec_portfolio` (`projects`, `cve`, `deny_license`, `dsse: true`) or `appsec_cockpit_url` (`project`, `start: true`) to open `http://127.0.0.1:18766/`.
-3. Summarize findings, KEV/EPSS/SLA risk, ASVS/gate status, external artifact paths, and Next Steps.
+1. Call `appsec_status` (`project: "<repo-root>"`) to resolve `state_dir` (if `engine_ready` is `false`, call `appsec_ensure_engine` with `check_only: false` and no `project` arg).
+2. Route `$ARGUMENTS` using explicit `project: "<repo-root>"` and external `<state_dir>/artifacts/` custody:
+   - `scan`: `appsec_scan` (`standard: "asvs_v5"`) + `appsec_domain_audit` (`mode: "all"`) + `appsec_redteam` (`probe_live: false`).
+   - `crosswalk` / `sarif`: `appsec_crosswalk` (`asvs_version: "asvs_v5"`) + `appsec_sarif` (`out: "<state_dir>/artifacts/report.sarif"`).
+   - `gate` / CI: `appsec_gate` (`base`, `target`, `baseline`, `new_only`, `vex`, `ignore_vex_not_affected`, `fail_on`, `fail_on_kev`, `fail_on_sla_breach`, `fail_on_epss`, `deny_license`) or `appsec_ci_init` (`dry_run: true`). *(CLI-only: `appsec gate --publish`.)*
+   - `baseline` / `remediate`: [baseline-vex-triage.md](../skills/appsec-cockpit/references/baseline-vex-triage.md), `appsec_verify_fix`, or `appsec_remediate` (`verify: true`, `dsse: true`).
+   - `handoff`: only after explicit developer consent, [remediation-pr-handoff.md](../skills/appsec-cockpit/references/remediation-pr-handoff.md).
+   - `portfolio` / `ui` / `stop`: `appsec_portfolio`, `appsec_cockpit_url` (`start: true`, requires `APPSEC_INFRA_SOURCE`), or `appsec_cockpit_stop`.
+3. Output severity/KEV/EPSS/SLA counts, ASVS/gate verdicts, `<state_dir>/artifacts/` paths, UI status, and Next Steps.

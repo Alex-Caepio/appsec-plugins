@@ -1,11 +1,10 @@
 ---
 name: business-logic-race
-description: Audit concurrency TOCTOU races, double-spend risks, idempotency bypasses, numeric bounds, and state-machine skips into external $APPSEC_STATE_DIR.
-argument-hint: "\"<workflow, checkout, or state-machine scope>\""
+description: Audit concurrency TOCTOU races, double-spend risks, idempotency bypasses, numeric bounds, and state-machine skips into external state_dir.
+argument-hint: "[workflow, checkout, webhook, or state-machine scope]"
 ---
 
-Run the read-only `business-logic-race` workflow for `$ARGUMENTS` using the `business-logic-race` agent/skill.
+Execute the read-only `business-logic-race` skill/subagent ([SKILL.md](../skills/business-logic-race/SKILL.md)) for `$ARGUMENTS`.
 
-- Pass explicit `project: "<repo-root>"` to `appsec_status` / `appsec_scan`.
-- Inspect transactions, row locks, webhook signature/replay defenses, and state transitions, writing `business-logic-race-<scope>.md` solely inside external `$APPSEC_STATE_DIR`.
-- Stop after saving the report and output a Context Summary + Next Steps (`crypto-secrets-audit` or `variant-rule-author`).
+- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`).
+- Write `<state_dir>/artifacts/business-logic-race-<scope>.md` (slugified `<scope>`) and output Context Summary + Next Steps.

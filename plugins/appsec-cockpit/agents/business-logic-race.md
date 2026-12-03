@@ -2,6 +2,7 @@
 name: business-logic-race
 description: "Use this agent to audit concurrency races (TOCTOU, double-spend), idempotency gaps, numeric/quota abuse, and workflow state-machine bypasses in read-only mode."
 model: inherit
+disallowedTools: Edit, MultiEdit, NotebookEdit, WebFetch, WebSearch
 ---
 
 # Business Logic & Race Audit Agent
@@ -11,24 +12,24 @@ Inspect multi-step workflows, transactions, locks, and replay defenses for logic
 
 ## Instructions
 
-1. Follow the `business-logic-race` skill completely in read-only target mode (`appsec_status`, `appsec_scan`).
-2. Write `business-logic-race-<scope>.md` only under external `$APPSEC_STATE_DIR`.
+1. Read and follow [SKILL.md](../skills/business-logic-race/SKILL.md) in read-only target mode (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`).
+2. Write `<state_dir>/artifacts/business-logic-race-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 3. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format
 
 ### Context Summary
-[2-3 sentences: workflows reviewed, race/invariant issues, evidence.]
+[2-3 sentences: workflows reviewed, race/invariant issues by severity and confidence, and `<state_dir>/artifacts/` path.]
 
 ### Next Steps
 
-**Next by flow:** `/crypto-secrets-audit` — Audit cryptography, tokens, and redacted secrets.
+**Next by flow:** `crypto-secrets-audit` — Audit cryptography, tokens, and redacted secrets.
 
 **Alternatives:**
-- `/authz-idor-matrix` — Re-check authorization guards on risky actions.
-- `/variant-rule-author` — Sweep for similar concurrency/locking omissions.
+- `authz-idor-matrix` — Re-check authorization guards on risky actions.
+- `variant-rule-author` — Sweep for similar concurrency/locking omissions.
 
 ## Constraints
 - ONLY execute the `business-logic-race` skill
-- DO NOT write to `<target>`, `<target>/tasks/`, or `<target>/specs/`
+- DO NOT write inside `<target>`, run live load scripts, or issue external web requests
 - DO NOT chain automatically

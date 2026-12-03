@@ -1,43 +1,45 @@
 ---
 name: business-logic-race
-description: Audit concurrency race conditions (TOCTOU, double-spend), idempotency bypasses, state-machine transition skips, negative/overflow numeric bugs, and workflow/webhook replay vulnerabilities. Triggers on "race condition", "TOCTOU", "double spend", "idempotency", "business logic", "state machine", "replay attack".
+description: "Read-only audit of concurrency race conditions (TOCTOU, double-spend), idempotency bypasses, workflow state-machine transition skips, numeric/currency edge bugs, and webhook replay vulnerabilities. Use for security audits of stateful/financial workflows. Don't use when debugging general thread deadlocks/performance or reviewing standard CRUD authz (authz-idor-matrix)."
+argument-hint: "[workflow, checkout, webhook, or state-machine scope]"
+allowed-tools: Read, Grep, Glob, Write
 ---
 
 # Business Logic & Race Audit
 
-Analyze multi-step workflows, financial/quota mutations, state machines, and asynchronous handlers for concurrency and invariant-bypass vulnerabilities in strictly read-only audit mode.
+Analyze multi-step workflows, financial/quota mutations, state machines, and webhook consumers for concurrency and invariant-bypass vulnerabilities in strictly read-only audit mode.
 
-## Output Boundary (MANDATORY)
+## Custody & Evidence Rules (MANDATORY)
 
-- Write artifacts **only** inside external `$APPSEC_STATE_DIR` (e.g. `$APPSEC_STATE_DIR/projects/<id>/artifacts/`), prefixed `business-logic-race-`.
-- **Never** modify `<target>` or execute load/exploit scripts against external/production systems.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `business-logic-race-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or execute load/exploit scripts.
 
 ## Procedure
 
-1. **Identify critical invariants & stateful workflows**:
-   - Map balances, credits, coupons/redemptions, seat/rate quotas, order/approval state transitions, password-reset/MFA steps, file-claim flows, and webhook consumers (`file:line`).
-   - Call `appsec_status` / `appsec_scan` (`project: "<repo-root>"`) to review existing posture and prior findings in `$APPSEC_STATE_DIR`.
-2. **Audit check-then-act (TOCTOU) & locking**:
-   - Look for `read -> validate -> compute -> write` sequences outside an atomic transaction or row lock (`SELECT ... FOR UPDATE`, `UPDATE ... WHERE balance >= amount`, Redis `SET NX` with ownership token, optimistic `version` check).
-   - Check database isolation level assumptions (read-committed non-locking reads allow concurrent double-spend).
-3. **Audit idempotency & replay defenses**:
-   - Verify payment/mutation endpoints and webhooks enforce scoped idempotency keys, monotonic sequence/nonce checks, and bounded timestamp tolerance (not optional or client-ignorable headers).
-   - Check webhook signature verification happens *before* parsing/deduplicating or mutating state, using constant-time comparison.
-4. **Audit state-machine & numeric boundaries**:
-   - Verify transition handlers validate `(current_state, actor_role) -> next_state` server-side rather than trusting client-submitted target status or skipping intermediate verification steps (e.g., skipping payment or MFA step).
-   - Check negative quantities, zero/NaN/Infinity, integer overflow/truncation, floating-point rounding drift, and Unicode/case normalization collisions (e.g. account/coupon uniqueness).
-5. **Report concrete interleavings**:
-   - Document concrete interleaving timelines (`Thread A` / `Thread B`) or state-skip sequences with `file:line` citations, `ASVS-V11` / `ASVS5-V2` mapping, and exact atomic fixes.
+1. **Map Critical Invariants & Baseline Posture**:
+   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`) to load entry points and baseline findings.
+   - Inventory balances, credits, coupons/redemptions, seat/rate quotas, approval state transitions, password-reset/MFA flows, and webhook handlers (`file:line`).
+2. **Audit Check-Then-Act (TOCTOU) & Locking**:
+   - Locate `read -> validate -> compute -> write` sequences outside an atomic transaction or row lock (`SELECT ... FOR UPDATE`, atomic `UPDATE ... WHERE balance >= amount`, Redis `SET NX` with ownership token, optimistic `version` compare-and-swap).
+   - Check transaction isolation level assumptions (`READ COMMITTED` non-locking reads allow concurrent double-spend).
+3. **Audit Idempotency & Webhook Replay Defenses**:
+   - Verify payment/mutation handlers enforce scoped idempotency keys, monotonic nonces, and bounded timestamp windows (not optional or client-ignorable headers).
+   - Confirm webhook signature verification runs *before* parsing/deduplicating or mutating state using constant-time comparison.
+4. **Audit State-Machine & Numeric Boundaries**:
+   - Verify transitions check `(current_state, actor_role) -> next_state` server-side rather than trusting client-supplied target state or skipping MFA/payment verification steps.
+   - Check negative values, `0`/`NaN`/`Infinity`, integer overflow/truncation, floating-point currency rounding, and Unicode/case normalization collisions on unique keys.
 
-## Output Template (`$APPSEC_STATE_DIR/artifacts/business-logic-race-<scope>.md`)
+## Output Template (`<state_dir>/artifacts/business-logic-race-<scope>.md`)
+
+Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/references/audit-standards.md):
 
 ```markdown
 # Business Logic & Race Audit: <Scope>
 
 ## Findings
-### [<Severity>] <Title>
-- **Location**: `path/file:line`
-- **Broken Invariant**: <Invariant violated>
+### [<ID>] [<Severity> | <Confidence>] <CWE-NNN> | <A04:2021 / API6:2023 / ASVS5-V2> — <Title>
+- **Location**: `path/file:line` (`production` | `test/fixture`)
+- **CVSS / KEV / EPSS**: `CVSS <score|N/A>` | `KEV: <bool>` | `EPSS: <score|N/A>`
+- **Verified Code Quote**: `<exact observed check/write lines>`
 - **Race / Bypass Sequence**:
   1. Request A reads ...
   2. Request B reads before A commits ...
@@ -46,4 +48,4 @@ Analyze multi-step workflows, financial/quota mutations, state machines, and asy
 
 ## Final Output
 
-Stop after saving the report under `$APPSEC_STATE_DIR`. Output a Context Summary and Next Steps (`crypto-secrets-audit` or `variant-rule-author`).
+Stop after saving `<state_dir>/artifacts/business-logic-race-<scope>.md`. Output a concise Context Summary and Next Steps (`crypto-secrets-audit` or `variant-rule-author`).

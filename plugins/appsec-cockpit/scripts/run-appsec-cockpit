@@ -13,7 +13,199 @@ export APPSEC_PLUGIN_ROOT="${PLUGIN_ROOT}"
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 CACHE_BIN_DIR="${DATA_HOME}/appsec-cockpit/v${VERSION}/bin"
 CACHE_BIN="${CACHE_BIN_DIR}/appsec-cockpit"
+CACHE_SHA_FILE="${CACHE_BIN}.sha256"
 BUNDLED_BIN="${PLUGIN_ROOT}/bin/appsec-cockpit"
+
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+TARGET_TRIPLE=""
+TARGET_RELEASE_URL=""
+TARGET_TARBALL_SHA256=""
+case "${OS_NAME}/${ARCH_NAME}" in
+  Linux/x86_64|Linux/amd64)
+    TARGET_TRIPLE="linux-x86_64"
+    TARGET_RELEASE_URL="${RELEASE_URL_DEFAULT}"
+    TARGET_TARBALL_SHA256="${APPSEC_COCKPIT_SHA256}"
+    ;;
+  Linux/aarch64|Linux/arm64)
+    TARGET_TRIPLE="linux-aarch64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-linux-aarch64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  Darwin/arm64|Darwin/aarch64)
+    TARGET_TRIPLE="darwin-arm64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-darwin-arm64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  Darwin/x86_64|Darwin/amd64)
+    TARGET_TRIPLE="darwin-x86_64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-darwin-x86_64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  *)
+    TARGET_TRIPLE="${OS_NAME}-${ARCH_NAME}"
+    ;;
+esac
+
+OFFLINE_LC="$(printf '%s' "${APPSEC_OFFLINE:-}" | tr '[:upper:]' '[:lower:]')"
+IS_OFFLINE=0
+case "${OFFLINE_LC}" in
+  1|true|yes|on) IS_OFFLINE=1 ;;
+esac
+
+compute_sha256() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${target}" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${target}" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "${target}" | awk '{print tolower($NF)}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${target}"
+  else
+    return 1
+  fi
+}
+
+lookup_sidecar_sha256() {
+  local bin_path="$1"
+  local candidate=""
+  if [[ -f "${bin_path}.sha256" ]]; then
+    candidate="$(awk 'NR==1 {print tolower($1)}' "${bin_path}.sha256")"
+  elif [[ -f "${PLUGIN_ROOT}/bin/SHA256SUMS.txt" ]]; then
+    candidate="$(awk '$0 ~ /(^|[ *\/])appsec-cockpit$/ {print tolower($1); exit}' "${PLUGIN_ROOT}/bin/SHA256SUMS.txt")"
+  elif [[ -f "${PLUGIN_ROOT}/SHA256SUMS.txt" ]]; then
+    candidate="$(awk '$0 ~ /(^|[ *\/])appsec-cockpit$/ {print tolower($1); exit}' "${PLUGIN_ROOT}/SHA256SUMS.txt")"
+  fi
+  if [[ "${candidate}" =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s' "${candidate}"
+    return 0
+  fi
+  return 1
+}
+
+binary_matches_host() {
+  local bin_path="$1"
+  if ! command -v od >/dev/null 2>&1; then
+    return 0
+  fi
+  local magic_hex
+  magic_hex="$(od -An -tx1 -N 20 "${bin_path}" 2>/dev/null | tr -d ' \n\t\r')"
+  if [[ -z "${magic_hex}" ]]; then
+    return 1
+  fi
+  # Script wrappers (#!) are portable across hosts.
+  if [[ "${magic_hex:0:4}" == "2321" ]]; then
+    return 0
+  fi
+  # ELF binary: require Linux and matching e_machine for little-endian ELF.
+  if [[ "${magic_hex:0:8}" == "7f454c46" ]]; then
+    if [[ "${OS_NAME}" != "Linux" ]]; then
+      return 1
+    fi
+    local endian="${magic_hex:10:2}"
+    local machine="${magic_hex:36:4}"
+    if [[ "${endian}" == "01" ]]; then
+      case "${machine}" in
+        3e00) [[ "${ARCH_NAME}" == "x86_64" || "${ARCH_NAME}" == "amd64" ]] && return 0 || return 1 ;;
+        b700) [[ "${ARCH_NAME}" == "aarch64" || "${ARCH_NAME}" == "arm64" ]] && return 0 || return 1 ;;
+        *) return 1 ;;
+      esac
+    fi
+    return 1
+  fi
+  # Mach-O / Universal binary: require Darwin and matching cputype on 64-bit LE Mach-O.
+  if [[ "${magic_hex:0:8}" == "cffaedfe" ]]; then
+    if [[ "${OS_NAME}" != "Darwin" ]]; then
+      return 1
+    fi
+    local cputype="${magic_hex:8:8}"
+    case "${cputype}" in
+      07000001) [[ "${ARCH_NAME}" == "x86_64" || "${ARCH_NAME}" == "amd64" ]] && return 0 || return 1 ;;
+      0c000001) [[ "${ARCH_NAME}" == "aarch64" || "${ARCH_NAME}" == "arm64" ]] && return 0 || return 1 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if [[ "${magic_hex:0:8}" == "cefaedfe" || "${magic_hex:0:8}" == "feedfacf" || "${magic_hex:0:8}" == "feedface" || "${magic_hex:0:8}" == "cafebabe" ]]; then
+    [[ "${OS_NAME}" == "Darwin" ]] && return 0 || return 1
+  fi
+  # PE binary: require Windows-compatible host.
+  if [[ "${magic_hex:0:4}" == "4d5a" ]]; then
+    case "${OS_NAME}" in
+      MINGW*|MSYS*|CYGWIN*|Windows_NT) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  return 1
+}
+
+file_mtime_epoch() {
+  local p="$1"
+  if stat -c %Y "${p}" >/dev/null 2>&1; then
+    stat -c %Y "${p}"
+  elif stat -f %m "${p}" >/dev/null 2>&1; then
+    stat -f %m "${p}"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys;print(int(os.stat(sys.argv[1]).st_mtime))' "${p}" 2>/dev/null || true
+  fi
+}
+
+dl_lock_is_stale() {
+  local lock_dir="$1"
+  local pid_file="${lock_dir}/pid"
+  if [[ -f "${pid_file}" ]]; then
+    local lock_pid
+    lock_pid="$(tr -cd '0-9' < "${pid_file}" 2>/dev/null || true)"
+    if [[ -n "${lock_pid}" ]] && ! kill -0 "${lock_pid}" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  local mtime now
+  mtime="$(file_mtime_epoch "${lock_dir}" 2>/dev/null || true)"
+  now="$(date +%s 2>/dev/null || true)"
+  if [[ "${mtime}" =~ ^[0-9]+$ && "${now}" =~ ^[0-9]+$ ]]; then
+    if [[ $((now - mtime)) -ge 30 ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+find_cargo_bin() {
+  if command -v cargo >/dev/null 2>&1; then
+    command -v cargo
+    return 0
+  fi
+  local cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+  if [[ -x "${cargo_home}/bin/cargo" ]]; then
+    printf '%s' "${cargo_home}/bin/cargo"
+    return 0
+  fi
+  return 1
+}
+
+verify_binary_against_sidecar() {
+  local bin_path="$1"
+  local required="$2"
+  local expected=""
+  if expected="$(lookup_sidecar_sha256 "${bin_path}")"; then
+    local actual
+    actual="$(compute_sha256 "${bin_path}")" || {
+      echo "error: no SHA-256 tool available to verify ${bin_path}." >&2
+      return 1
+    }
+    if [[ "${actual}" != "${expected}" ]]; then
+      echo "error: appsec-cockpit SHA-256 verification failed for ${bin_path}: expected ${expected}, got ${actual}" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if [[ "${required}" -eq 1 ]]; then
+    return 1
+  fi
+  return 0
+}
 
 # 1. Explicit binary override (if provided).
 if [[ -n "${APPSEC_COCKPIT_BIN:-}" ]]; then
@@ -24,90 +216,181 @@ if [[ -n "${APPSEC_COCKPIT_BIN:-}" ]]; then
   exit 1
 fi
 
-# 2. Bundled plugin binary (`bin/appsec-cockpit`).
+# 2. Bundled plugin binary (`bin/appsec-cockpit`) — verify host OS/arch and checksum first.
 if [[ -x "${BUNDLED_BIN}" ]]; then
-  exec "${BUNDLED_BIN}" "$@"
+  if binary_matches_host "${BUNDLED_BIN}"; then
+    if verify_binary_against_sidecar "${BUNDLED_BIN}" 0; then
+      exec "${BUNDLED_BIN}" "$@"
+    fi
+    exit 1
+  else
+    echo "note: skipping bundled ${BUNDLED_BIN} (incompatible with ${OS_NAME}/${ARCH_NAME})." >&2
+  fi
 fi
 
-# 3. Cached Release binary (`~/.local/share/appsec-cockpit/v0.1.1/bin/appsec-cockpit`).
-if [[ -x "${CACHE_BIN}" ]]; then
-  exec "${CACHE_BIN}" "$@"
+# 3. Cached Release binary (`~/.local/share/appsec-cockpit/v0.1.1/bin/appsec-cockpit`) with sidecar SHA-256 check.
+if [[ -x "${CACHE_BIN}" && ! -L "${CACHE_BIN}" ]] && binary_matches_host "${CACHE_BIN}"; then
+  if [[ -f "${CACHE_SHA_FILE}" ]]; then
+    verify_binary_against_sidecar "${CACHE_BIN}" 1 || exit 1
+    exec "${CACHE_BIN}" "$@"
+  fi
 fi
 
-# 4. Verified Release download (Linux x86_64) unless offline.
-OS_NAME="$(uname -s)"
-ARCH_NAME="$(uname -m)"
-OFFLINE_LC="$(printf '%s' "${APPSEC_OFFLINE:-}" | tr '[:upper:]' '[:lower:]')"
-IS_OFFLINE=0
-case "${OFFLINE_LC}" in
-  1|true|yes|on) IS_OFFLINE=1 ;;
-esac
+# 4. Verified Release download (pinned target SHA-256 or explicit file:// URL) with stale-recovering lock.
+DL_URL="${APPSEC_COCKPIT_URL:-${TARGET_RELEASE_URL:-${RELEASE_URL_DEFAULT}}}"
+EXPECTED_TARBALL_SHA256="${TARGET_TARBALL_SHA256}"
+ALLOW_DL=0
+if [[ "${DL_URL}" == file://* ]]; then
+  ALLOW_DL=1
+  if [[ -z "${EXPECTED_TARBALL_SHA256}" ]]; then
+    EXPECTED_TARBALL_SHA256="${APPSEC_COCKPIT_TARBALL_SHA256:-${APPSEC_COCKPIT_SHA256}}"
+  fi
+elif [[ "${IS_OFFLINE}" -eq 0 && -n "${EXPECTED_TARBALL_SHA256}" ]]; then
+  ALLOW_DL=1
+fi
 
-if [[ "${IS_OFFLINE}" -eq 0 && "${OS_NAME}" == "Linux" && "${ARCH_NAME}" == "x86_64" ]] && command -v curl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
-  DL_URL="${APPSEC_COCKPIT_URL:-${RELEASE_URL_DEFAULT}}"
-  PROTO_FLAG="=https"
-  TLS_ARGS=(--tlsv1.2)
+if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha256 /dev/null >/dev/null 2>&1; then
+  CURL_ARGS=(-fsSL --proto "=https" --tlsv1.2)
   if [[ "${DL_URL}" == file://* ]]; then
-    PROTO_FLAG="=file,https"
-    TLS_ARGS=()
+    CURL_ARGS=(-fsSL --proto "=file,https")
   fi
 
   mkdir -p "${CACHE_BIN_DIR}"
+  LOCK_DIR="${CACHE_BIN_DIR}/.dl.lock"
+  LOCK_HELD=0
+  TMP_DIR=""
+  cleanup_dl() {
+    if [[ -n "${TMP_DIR}" ]]; then
+      rm -rf "${TMP_DIR}" >/dev/null 2>&1 || true
+    fi
+    if [[ "${LOCK_HELD}" -eq 1 ]]; then
+      rm -rf "${LOCK_DIR}" >/dev/null 2>&1 || true
+    fi
+  }
+  fail_dl() {
+    local msg="${1:-}"
+    trap - EXIT
+    cleanup_dl
+    if [[ -n "${msg}" ]]; then
+      echo "${msg}" >&2
+    fi
+    exit 1
+  }
+  trap 'rc=$?; cleanup_dl; exit "${rc}"' EXIT
+
+  waited=0
+  while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
+    if dl_lock_is_stale "${LOCK_DIR}"; then
+      stale_tmp="${CACHE_BIN_DIR}/.dl.stale.$$"
+      if mv "${LOCK_DIR}" "${stale_tmp}" 2>/dev/null; then
+        rm -rf "${stale_tmp}" >/dev/null 2>&1 || true
+      else
+        rm -rf "${LOCK_DIR}" >/dev/null 2>&1 || true
+      fi
+      continue
+    fi
+    waited=$((waited + 1))
+    if [[ "${waited}" -ge 120 ]]; then
+      fail_dl "error: timed out waiting for appsec-cockpit download lock (${LOCK_DIR})."
+    fi
+    sleep 0.25
+  done
+  LOCK_HELD=1
+  printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+
+  # Re-check cache after acquiring lock in case a parallel hook just finished installing it.
+  if [[ -x "${CACHE_BIN}" && ! -L "${CACHE_BIN}" && -f "${CACHE_SHA_FILE}" ]] && binary_matches_host "${CACHE_BIN}"; then
+    if ! verify_binary_against_sidecar "${CACHE_BIN}" 1; then
+      fail_dl
+    fi
+    trap - EXIT
+    cleanup_dl
+    exec "${CACHE_BIN}" "$@"
+  fi
+
   TMP_DIR="$(mktemp -d "${CACHE_BIN_DIR}/.dl.XXXXXX")"
   TMP_TAR="${TMP_DIR}/appsec-cockpit.tar.gz"
-  cleanup_dl() {
-    rm -rf "${TMP_DIR}"
-  }
-  trap cleanup_dl EXIT
+  CURL_ARGS+=(--retry 2 --connect-timeout 15 --max-time 120 -o "${TMP_TAR}" "${DL_URL}")
 
-  if curl -fsSL --proto "${PROTO_FLAG}" "${TLS_ARGS[@]}" --retry 2 --connect-timeout 15 --max-time 120 -o "${TMP_TAR}" "${DL_URL}" >&2; then
-    ACTUAL_SHA256="$(sha256sum "${TMP_TAR}" | awk '{print tolower($1)}')"
-    if [[ "${ACTUAL_SHA256}" != "${APPSEC_COCKPIT_SHA256}" ]]; then
-      echo "error: appsec-cockpit SHA-256 verification failed: expected ${APPSEC_COCKPIT_SHA256}, got ${ACTUAL_SHA256}" >&2
-      exit 1
+  if curl "${CURL_ARGS[@]}" >&2; then
+    ACTUAL_SHA256="$(compute_sha256 "${TMP_TAR}")"
+    if [[ "${ACTUAL_SHA256}" != "${EXPECTED_TARBALL_SHA256}" ]]; then
+      fail_dl "error: appsec-cockpit SHA-256 verification failed: expected ${EXPECTED_TARBALL_SHA256}, got ${ACTUAL_SHA256}"
     fi
-    tar -xzf "${TMP_TAR}" -C "${TMP_DIR}"
+    if ! tar -xzf "${TMP_TAR}" -C "${TMP_DIR}"; then
+      fail_dl "error: failed to extract downloaded appsec-cockpit archive."
+    fi
     EXTRACTED=""
-    if [[ -f "${TMP_DIR}/appsec-cockpit" ]]; then
+    if [[ -f "${TMP_DIR}/appsec-cockpit" && ! -L "${TMP_DIR}/appsec-cockpit" ]]; then
       EXTRACTED="${TMP_DIR}/appsec-cockpit"
-    elif [[ -f "${TMP_DIR}/bin/appsec-cockpit" ]]; then
+    elif [[ -f "${TMP_DIR}/bin/appsec-cockpit" && ! -L "${TMP_DIR}/bin/appsec-cockpit" ]]; then
       EXTRACTED="${TMP_DIR}/bin/appsec-cockpit"
     fi
     if [[ -z "${EXTRACTED}" ]]; then
-      echo "error: downloaded archive did not contain appsec-cockpit binary." >&2
-      exit 1
+      fail_dl "error: downloaded archive did not contain regular appsec-cockpit binary."
     fi
     chmod 0755 "${EXTRACTED}"
+    if ! binary_matches_host "${EXTRACTED}"; then
+      fail_dl "error: downloaded appsec-cockpit binary is incompatible with ${OS_NAME}/${ARCH_NAME}."
+    fi
+    BIN_SHA256="$(compute_sha256 "${EXTRACTED}")"
+    printf '%s  appsec-cockpit\n' "${BIN_SHA256}" > "${TMP_DIR}/appsec-cockpit.sha256"
+    chmod 0644 "${TMP_DIR}/appsec-cockpit.sha256"
     mv -f "${EXTRACTED}" "${CACHE_BIN}"
-    rm -rf "${TMP_DIR}"
+    mv -f "${TMP_DIR}/appsec-cockpit.sha256" "${CACHE_SHA_FILE}"
     trap - EXIT
+    cleanup_dl
     exec "${CACHE_BIN}" "$@"
   fi
-  rm -rf "${TMP_DIR}"
   trap - EXIT
+  cleanup_dl
 fi
 
-# 5. Local Cargo offline release build fallback (for thin git checkouts).
+# 5. Local Cargo release build fallback (for thin git checkouts).
 CARGO_MANIFEST=""
+CARGO_DIR=""
 RELEASE_BIN=""
 if [[ -f "${PLUGIN_ROOT}/Cargo.toml" ]]; then
+  CARGO_DIR="${PLUGIN_ROOT}"
   CARGO_MANIFEST="${PLUGIN_ROOT}/Cargo.toml"
   RELEASE_BIN="${PLUGIN_ROOT}/target/release/appsec-cockpit"
 elif [[ -f "${PLUGIN_ROOT}/../../plugins/appsec-cockpit/Cargo.toml" ]]; then
-  CARGO_MANIFEST="${PLUGIN_ROOT}/../../plugins/appsec-cockpit/Cargo.toml"
-  RELEASE_BIN="${PLUGIN_ROOT}/../../plugins/appsec-cockpit/target/release/appsec-cockpit"
+  CARGO_DIR="${PLUGIN_ROOT}/../../plugins/appsec-cockpit"
+  CARGO_MANIFEST="${CARGO_DIR}/Cargo.toml"
+  RELEASE_BIN="${CARGO_DIR}/target/release/appsec-cockpit"
 fi
 
-if [[ -x "${RELEASE_BIN}" ]]; then
+NEEDS_BUILD=0
+if [[ -n "${CARGO_MANIFEST}" ]]; then
+  if [[ ! -x "${RELEASE_BIN}" ]]; then
+    NEEDS_BUILD=1
+  elif [[ -n "$(find "${CARGO_MANIFEST}" "${CARGO_DIR}/Cargo.lock" "${CARGO_DIR}/src" -type f -newer "${RELEASE_BIN}" 2>/dev/null | head -n 1)" ]]; then
+    NEEDS_BUILD=1
+  fi
+fi
+
+if [[ "${NEEDS_BUILD}" -eq 0 && -x "${RELEASE_BIN}" ]] && binary_matches_host "${RELEASE_BIN}"; then
   exec "${RELEASE_BIN}" "$@"
 fi
 
-if [[ -n "${CARGO_MANIFEST}" ]] && command -v cargo >/dev/null 2>&1; then
-  cargo build --manifest-path "${CARGO_MANIFEST}" --release --offline --locked >&2
-  if [[ -x "${RELEASE_BIN}" ]]; then
+if [[ -n "${CARGO_MANIFEST}" ]]; then
+  if CARGO_BIN="$(find_cargo_bin)"; then
+    CARGO_ARGS=(build --manifest-path "${CARGO_MANIFEST}" --release --locked)
+    if [[ "${IS_OFFLINE}" -eq 1 ]]; then
+      CARGO_ARGS+=(--offline)
+    fi
+    "${CARGO_BIN}" "${CARGO_ARGS[@]}" >&2
+    if [[ -x "${RELEASE_BIN}" ]]; then
+      exec "${RELEASE_BIN}" "$@"
+    fi
+  elif [[ -x "${RELEASE_BIN}" ]] && binary_matches_host "${RELEASE_BIN}"; then
     exec "${RELEASE_BIN}" "$@"
   fi
 fi
 
-echo "error: unable to locate or build appsec-cockpit v${VERSION} (INFRA_ENGINE_SHA256=${INFRA_ENGINE_SHA256}, APPSEC_COCKPIT_SHA256=${APPSEC_COCKPIT_SHA256})." >&2
+if [[ -z "${TARGET_TARBALL_SHA256}" && "${DL_URL}" != file://* ]]; then
+  echo "error: unable to locate or build appsec-cockpit v${VERSION} (${TARGET_TRIPLE}; no prebuilt Release tarball SHA-256 published for ${TARGET_TRIPLE} yet — set APPSEC_COCKPIT_BIN, install from source checkout with cargo, or provide a verified file:// bundle)." >&2
+else
+  echo "error: unable to locate or build appsec-cockpit v${VERSION} (${OS_NAME}/${ARCH_NAME}, INFRA_ENGINE_SHA256=${INFRA_ENGINE_SHA256}, APPSEC_COCKPIT_SHA256=${APPSEC_COCKPIT_SHA256})." >&2
+fi
 exit 1

@@ -1,48 +1,45 @@
 ---
 name: taint-sink-audit
-description: Trace untrusted inputs from sources through validation/sanitizers to dangerous sinks across polyglot codebases (SQLi/NoSQLi, command/shell injection, SSRF, XSS/SSTI, path traversal, unsafe deserialization, XXE, prototype pollution). Triggers on "taint", "SQLi", "XSS", "SSRF", "command injection", "deserialization", "path traversal", "sink audit".
+description: "Read-only polyglot source-to-sink taint dataflow audit tracing untrusted inputs to SQL/NoSQL, OS command/eval, SSRF, XSS/SSTI, path traversal/Zip-Slip, XXE, prototype pollution, and unsafe deserialization sinks. Use for deep injection/dataflow security audits. Don't use when fixing routine bugs or running broad ASVS compliance checks (owasp-asvs-wstg)."
+argument-hint: "[sink family, route, or target scope]"
+allowed-tools: Read, Grep, Glob, Write
 ---
 
 # Taint & Sink Audit
 
-Trace attacker-controlled sources to dangerous execution, query, filesystem, network, template, and deserialization sinks across Node/TS, Python, Go, Rust, Java, Ruby, and PHP in read-only mode.
+Trace attacker-controlled sources through sanitizers/guards to dangerous execution, query, filesystem, network, template, and deserialization sinks across polyglot codebases in strictly read-only mode.
 
-## Output Boundary (MANDATORY)
+## Custody & Evidence Rules (MANDATORY)
 
-- Write artifacts **only** inside external `$APPSEC_STATE_DIR` (e.g. `$APPSEC_STATE_DIR/projects/<id>/artifacts/`), prefixed `taint-sink-audit-`.
-- **Never** modify `<target>` or read raw `.env` / private keys / `credentials.json`.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `taint-sink-audit-<scope>.md` strictly under `<state_dir>/artifacts/`, and never edit `<target>` or read raw secret files.
 
 ## Procedure
 
-1. **Pull baseline scan signals**:
-   - Call `appsec_scan` (`project: "<repo-root>"`, optional `presets`) to collect AST/code-graph taint candidates and baseline findings in `$APPSEC_STATE_DIR`.
-   - Treat stale or `needs_reverify` suppressions as unverified against current code.
-2. **Locate dangerous sinks by stack**:
-   - **SQL/NoSQL**: string-concatenated/formatted SQL (`query`, `execute`, `raw`, `$queryRawUnsafe`, `DB::raw`, `f"SELECT ... {x}"`, `fmt.Sprintf`), unvalidated Mongo `$where`/`$regex`/operator injection.
-   - **OS/Code Execution**: `exec`, `execSync`, `spawn(..., {shell: true})`, `subprocess(..., shell=True)`, `os.system`, `eval`, `Function`, `vm.runInNewContext`, `Runtime.exec`, `proc_open`, `unserialize`/`pickle.loads`/`yaml.unsafe_load`/`ObjectInputStream`/`Marshal.load`.
-   - **SSRF**: outbound HTTP/fetch/webhook/URL-preview calls taking user-supplied URLs without scheme/host allowlist, DNS-rebinding protection, or redirect restrictions.
-   - **Filesystem / Archive**: `path.join`/`os.path.join`/zip extraction without canonical containment check against root (`..` traversal, symlink escape, Zip-Slip).
-   - **Templates / DOM / Parser**: `dangerouslySetInnerHTML`, `v-html`, `{!! !!}`, `|safe`, `|raw`, `template.HTML`, `innerHTML`, `Markup`, XXE-enabled XML parsers, `Object.assign`/deep-merge prototype pollution.
-3. **Trace backward from sink to source**:
-   - For each sink match, trace variables backward across callers (`file:line` hop-by-hop) to determine whether input originates from HTTP params/headers/body, cookies, file uploads, queue messages, DB-stored user content, or external APIs.
-4. **Evaluate sanitizers & bypassability**:
-   - Verify whether parameterization, escaping, or allowlisting is context-appropriate and enforced on *all* call paths (e.g., escaping HTML inside JS string context still allows XSS; URL prefix checks without scheme/IP normalization fail SSRF).
-   - Mark dead code or unreached helpers clearly; distinguish `confirmed` reachable taint flows from `unverified` partial paths.
-5. **Document & optionally verify/remediate**:
-   - Include CWE, rule/sink kind, source-to-sink trace, and safe remediation (zero raw secrets). Where persisted findings exist in `$APPSEC_STATE_DIR`, verify closure with `appsec_verify_fix` or generate sandbox-tested diffs with `appsec_remediate`.
+1. **Pull Baseline Scan Signals**:
+   - Call `appsec_status` and `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, optional `presets`) to collect AST/code-graph taint candidates; treat stale or `needs_reverify` suppressions as unverified.
+2. **Locate Dangerous Sinks by Stack**:
+   - Load [references/polyglot-sinks-sanitizers.md](references/polyglot-sinks-sanitizers.md) and search for SQL/NoSQL, OS command/argument injection, code eval/deserialization, SSRF/open redirect, filesystem/archive traversal, XSS/SSTI, XXE, and prototype pollution sinks.
+3. **Trace Backward from Sink to Source**:
+   - Follow dataflow backward across callers (`file:line` hop-by-hop) to confirm whether inputs originate from HTTP params/headers/body, cookies, file uploads, queue payloads, DB-stored user data, or external webhooks.
+4. **Evaluate Sanitizers & Production Reachability**:
+   - Verify whether parameterization, escaping, or allowlisting is context-appropriate and enforced on *all* call paths; distinguish `confirmed` production flows from `unverified` partial traces or non-reachable `test/fixture` code.
+5. **Optionally Verify Closure / Preview Remediation**:
+   - For persisted findings, optionally check closure via `appsec_verify_fix` (`project`, `finding_id` or `rule_id` + `file`) or preview sandboxed diffs via `appsec_remediate` (`verify: true`, `dsse: true`).
 
-## Output Template (`$APPSEC_STATE_DIR/artifacts/taint-sink-audit-<scope>.md`)
+## Output Template (`<state_dir>/artifacts/taint-sink-audit-<scope>.md`)
+
+Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/references/audit-standards.md):
 
 ```markdown
 # Taint & Sink Audit: <Scope>
 
 ## Findings
-### [<Severity>] <CWE-NNN>: <Title>
-- **Source**: `path/file:line` (`<input vector>`)
-- **Flow**: `hop1:line` -> `hop2:line` -> `sink:line`
-- **Sanitizer / Guard Analysis**: <Why missing or bypassable>
-- **Proof / Impact**: <Concrete payload & effect>
-- **Remediation**: <Safe API / parameterized or allowlisted fix>
+### [<ID>] [<Severity> | <Confidence>] <CWE-NNN> | <A03:2021 / ASVS5-V1> — <Title>
+- **Location**: `path/file:line` (`production` | `test/fixture`)
+- **CVSS / KEV / EPSS**: `CVSS <score|N/A>` | `KEV: <bool>` | `EPSS: <score|N/A>`
+- **Flow**: `source:line` -> `hop:line` -> `sink:line`
+- **Verified Code Quote**: `<exact observed sink/caller lines>`
+- **Sanitizer / Proof & Remediation**: <Why guard fails and exact parameterized/allowlisted fix>
 
 ## Cleared / Guarded Sinks
 - `file:line` — <Verified control>
@@ -50,4 +47,4 @@ Trace attacker-controlled sources to dangerous execution, query, filesystem, net
 
 ## Final Output
 
-Stop after saving the report under `$APPSEC_STATE_DIR`. Output a Context Summary and Next Steps (`variant-rule-author` to sweep variants, or `business-logic-race`).
+Stop after saving `<state_dir>/artifacts/taint-sink-audit-<scope>.md`. Output a concise Context Summary and Next Steps (`variant-rule-author` to sweep variants, or `business-logic-race`).

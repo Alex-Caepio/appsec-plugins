@@ -1,0 +1,944 @@
+//! Stdio JSON-RPC 2.0 transport with concurrent tool workers, cancellation,
+//! progress notifications, `roots/list` discovery, MCP Apps `resources/*`, and size caps.
+
+use super::handlers::{call_tool_for_transport, is_known_tool, tool_timeout_for};
+use super::schema::{SUPPORTED_PROTOCOL_VERSIONS, tools_list};
+use super::ui::{read_resource, resources_list};
+use crate::engine::{self, VERSION};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fs,
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMPACT_CONTENT_BYTES: usize = 16 * 1024;
+const MAX_CALL_TOOL_RESULT_BYTES: usize = 950 * 1024;
+const MAX_CONCURRENT_TOOL_CALLS: usize = 16;
+
+fn valid_jsonrpc_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+fn id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
+
+fn send_json_locked<W: Write>(writer: &Mutex<W>, value: &Value) -> Result<(), String> {
+    let line = serde_json::to_string(value).map_err(|e| format!("JSON encode failed: {e}"))?;
+    let mut outgoing = writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    outgoing
+        .write_all(line.as_bytes())
+        .and_then(|_| outgoing.write_all(b"\n"))
+        .and_then(|_| outgoing.flush())
+        .map_err(|e| format!("MCP stdout write failed: {e}"))
+}
+
+fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() }
+    })
+}
+
+fn rpc_error_with_data(id: Value, code: i64, message: impl Into<String>, data: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into(), "data": data }
+    })
+}
+
+fn err_result(msg: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": msg.into() }],
+        "isError": true
+    })
+}
+
+fn discard_until_newline<R: BufRead>(reader: &mut R) -> Result<(), String> {
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| format!("MCP stdin read failed: {e}"))?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        reader.consume(len);
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_file_uri_str(uri: &str, windows_style: bool) -> Option<String> {
+    let rest = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode(rest);
+    let bytes = decoded.as_bytes();
+    if windows_style
+        && bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        return Some(decoded[1..].to_string());
+    }
+    Some(decoded)
+}
+
+fn parse_file_uri(uri: &str) -> Option<PathBuf> {
+    let path_str = normalize_file_uri_str(uri, cfg!(windows))?;
+    let pb = PathBuf::from(path_str);
+    if pb.is_dir() && !engine::is_plugin_dir(&pb) {
+        Some(fs::canonicalize(&pb).unwrap_or(pb))
+    } else {
+        None
+    }
+}
+
+fn negotiate_protocol_version(requested: Option<&Value>) -> Result<&'static str, String> {
+    match requested {
+        None | Some(Value::Null) => Ok(SUPPORTED_PROTOCOL_VERSIONS[0]),
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            let trimmed = s.trim();
+            if let Some(&matched) = SUPPORTED_PROTOCOL_VERSIONS.iter().find(|&&v| v == trimmed) {
+                Ok(matched)
+            } else {
+                Ok(SUPPORTED_PROTOCOL_VERSIONS[0])
+            }
+        }
+        _ => Err("Invalid protocolVersion".to_string()),
+    }
+}
+
+fn check_list_params(params: &Value, method: &str) -> Option<String> {
+    let allowed_keys: BTreeSet<&str> = ["_meta", "cursor"].into_iter().collect();
+    if let Some(map) = params.as_object() {
+        if map.keys().any(|k| !allowed_keys.contains(k.as_str())) {
+            return Some(format!("Unexpected {method} parameter"));
+        }
+        if let Some(cursor) = map.get("cursor")
+            && !cursor.is_null()
+            && cursor.as_str().is_none_or(|s| !s.trim().is_empty())
+        {
+            return Some(format!("Unsupported cursor for `{method}`."));
+        }
+    }
+    None
+}
+
+fn truncate_utf8_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let keep = max_bytes.saturating_sub(suffix.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &text[..end];
+    format!("{prefix}{suffix}")
+}
+
+fn summarize_tool_payload(tool_name: &str, payload: &Value, note: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    let mut head = format!("[{tool_name}]");
+    if let Some(ok) = payload.get("ok").and_then(Value::as_bool) {
+        head.push_str(&format!(" ok={ok}"));
+    }
+    if let Some(blocked) = payload.get("blocked").and_then(Value::as_bool) {
+        head.push_str(&format!(" blocked={blocked}"));
+    }
+    if let Some(code) = payload.get("exit_code").and_then(Value::as_i64) {
+        head.push_str(&format!(" exit_code={code}"));
+    }
+    if let Some(extra) = note.filter(|s| !s.trim().is_empty()) {
+        head.push_str(&format!(" ({extra})"));
+    }
+    lines.push(head);
+
+    if let Some(proj) = payload.get("project").and_then(Value::as_str) {
+        lines.push(format!("project: {proj}"));
+    }
+    if let Some(sd) = payload.get("state_dir").and_then(Value::as_str) {
+        lines.push(format!("state_dir: {sd}"));
+    }
+
+    if payload.get("version").and_then(Value::as_str) == Some("2.1.0")
+        && let Some(runs) = payload.get("runs").and_then(Value::as_array)
+    {
+        let mut total_results = 0usize;
+        let mut samples = Vec::new();
+        for run in runs {
+            if let Some(results) = run.get("results").and_then(Value::as_array) {
+                total_results += results.len();
+                for res in results.iter().take(5usize.saturating_sub(samples.len())) {
+                    let rule = res
+                        .get("ruleId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let level = res
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .unwrap_or("warning");
+                    let uri = res
+                        .pointer("/locations/0/physicalLocation/artifactLocation/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-");
+                    let line = res
+                        .pointer("/locations/0/physicalLocation/region/startLine")
+                        .and_then(Value::as_u64);
+                    let loc = match line {
+                        Some(l) => format!("{uri}:{l}"),
+                        None => uri.to_string(),
+                    };
+                    samples.push(format!("  - [{level}] {rule} @ {loc}"));
+                }
+            }
+        }
+        lines.push(format!(
+            "sarif_runs: {}, total_results: {total_results}",
+            runs.len()
+        ));
+        lines.extend(samples);
+    }
+
+    if let Some(findings) = payload.get("findings").and_then(Value::as_array) {
+        let total = payload
+            .get("total_findings")
+            .or_else(|| payload.get("findings_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(findings.len() as u64);
+        let mut crit = 0usize;
+        let mut high = 0usize;
+        let mut med = 0usize;
+        let mut low = 0usize;
+        for f in findings {
+            match f
+                .get("severity")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("critical") => crit += 1,
+                Some("high") => high += 1,
+                Some("medium") => med += 1,
+                Some("low") => low += 1,
+                _ => {}
+            }
+        }
+        lines.push(format!(
+            "findings: total={total}, returned={}, sample_counts(critical={crit}, high={high}, medium={med}, low={low})",
+            findings.len()
+        ));
+        for f in findings.iter().take(5) {
+            let sev = f.get("severity").and_then(Value::as_str).unwrap_or("info");
+            let rule = f
+                .get("rule_id")
+                .or_else(|| f.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let file = f
+                .get("file")
+                .or_else(|| f.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let line = f
+                .get("line")
+                .or_else(|| f.get("start_line"))
+                .and_then(Value::as_u64);
+            let fid = f.get("id").and_then(Value::as_str).unwrap_or("-");
+            let loc = match line {
+                Some(l) => format!("{file}:{l}"),
+                None => file.to_string(),
+            };
+            lines.push(format!("  - [{sev}] {rule} @ {loc} (id={fid})"));
+        }
+    }
+
+    if let Some(receipts) = payload
+        .pointer("/secret_audit/receipts")
+        .and_then(Value::as_array)
+    {
+        lines.push(format!("secret_receipts: {}", receipts.len()));
+    }
+
+    if let Some(projects) = payload.get("projects").and_then(Value::as_array) {
+        let total = payload
+            .get("projects_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(projects.len() as u64);
+        lines.push(format!(
+            "portfolio_projects: total={total}, returned={}",
+            projects.len()
+        ));
+        for p in projects.iter().take(5) {
+            let name = p
+                .get("project")
+                .or_else(|| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let open = p
+                .get("open_findings")
+                .or_else(|| p.get("findings_count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            lines.push(format!("  - {name}: open={open}"));
+        }
+    }
+
+    if payload.get("truncated") == Some(&Value::Bool(true))
+        || payload.get("ui_page_available") == Some(&Value::Bool(true))
+    {
+        lines.push(
+            "note: Full results cached in session; use limit/offset/min_severity or the MCP App UI (`appsec_ui_findings_page`) to inspect remaining items."
+                .to_string(),
+        );
+    }
+
+    truncate_utf8_with_suffix(
+        &lines.join("\n"),
+        MAX_COMPACT_CONTENT_BYTES,
+        "\n... [summary truncated]",
+    )
+}
+
+fn build_tool_result(tool_name: &str, payload: Value, note: Option<String>) -> Value {
+    let compact = serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
+    let is_sarif = payload.get("version").and_then(Value::as_str) == Some("2.1.0")
+        && payload.get("runs").is_some();
+
+    let text = if compact.len() <= MAX_COMPACT_CONTENT_BYTES && !(is_sarif && note.is_some()) {
+        compact
+    } else {
+        summarize_tool_payload(tool_name, &payload, note.as_deref())
+    };
+
+    let mut result = json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": payload,
+        "isError": false
+    });
+
+    if serde_json::to_vec(&result).is_ok_and(|v| v.len() > MAX_CALL_TOOL_RESULT_BYTES) {
+        let summary =
+            summarize_tool_payload(tool_name, &result["structuredContent"], note.as_deref());
+        let budget = MAX_COMPACT_CONTENT_BYTES.min(8 * 1024);
+        let clipped = truncate_utf8_with_suffix(&summary, budget, "\n... [summary clipped]");
+        result["content"] = json!([{ "type": "text", "text": clipped }]);
+    }
+    result
+}
+
+struct CancelAllOnDrop<'a> {
+    active: &'a Mutex<HashMap<String, Arc<AtomicBool>>>,
+    armed: bool,
+}
+
+impl Drop for CancelAllOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for flag in guard.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Serve JSON-RPC 2.0 MCP messages line-by-line over stdio streams.
+pub fn serve<R: BufRead, W: Write + Send>(
+    default_root: Option<&Path>,
+    mut incoming: R,
+    outgoing: W,
+) -> Result<(), String> {
+    let writer = Mutex::new(outgoing);
+    let negotiated_root: RwLock<Option<PathBuf>> = RwLock::new(default_root.map(Path::to_path_buf));
+    let active_calls: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+
+    let mut initialized = false;
+    let mut client_supports_roots = false;
+    let mut next_server_req_id: u64 = 1;
+    let mut pending_roots_ids: HashSet<String> = HashSet::new();
+
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut cancel_guard = CancelAllOnDrop {
+            active: &active_calls,
+            armed: true,
+        };
+        loop {
+            let mut raw = Vec::new();
+            let read_bytes = Read::take(&mut incoming, MAX_RPC_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("MCP stdin read failed: {e}"))?;
+            if read_bytes == 0 {
+                cancel_guard.armed = false;
+                break;
+            }
+            if raw.len() > MAX_RPC_LINE_BYTES {
+                if !raw.ends_with(b"\n") {
+                    discard_until_newline(&mut incoming)?;
+                }
+                send_json_locked(
+                    &writer,
+                    &rpc_error(Value::Null, -32700, "Oversized JSON-RPC frame"),
+                )?;
+                continue;
+            }
+
+            let trimmed = match std::str::from_utf8(&raw) {
+                Ok(s) => s.trim(),
+                Err(_) => {
+                    send_json_locked(
+                        &writer,
+                        &rpc_error(Value::Null, -32700, "Invalid UTF-8 in JSON-RPC message"),
+                    )?;
+                    continue;
+                }
+            };
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let msg: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json_locked(
+                        &writer,
+                        &rpc_error(Value::Null, -32700, format!("Parse error: {e}")),
+                    )?;
+                    continue;
+                }
+            };
+            let Some(obj) = msg.as_object() else {
+                send_json_locked(
+                    &writer,
+                    &rpc_error(Value::Null, -32600, "Invalid JSON-RPC request"),
+                )?;
+                continue;
+            };
+
+            let id = obj.get("id").cloned();
+            let version_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+
+            // Handle client responses to server-initiated requests (such as `roots/list`).
+            if version_ok
+                && !obj.contains_key("method")
+                && (obj.contains_key("result") || obj.contains_key("error"))
+                && let Some(ref resp_id) = id
+                && valid_jsonrpc_id(resp_id)
+            {
+                let key = id_key(resp_id);
+                if pending_roots_ids.remove(&key)
+                    && let Some(roots) = msg.pointer("/result/roots").and_then(Value::as_array)
+                {
+                    for entry in roots {
+                        if let Some(uri) = entry.get("uri").and_then(Value::as_str)
+                            && let Some(parsed) = parse_file_uri(uri)
+                        {
+                            *negotiated_root
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let method = obj.get("method").and_then(Value::as_str);
+            if !version_ok || method.is_none() || id.as_ref().is_some_and(|v| !valid_jsonrpc_id(v))
+            {
+                send_json_locked(
+                    &writer,
+                    &rpc_error(
+                        id.filter(valid_jsonrpc_id).unwrap_or(Value::Null),
+                        -32600,
+                        "Invalid JSON-RPC request",
+                    ),
+                )?;
+                continue;
+            }
+            let method = method.unwrap_or_default();
+
+            // Notifications have no `id` and receive no response.
+            let Some(req_id) = id else {
+                match method {
+                    "notifications/initialized" => {
+                        if initialized && client_supports_roots {
+                            let srv_id = format!("appsec-roots-{next_server_req_id}");
+                            next_server_req_id += 1;
+                            pending_roots_ids.insert(id_key(&Value::String(srv_id.clone())));
+                            send_json_locked(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": srv_id,
+                                    "method": "roots/list",
+                                    "params": {}
+                                }),
+                            )?;
+                        }
+                    }
+                    "notifications/roots/list_changed" => {
+                        client_supports_roots = true;
+                        if initialized {
+                            let srv_id = format!("appsec-roots-{next_server_req_id}");
+                            next_server_req_id += 1;
+                            pending_roots_ids.insert(id_key(&Value::String(srv_id.clone())));
+                            send_json_locked(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": srv_id,
+                                    "method": "roots/list",
+                                    "params": {}
+                                }),
+                            )?;
+                        }
+                    }
+                    "notifications/cancelled" => {
+                        if let Some(cancel_id) = msg.pointer("/params/requestId") {
+                            let key = id_key(cancel_id);
+                            let guard = active_calls
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(flag) = guard.get(&key) {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            };
+
+            let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+            if !params.is_object() {
+                send_json_locked(
+                    &writer,
+                    &rpc_error(req_id, -32602, "Params must be a JSON object"),
+                )?;
+                continue;
+            }
+
+            match method {
+                "initialize" => {
+                    let proto = match negotiate_protocol_version(params.get("protocolVersion")) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            send_json_locked(&writer, &rpc_error(req_id, -32602, msg))?;
+                            continue;
+                        }
+                    };
+                    if params.pointer("/capabilities/roots").is_some() {
+                        client_supports_roots = true;
+                    }
+                    if let Some(root_uri) = params
+                        .pointer("/rootUri")
+                        .or_else(|| params.pointer("/workspaceFolders/0/uri"))
+                        .or_else(|| params.pointer("/roots/0/uri"))
+                        .and_then(Value::as_str)
+                        && let Some(parsed) = parse_file_uri(root_uri)
+                    {
+                        *negotiated_root
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+                    }
+                    initialized = true;
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": proto,
+                            "capabilities": {
+                                "tools": {},
+                                "resources": {}
+                            },
+                            "serverInfo": {
+                                "name": "appsec-cockpit",
+                                "version": VERSION
+                            },
+                            "instructions": format!(
+                                "AppSec Cockpit MCP server (15 model-visible tools + appsec_ui_findings_page UI helper + ui://appsec-cockpit/cockpit.html MCP App; roots_aware={client_supports_roots}). Always pass explicit `project` path to target repository; all AppSec databases, DSSE keys, and Cockpit logs remain strictly external to target repositories."
+                            )
+                        }
+                    });
+                    send_json_locked(&writer, &resp)?;
+                }
+                "ping" => {
+                    send_json_locked(
+                        &writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+                    )?;
+                }
+                "tools/list" | "tools/call" | "resources/list" | "resources/read"
+                    if !initialized =>
+                {
+                    send_json_locked(
+                        &writer,
+                        &rpc_error(
+                            req_id,
+                            -32002,
+                            "Server not initialized; send `initialize` first.",
+                        ),
+                    )?;
+                }
+                "tools/list" => {
+                    let resp = if let Some(err) = check_list_params(&params, "tools/list") {
+                        rpc_error(req_id, -32602, err)
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "tools": tools_list() }
+                        })
+                    };
+                    send_json_locked(&writer, &resp)?;
+                }
+                "resources/list" => {
+                    let resp = if let Some(err) = check_list_params(&params, "resources/list") {
+                        rpc_error(req_id, -32602, err)
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "resources": resources_list() }
+                        })
+                    };
+                    send_json_locked(&writer, &resp)?;
+                }
+                "resources/read" => {
+                    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                        send_json_locked(
+                            &writer,
+                            &rpc_error(req_id, -32602, "Missing resource `uri`"),
+                        )?;
+                        continue;
+                    };
+                    let resp = match read_resource(uri) {
+                        Ok(res) => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": res
+                        }),
+                        Err(msg) => rpc_error_with_data(req_id, -32002, msg, json!({ "uri": uri })),
+                    };
+                    send_json_locked(&writer, &resp)?;
+                }
+                "tools/call" => {
+                    let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                        send_json_locked(
+                            &writer,
+                            &rpc_error(req_id, -32602, "Missing tool `name`"),
+                        )?;
+                        continue;
+                    };
+                    if !is_known_tool(tool_name) {
+                        send_json_locked(
+                            &writer,
+                            &rpc_error(req_id, -32602, format!("Unknown MCP tool `{tool_name}`.")),
+                        )?;
+                        continue;
+                    }
+                    let args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    if !args.is_object() {
+                        send_json_locked(
+                            &writer,
+                            &rpc_error(req_id, -32602, "Tool `arguments` must be a JSON object."),
+                        )?;
+                        continue;
+                    }
+
+                    let req_key = id_key(&req_id);
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut guard = active_calls
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.len() >= MAX_CONCURRENT_TOOL_CALLS {
+                            send_json_locked(
+                                &writer,
+                                &rpc_error(req_id, -32000, "Too many concurrent tool calls"),
+                            )?;
+                            continue;
+                        }
+                        if guard.contains_key(&req_key) {
+                            send_json_locked(
+                                &writer,
+                                &rpc_error(req_id, -32600, "Duplicate in-flight request ID"),
+                            )?;
+                            continue;
+                        }
+                        guard.insert(req_key.clone(), Arc::clone(&cancel_flag));
+                    }
+
+                    let progress_token = params
+                        .pointer("/_meta/progressToken")
+                        .filter(|v| v.is_string() || v.is_number())
+                        .cloned();
+                    let root_snapshot = negotiated_root
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let timeout = tool_timeout_for(&args);
+                    let tool_name_owned = tool_name.to_string();
+                    let writer_ref = &writer;
+                    let active_ref = &active_calls;
+
+                    scope.spawn(move || {
+                        if let Some(ref token) = progress_token {
+                            let _ = send_json_locked(
+                                writer_ref,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/progress",
+                                    "params": {
+                                        "progressToken": token,
+                                        "progress": 0,
+                                        "total": 100,
+                                        "message": format!("Running {tool_name_owned}")
+                                    }
+                                }),
+                            );
+                        }
+
+                        let outcome = call_tool_for_transport(
+                            &tool_name_owned,
+                            &args,
+                            root_snapshot.as_deref(),
+                            timeout,
+                            Some(&cancel_flag),
+                        );
+
+                        {
+                            let mut guard = active_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.remove(&req_key);
+                        }
+
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+
+                        let tool_result = match outcome {
+                            Ok(exec) => {
+                                build_tool_result(&tool_name_owned, exec.payload, exec.summary_note)
+                            }
+                            Err(msg) => err_result(msg),
+                        };
+
+                        if let Some(ref token) = progress_token {
+                            let _ = send_json_locked(
+                                writer_ref,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/progress",
+                                    "params": {
+                                        "progressToken": token,
+                                        "progress": 100,
+                                        "total": 100,
+                                        "message": format!("Completed {tool_name_owned}")
+                                    }
+                                }),
+                            );
+                        }
+
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": tool_result
+                        });
+                        let _ = send_json_locked(writer_ref, &resp);
+                    });
+                }
+                other => {
+                    send_json_locked(
+                        &writer,
+                        &rpc_error(req_id, -32601, format!("Method not found: {other}")),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn serve_stdio(default_root: Option<&Path>) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    serve(
+        default_root,
+        BufReader::new(stdin.lock()),
+        BufWriter::new(stdout),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    #[test]
+    fn enforces_initialize_returns_32602_on_unknown_tool_and_recovers_from_oversized_frames() {
+        let mut input = String::new();
+        // 1. tools/list before initialize -> -32002
+        input.push_str(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string());
+        input.push('\n');
+        // 2. initialize with unsupported version negotiates cleanly
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}).to_string(),
+        );
+        input.push('\n');
+        // 3. >8 MiB frame does not terminate server loop
+        input.push_str(&"x".repeat(MAX_RPC_LINE_BYTES + 128));
+        input.push('\n');
+        // 4. unknown tool -> -32602
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"appsec_does_not_exist"}}).to_string(),
+        );
+        input.push('\n');
+        // 5. resources/list & resources/read ui:// & missing resource (-32002)
+        input.push_str(&json!({"jsonrpc":"2.0","id":4,"method":"resources/list"}).to_string());
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"ui://appsec-cockpit/cockpit.html"}}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"ui://missing"}}).to_string(),
+        );
+        input.push('\n');
+        // 6. null id rejected with -32600; unknown cursor rejected with -32602
+        input.push_str(&json!({"jsonrpc":"2.0","id":null,"method":"ping"}).to_string());
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"cursor":"bad"}})
+                .to_string(),
+        );
+        input.push('\n');
+
+        let mut out = Vec::new();
+        serve(None, Cursor::new(input.into_bytes()), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let resps: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 9);
+        assert_eq!(resps[0]["error"]["code"], -32002);
+        assert_eq!(resps[1]["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(resps[1]["result"]["capabilities"]["resources"], json!({}));
+        assert_eq!(resps[2]["error"]["code"], -32700);
+        assert_eq!(resps[3]["error"]["code"], -32602);
+        assert_eq!(
+            resps[4]["result"]["resources"][0]["uri"],
+            "ui://appsec-cockpit/cockpit.html"
+        );
+        assert_eq!(
+            resps[5]["result"]["contents"][0]["mimeType"],
+            "text/html;profile=mcp-app"
+        );
+        assert_eq!(resps[6]["error"]["code"], -32002);
+        assert_eq!(resps[7]["error"]["code"], -32600);
+        assert_eq!(resps[8]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn roots_list_requested_after_initialized_and_windows_file_uri_normalized() {
+        assert_eq!(
+            normalize_file_uri_str("file:///C:/Users/dev/my%20repo", true).as_deref(),
+            Some("C:/Users/dev/my repo")
+        );
+        assert_eq!(
+            normalize_file_uri_str("file:///tmp/my%20repo", false).as_deref(),
+            Some("/tmp/my repo")
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo_uri = format!("file://{}", repo.display());
+
+        let mut input = String::new();
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"roots":{"listChanged":true}}}}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string());
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":"appsec-roots-1","result":{"roots":[{"uri":repo_uri}]}})
+                .to_string(),
+        );
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"appsec_status","arguments":{}}}).to_string(),
+        );
+        input.push('\n');
+
+        let mut out = Vec::new();
+        serve(None, Cursor::new(input.into_bytes()), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let resps: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        assert_eq!(resps[0]["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(resps[1]["method"], "roots/list");
+        assert_eq!(resps[1]["id"], "appsec-roots-1");
+        let expected_proj = fs::canonicalize(&repo).unwrap();
+        assert_eq!(
+            resps[2]["result"]["structuredContent"]["project"],
+            json!(expected_proj)
+        );
+    }
+}
