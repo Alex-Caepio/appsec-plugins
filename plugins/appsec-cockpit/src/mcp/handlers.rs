@@ -937,7 +937,6 @@ fn handle_scan(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("scan");
     cli.push_path("--project", &project);
@@ -958,6 +957,7 @@ fn handle_scan(
     cli.push_safe_str(args, "standard", "--standard")?;
     cli.push_safe_str(args, "format", "--format")?;
 
+    let engine = engine::ensure_engine(true)?;
     let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
     if opt_str(args, "format") == Some("sarif") {
         let (capped, trimmed) = cap_sarif_budget(val);
@@ -993,13 +993,13 @@ fn handle_domain_audit(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("domain-audit");
     cli.push_path("--project", &project);
     cli.push_path("--state-dir", &state_dir);
     cli.push_safe_str(args, "mode", "--mode")?;
 
+    let engine = engine::ensure_engine(true)?;
     let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
     Ok(enforce_payload_budget(enriched))
@@ -1015,7 +1015,6 @@ fn handle_redteam(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("redteam");
     cli.push_path("--project", &project);
@@ -1031,6 +1030,7 @@ fn handle_redteam(
         cli.push_raw("--timeout");
         cli.push_raw(t.to_string());
     }
+    let engine = engine::ensure_engine(true)?;
     let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
     Ok(enforce_payload_budget(enriched))
@@ -1056,7 +1056,6 @@ fn handle_crosswalk(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("crosswalk");
     cli.push_path("--project", &project);
@@ -1068,6 +1067,7 @@ fn handle_crosswalk(
     cli.push_safe_str(args, "framework", "--framework")?;
     cli.push_safe_str(args, "format", "--format")?;
 
+    let engine = engine::ensure_engine(true)?;
     let (exit_code, stdout, stderr) =
         engine::run_infra_appsec_with_control(&engine, &cli.0, timeout, cancelled)?;
     if exit_code != 0 {
@@ -1102,7 +1102,6 @@ fn handle_sarif(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("sarif");
     cli.push_path("--project", &project);
@@ -1129,6 +1128,7 @@ fn handle_sarif(
         cli.push_path("--out", p);
     }
 
+    let engine = engine::ensure_engine(true)?;
     let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
     if let Some(p) = out_file {
         Ok(ToolExecution {
@@ -1216,24 +1216,53 @@ fn handle_verify_fix(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let finding_id = opt_str(args, "finding_id")
         .map(|s| reject_flag_injection("finding_id", s))
         .transpose()?;
-    let (rule_id, file) = match (opt_str(args, "rule_id"), opt_str(args, "file")) {
-        (Some(r), Some(f)) => (
+    let explicit_pair = match (opt_str(args, "rule_id"), opt_str(args, "file")) {
+        (Some(r), Some(f)) => Some((
             reject_flag_injection("rule_id", r)?,
             reject_flag_injection("file", f)?,
-        ),
+        )),
         (None, None) => {
-            let fid = finding_id.as_deref().ok_or_else(|| {
-                "Provide `rule_id` and `file`, or `finding_id` to look them up.".to_string()
-            })?;
-            lookup_rule_and_file_from_scan(&engine, &project, &state_dir, fid, timeout, cancelled)?
+            if finding_id.is_none() {
+                return Err(
+                    "Provide `rule_id` and `file`, or `finding_id` to look them up.".to_string(),
+                );
+            }
+            None
         }
         _ => {
             return Err("Both `rule_id` and `file` are required together.".to_string());
+        }
+    };
+
+    let mut suffix_cli = CliArgs::new("verify-fix");
+    suffix_cli.push_safe_str(args, "target", "--target")?;
+    suffix_cli.push_safe_str(args, "commit", "--commit")?;
+    if let Some(t) = args.get("timeout").and_then(Value::as_u64) {
+        suffix_cli.push_raw("--timeout");
+        suffix_cli.push_raw(t.to_string());
+    }
+
+    let mut resolved_engine: Option<ResolvedEngine> = None;
+    let (rule_id, file) = match explicit_pair {
+        Some(pair) => pair,
+        None => {
+            let fid = finding_id
+                .as_deref()
+                .ok_or_else(|| "Missing `finding_id`.".to_string())?;
+            if let Some(hit) = lookup_rule_and_file_from_cache(&state_dir, fid) {
+                hit
+            } else {
+                let eng = engine::ensure_engine(true)?;
+                let hit = lookup_rule_and_file_from_scan(
+                    &eng, &project, &state_dir, fid, timeout, cancelled,
+                )?;
+                resolved_engine = Some(eng);
+                hit
+            }
         }
     };
 
@@ -1248,13 +1277,12 @@ fn handle_verify_fix(
         cli.push_raw("--finding-id");
         cli.push_raw(fid);
     }
-    cli.push_safe_str(args, "target", "--target")?;
-    cli.push_safe_str(args, "commit", "--commit")?;
-    if let Some(t) = args.get("timeout").and_then(Value::as_u64) {
-        cli.push_raw("--timeout");
-        cli.push_raw(t.to_string());
-    }
+    cli.0.extend(suffix_cli.0.into_iter().skip(1));
 
+    let engine = match resolved_engine {
+        Some(eng) => eng,
+        None => engine::ensure_engine(true)?,
+    };
     let (code, val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
     Ok(enforce_payload_budget(enriched))
@@ -1273,7 +1301,6 @@ fn handle_remediate(
         opt_str(args, "finding_id").ok_or_else(|| "Missing `finding_id`.".to_string())?;
     let finding_id = reject_flag_injection("finding_id", raw_finding)?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("remediate");
     cli.push_path("--project", &project);
@@ -1290,6 +1317,7 @@ fn handle_remediate(
         cli.push_path("--out", p);
     }
 
+    let engine = engine::ensure_engine(true)?;
     let (code, val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
     if let Some(p) = out_file {
         Ok(enforce_payload_budget(json!({
@@ -1316,7 +1344,6 @@ fn handle_gate(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("gate");
     cli.push_path("--project", &project);
@@ -1349,6 +1376,7 @@ fn handle_gate(
     cli.push_safe_str(args, "standard", "--standard")?;
     cli.push_safe_str(args, "format", "--format")?;
 
+    let engine = engine::ensure_engine(true)?;
     let (code, mut val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
     if opt_str(args, "format") == Some("sarif") {
         let (capped, trimmed) = cap_sarif_budget(val);
@@ -1423,7 +1451,6 @@ fn handle_portfolio(
         }));
     }
 
-    let engine = engine::ensure_engine(true)?;
     let mut cli = CliArgs::new("portfolio");
     cli.push_path("--state-dir", &state_dir);
     for proj in &projects {
@@ -1438,6 +1465,7 @@ fn handle_portfolio(
     cli.push_bool_flag(args, "scan", "--scan");
     cli.push_safe_str(args, "format", "--format")?;
 
+    let engine = engine::ensure_engine(true)?;
     let (exit_code, stdout, stderr) =
         engine::run_infra_appsec_with_control(&engine, &cli.0, timeout, cancelled)?;
     if exit_code != 0 {
@@ -1478,7 +1506,6 @@ fn handle_sync_threat_intel(
         .transpose()?;
     let state_dir =
         engine::resolve_threat_intel_state_dir(project.as_deref(), opt_str(args, "state_dir"))?;
-    let engine = engine::ensure_engine(true)?;
 
     let mut cli = CliArgs::new("sync-threat-intel");
     cli.push_path("--state-dir", &state_dir);
@@ -1493,6 +1520,7 @@ fn handle_sync_threat_intel(
     }
     cli.push_bool_flag(args, "dry_run", "--dry-run");
 
+    let engine = engine::ensure_engine(true)?;
     let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
     Ok(attach_state_metadata(
         val,

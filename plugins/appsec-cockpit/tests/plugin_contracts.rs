@@ -66,6 +66,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn real_infra_engine_tarball() -> Option<PathBuf> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return None;
+    }
     let p = repo_root().join("dist/infra-engine-v0.1.1-linux-x86_64.tar.gz");
     p.is_file().then_some(p)
 }
@@ -255,12 +258,23 @@ fn engine_locator_priority_path_filter_offline_and_sha256_verification() {
         .env_remove("APPSEC_PLUGIN_ROOT")
         .output()
         .unwrap();
-    assert!(!mismatch.status.success(), "must reject bad sha256");
-    let mis_err = String::from_utf8_lossy(&mismatch.stderr);
     assert!(
-        mis_err.contains("SHA-256 verification failed"),
-        "expected SHA-256 failure, got: {mis_err}"
+        !mismatch.status.success(),
+        "must reject unverified or unpublished archive"
     );
+    let mis_err = String::from_utf8_lossy(&mismatch.stderr);
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert!(
+            mis_err.contains("SHA-256 verification failed"),
+            "expected SHA-256 failure, got: {mis_err}"
+        );
+    } else {
+        assert!(
+            mis_err.contains("not published yet")
+                || mis_err.contains("SHA-256 verification failed"),
+            "expected unpublished-checksum or SHA-256 failure, got: {mis_err}"
+        );
+    }
     assert!(
         !xdg_data
             .join("appsec-cockpit/v0.1.1/bin/infra-engine")
@@ -1395,7 +1409,7 @@ fn launcher_script_resolves_bundled_cached_and_verified_release_downloads() {
     );
 
     let cockpit_tar = repo_root().join("dist/appsec-cockpit-v0.1.1-linux-x86_64.tar.gz");
-    if cockpit_tar.is_file() {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) && cockpit_tar.is_file() {
         let good_url = format!("file://{}", cockpit_tar.display());
         let ok = output_retrying_busy(
             Command::new(&iso_launcher)
