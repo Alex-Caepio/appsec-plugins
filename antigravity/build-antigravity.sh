@@ -20,7 +20,7 @@ import zipfile
 
 PLUGIN_NAME = "appsec-cockpit"
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
-SKIP_NAMES = {".DS_Store", "__pycache__"}
+SKIP_NAMES = {".DS_Store", "__pycache__", ".gitignore"}
 
 KNOWN_TARBALL_SHA256 = {
     "appsec-cockpit-v0.1.1-linux-x86_64.tar.gz": "775de0f3025b9b43d8e92bbea342bc61b51a5c6149746b2b0481178b33a199e7",
@@ -229,7 +229,8 @@ def check_binary_capability(
         tmp_bin = pathlib.Path(tmpdir) / bin_name
         tmp_bin.write_bytes(data)
         os.chmod(tmp_bin, 0o755)
-        if bin_name == "appsec-cockpit":
+        stem = bin_name[:-4] if bin_name.endswith(".exe") else bin_name
+        if stem == "appsec-cockpit":
             proc = subprocess.run(
                 [str(tmp_bin), "--version"],
                 capture_output=True,
@@ -242,7 +243,7 @@ def check_binary_capability(
                     f"Packaged appsec-cockpit failed `--version` check for v{expected_version} "
                     f"(exit {proc.returncode}): {combined.strip()}"
                 )
-        elif bin_name == "infra-engine":
+        elif stem == "infra-engine":
             proc = subprocess.run(
                 [str(tmp_bin), "--help"],
                 capture_output=True,
@@ -452,6 +453,7 @@ def collect_plugin_entries(
     name: str,
     version: str,
     args,
+    search_dist_dir: pathlib.Path | None = None,
 ):
     src_dir = repo_root / "antigravity" / name
     if not src_dir.is_dir():
@@ -471,31 +473,49 @@ def collect_plugin_entries(
         is_exec = rel.startswith("scripts/") or os.access(path, os.X_OK)
         entries.append((rel, path.read_bytes(), is_exec))
 
-    dist_dir = repo_root / "dist"
-    dist_sums = load_sha256sums(dist_dir / "SHA256SUMS.txt")
+    search_dirs: list[pathlib.Path] = []
+    if search_dist_dir is not None:
+        search_dirs.append(search_dist_dir)
+    default_dist = repo_root / "dist"
+    if default_dist not in search_dirs:
+        search_dirs.append(default_dist)
+
+    dist_sums: dict[str, str] = {}
+    for d in reversed(search_dirs):
+        dist_sums.update(load_sha256sums(d / "SHA256SUMS.txt"))
+
     data_home = pathlib.Path(os.environ.get("XDG_DATA_HOME") or (pathlib.Path.home() / ".local" / "share"))
     cached_bin_dir = data_home / "appsec-cockpit" / f"v{version}" / "bin"
     run_exec_check = (not args.skip_exec_check) and (args.target == detect_host_target())
 
-    cockpit_tars = []
-    engine_tars = []
-    if dist_dir.is_dir():
-        cockpit_tars = sorted(dist_dir.glob(f"appsec-cockpit-*-{args.target}.tar.gz"))
-        engine_tars = sorted(dist_dir.glob(f"infra-engine-*-{args.target}.tar.gz"))
+    cockpit_tars: list[pathlib.Path] = []
+    engine_tars: list[pathlib.Path] = []
+    cockpit_tar_name = f"appsec-cockpit-v{version}-{args.target}.tar.gz"
+    engine_tar_name = f"infra-engine-v{version}-{args.target}.tar.gz"
+    for d in search_dirs:
+        if d.is_dir():
+            cand_c = d / cockpit_tar_name
+            if cand_c.is_file() and cand_c not in cockpit_tars:
+                cockpit_tars.append(cand_c)
+            cand_e = d / engine_tar_name
+            if cand_e.is_file() and cand_e not in engine_tars:
+                engine_tars.append(cand_e)
 
-    target_release_bin = repo_root / "plugins" / "appsec-cockpit" / "target" / "release" / "appsec-cockpit"
+    exe_suffix = ".exe" if args.target.startswith("windows-") else ""
+    target_release_bin = repo_root / "plugins" / "appsec-cockpit" / "target" / "release" / f"appsec-cockpit{exe_suffix}"
     can_build_host = (not args.no_build) and (args.target == detect_host_target())
     prefer_rebuild = can_build_host and binary_is_stale_against_sources(repo_root, target_release_bin)
 
+    cockpit_bin_name = f"appsec-cockpit{exe_suffix}"
     cockpit_bytes, cockpit_src, cockpit_sha = resolve_binary_bytes(
-        "appsec-cockpit",
+        cockpit_bin_name,
         args.appsec_cockpit_bin,
         "APPSEC_COCKPIT_BIN",
         [
             target_release_bin,
-            repo_root / "plugins" / "appsec-cockpit" / "bin" / "appsec-cockpit",
-            src_dir / "bin" / "appsec-cockpit",
-            cached_bin_dir / "appsec-cockpit",
+            repo_root / "plugins" / "appsec-cockpit" / "bin" / cockpit_bin_name,
+            src_dir / "bin" / cockpit_bin_name,
+            cached_bin_dir / cockpit_bin_name,
         ],
         cockpit_tars,
         dist_sums,
@@ -506,21 +526,22 @@ def collect_plugin_entries(
         cargo_fallback_fn=(lambda: try_cargo_build_cockpit(repo_root)) if can_build_host else None,
         prefer_cargo_rebuild=prefer_rebuild,
     )
-    entries.append(("bin/appsec-cockpit", cockpit_bytes, True))
+    entries.append((f"bin/{cockpit_bin_name}", cockpit_bytes, True))
 
+    engine_bin_name = f"infra-engine{exe_suffix}"
     engine_fallback_fn = (
         (lambda: ensure_engine_via_cockpit(cockpit_bytes, cached_bin_dir))
         if can_build_host
         else None
     )
     engine_bytes, engine_src, engine_sha = resolve_binary_bytes(
-        "infra-engine",
+        engine_bin_name,
         args.infra_engine_bin,
         "APPSEC_INFRA_ENGINE",
         [
-            repo_root / "plugins" / "appsec-cockpit" / "bin" / "infra-engine",
-            src_dir / "bin" / "infra-engine",
-            cached_bin_dir / "infra-engine",
+            repo_root / "plugins" / "appsec-cockpit" / "bin" / engine_bin_name,
+            src_dir / "bin" / engine_bin_name,
+            cached_bin_dir / engine_bin_name,
         ],
         engine_tars,
         dist_sums,
@@ -530,11 +551,13 @@ def collect_plugin_entries(
         version,
         cargo_fallback_fn=engine_fallback_fn,
     )
-    entries.append(("bin/infra-engine", engine_bytes, True))
+    entries.append((f"bin/{engine_bin_name}", engine_bytes, True))
+    bin_sums = f"{cockpit_sha}  {cockpit_bin_name}\n{engine_sha}  {engine_bin_name}\n".encode("utf-8")
+    entries.append(("bin/SHA256SUMS.txt", bin_sums, False))
 
     entries.sort(key=lambda item: item[0])
-    print(f"Bundled {name}: bin/appsec-cockpit <- {cockpit_src} (sha256={cockpit_sha})")
-    print(f"Bundled {name}: bin/infra-engine <- {engine_src} (sha256={engine_sha})")
+    print(f"Bundled {name}: bin/{cockpit_bin_name} <- {cockpit_src} (sha256={cockpit_sha})")
+    print(f"Bundled {name}: bin/{engine_bin_name} <- {engine_src} (sha256={engine_sha})")
     return entries
 
 
@@ -618,7 +641,7 @@ def main():
 
     for name in selected:
         version, market_entry = validate_antigravity_manifests(repo_root, name)
-        entries = collect_plugin_entries(repo_root, name, version, args)
+        entries = collect_plugin_entries(repo_root, name, version, args, dist_dir)
         if install_dir is not None:
             install_plugin(install_dir, name, entries)
         if dist_dir is not None:

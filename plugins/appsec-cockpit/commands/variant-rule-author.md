@@ -4,7 +4,7 @@ description: Author read-only custom Semgrep/AST variant rules and positive/nega
 argument-hint: "[rule-id, CWE, or root-cause finding]"
 ---
 
-Execute the read-only `variant-rule-author` skill/subagent ([SKILL.md](../skills/variant-rule-author/SKILL.md)) for `$ARGUMENTS`.
+Execute the read-only `variant-rule-author` skill/subagent ([SKILL.md](../skills/variant-rule-author/SKILL.md), relative to plugin root) for `$ARGUMENTS`.
 
-- Call `appsec_status` (`project: "<repo-root>"`) for `state_dir` and `appsec_scan` (`standard: "asvs_v5"`); store rules (`variant-rule-<id>.yaml`), fixtures (`variant-rule-<id>-test.<ext>`), and report (`variant-rule-author-<id>.md`) solely under `<state_dir>/artifacts/`.
+- Call `appsec_status` (`project: "<repo-root>"`; if `!engine_ready`, call `appsec_ensure_engine` `check_only: false`) for `state_dir` and `appsec_scan` (`standard: "asvs_v5"`); store rules (`variant-rule-<id>.yaml`), fixtures (`variant-rule-<id>-test.<ext>`), and report (`variant-rule-author-<id>.md`) solely under `<state_dir>/artifacts/`.
 - Output Context Summary + Next Steps.

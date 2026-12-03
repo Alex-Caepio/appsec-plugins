@@ -23,23 +23,52 @@ EXPECTED_ANTIGRAVITY_PLUGIN_KEYS = {
     "disabled",
 }
 
-EXPECTED_MCP_TOOLS = [
-    "appsec_status",
-    "appsec_ensure_engine",
-    "appsec_scan",
-    "appsec_domain_audit",
-    "appsec_redteam",
-    "appsec_crosswalk",
-    "appsec_sarif",
-    "appsec_verify_fix",
-    "appsec_remediate",
-    "appsec_gate",
-    "appsec_portfolio",
-    "appsec_sync_threat_intel",
-    "appsec_ci_init",
-    "appsec_cockpit_url",
-    "appsec_cockpit_stop",
-]
+def parse_schema_mcp_tools(repo_root: pathlib.Path) -> tuple[list[str], str]:
+    schema_path = repo_root / "plugins" / "appsec-cockpit" / "src" / "mcp" / "schema.rs"
+    text = schema_path.read_text(encoding="utf-8")
+    ui_match = re.search(r'pub\s+const\s+UI_PAGE_TOOL_NAME:\s*&str\s*=\s*"([^"]+)"', text)
+    if not ui_match:
+        raise AssertionError("Unable to parse UI_PAGE_TOOL_NAME from schema.rs")
+    tools_block_match = re.search(
+        r"pub\s+fn\s+tools_list\(\)\s*->\s*Vec<Value>\s*\{(.*?)\n\}",
+        text,
+        re.DOTALL,
+    )
+    if not tools_block_match:
+        raise AssertionError("Unable to parse tools_list() block from schema.rs")
+    model_tools = re.findall(r'name:\s*"(appsec_[a-z0-9_]+)"', tools_block_match.group(1))
+    if len(model_tools) != 15 or len(set(model_tools)) != 15:
+        raise AssertionError(
+            f"Expected 15 unique model MCP tools in schema.rs, found {len(model_tools)}: {model_tools}"
+        )
+    if "name: UI_PAGE_TOOL_NAME" not in tools_block_match.group(1):
+        raise AssertionError("schema.rs tools_list() missing UI_PAGE_TOOL_NAME entry")
+    return model_tools, ui_match.group(1)
+
+
+def split_matcher_tokens(matcher: str, rel: str) -> set[str]:
+    if not (matcher.startswith("^(") and matcher.endswith(")$")):
+        raise AssertionError(f"{rel} matcher must be anchored as `^(...)$`: {matcher!r}")
+    inner = matcher[2:-2]
+    tokens = {tok.strip() for tok in inner.split("|") if tok.strip()}
+    if not tokens:
+        raise AssertionError(f"{rel} matcher has no tool tokens: {matcher!r}")
+    return tokens
+
+
+def validate_handler_entry(rel: str, handler: dict) -> str:
+    htype = handler.get("type", "command")
+    if htype != "command":
+        raise AssertionError(f"{rel} unsupported hook handler type: {htype!r}")
+    if "timeout" in handler:
+        timeout = handler["timeout"]
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise AssertionError(f"{rel} invalid hook timeout: {timeout!r}")
+    cmd = handler.get("command", "")
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise AssertionError(f"{rel} hook handler missing command")
+    return cmd
+
 
 NO_OP_HOOK_SUBCOMMANDS = {
     "pre-subagent",
@@ -117,56 +146,59 @@ def assert_no_noop_hooks(rel: str, commands: list[str]) -> None:
 
 
 def validate_claude_hooks(data: dict) -> None:
+    rel = "plugins/appsec-cockpit/hooks/hooks.json"
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
-        raise AssertionError("plugins/appsec-cockpit/hooks/hooks.json missing top-level `hooks`")
+        raise AssertionError(f"{rel} missing top-level `hooks`")
     for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
         if not isinstance(hooks.get(event), list) or not hooks[event]:
             raise AssertionError(f"hooks.json missing `{event}` entries")
 
     pre = hooks["PreToolUse"]
     matchers = {entry.get("matcher"): entry for entry in pre}
-    if "Bash" not in matchers:
-        raise AssertionError("hooks.json PreToolUse missing `Bash` matcher")
-    if "Read|Grep|Glob" not in matchers:
-        raise AssertionError("hooks.json PreToolUse missing `Read|Grep|Glob` matcher")
-    if "Write|Edit|MultiEdit|NotebookEdit" not in matchers:
-        raise AssertionError("hooks.json PreToolUse missing write matcher")
+    if "^(Bash)$" not in matchers:
+        raise AssertionError("hooks.json PreToolUse missing `^(Bash)$` matcher")
+    if "^(Read|Grep|Glob)$" not in matchers:
+        raise AssertionError("hooks.json PreToolUse missing `^(Read|Grep|Glob)$` matcher")
+    if "^(Write|Edit|MultiEdit|NotebookEdit)$" not in matchers:
+        raise AssertionError("hooks.json PreToolUse missing `^(Write|Edit|MultiEdit|NotebookEdit)$` write matcher")
+    for m in matchers:
+        split_matcher_tokens(m, rel)
 
     all_cmds: list[str] = []
     for event_entries in hooks.values():
         for group in event_entries:
             for handler in group.get("hooks", []):
-                cmd = handler.get("command", "")
+                cmd = validate_handler_entry(rel, handler)
                 if "${CLAUDE_PLUGIN_ROOT}" not in cmd:
                     raise AssertionError(f"hooks.json command missing ${{CLAUDE_PLUGIN_ROOT}}: {cmd}")
                 all_cmds.append(cmd)
-    assert_no_noop_hooks("plugins/appsec-cockpit/hooks/hooks.json", all_cmds)
+    assert_no_noop_hooks(rel, all_cmds)
 
 
 def validate_codex_hooks(data: dict) -> None:
+    rel = "plugins/appsec-cockpit/hooks/codex-hooks.json"
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
-        raise AssertionError("plugins/appsec-cockpit/hooks/codex-hooks.json missing top-level `hooks`")
+        raise AssertionError(f"{rel} missing top-level `hooks`")
     for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
         if not isinstance(hooks.get(event), list) or not hooks[event]:
             raise AssertionError(f"codex-hooks.json missing `{event}` entries")
 
     pre = hooks["PreToolUse"]
-    matchers = []
+    matcher_tokens: set[str] = set()
     all_cmds: list[str] = []
     for group in pre:
         matcher = group.get("matcher")
         if not isinstance(matcher, str) or not matcher.strip():
             raise AssertionError("codex-hooks.json PreToolUse group missing non-empty `matcher`")
-        matchers.append(matcher)
+        matcher_tokens.update(split_matcher_tokens(matcher, rel))
         for handler in group.get("hooks", []):
-            cmd = handler.get("command", "")
+            cmd = validate_handler_entry(rel, handler)
             if "${PLUGIN_ROOT}" not in cmd:
                 raise AssertionError(f"codex-hooks.json command missing ${{PLUGIN_ROOT}}: {cmd}")
             all_cmds.append(cmd)
 
-    joined_matchers = "|".join(matchers)
     for required_tool in (
         "Bash",
         "exec_command",
@@ -180,23 +212,32 @@ def validate_codex_hooks(data: dict) -> None:
         "read_file",
         "grep_search",
         "find_by_name",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "grep_files",
+        "find_files",
+        "list_dir",
         "Edit",
         "MultiEdit",
         "Write",
         "NotebookEdit",
         "apply_patch",
+        "write_file",
+        "edit_file",
     ):
-        if required_tool not in joined_matchers:
+        if required_tool not in matcher_tokens:
             raise AssertionError(f"codex-hooks.json PreToolUse matchers missing `{required_tool}`")
 
     for event in ("SessionStart", "UserPromptSubmit"):
         for group in hooks[event]:
             for handler in group.get("hooks", []):
-                all_cmds.append(handler.get("command", ""))
-    assert_no_noop_hooks("plugins/appsec-cockpit/hooks/codex-hooks.json", all_cmds)
+                all_cmds.append(validate_handler_entry(rel, handler))
+    assert_no_noop_hooks(rel, all_cmds)
 
 
 def validate_antigravity_hooks(data: dict) -> None:
+    rel = "antigravity/appsec-cockpit/hooks.json"
     if not data or "hooks" in data:
         raise AssertionError("antigravity/appsec-cockpit/hooks.json must map hook names at top level")
     all_cmds: list[str] = []
@@ -217,20 +258,20 @@ def validate_antigravity_hooks(data: dict) -> None:
         if isinstance(cfg.get("SessionStart"), list) and cfg["SessionStart"]:
             saw_session_start = True
             for h in cfg["SessionStart"]:
-                all_cmds.append(h.get("command", ""))
+                all_cmds.append(validate_handler_entry(rel, h))
         if isinstance(cfg.get("PreToolUse"), list) and cfg["PreToolUse"]:
             saw_pre = True
-            matchers = []
+            matcher_tokens: set[str] = set()
             for group in cfg["PreToolUse"]:
                 m = group.get("matcher", "")
                 if not isinstance(m, str) or not m.strip():
                     raise AssertionError("antigravity hooks.json PreToolUse group missing `matcher`")
-                matchers.append(m)
+                matcher_tokens.update(split_matcher_tokens(m, rel))
                 for h in group.get("hooks", []):
-                    all_cmds.append(h.get("command", ""))
-            joined = "|".join(matchers)
+                    all_cmds.append(validate_handler_entry(rel, h))
             for req in (
                 "run_command",
+                "send_command_input",
                 "read_file",
                 "view_file",
                 "view_file_outline",
@@ -245,7 +286,7 @@ def validate_antigravity_hooks(data: dict) -> None:
                 "multi_replace_file_content",
                 "notebook_edit",
             ):
-                if req not in joined:
+                if req not in matcher_tokens:
                     raise AssertionError(f"antigravity hooks.json PreToolUse missing `{req}`")
     if not (saw_session_start and saw_pre):
         raise AssertionError("antigravity hooks.json must include SessionStart and PreToolUse")
@@ -258,7 +299,7 @@ def validate_antigravity_hooks(data: dict) -> None:
             raise AssertionError(
                 f"antigravity hooks.json command must use `./scripts/run-appsec-cockpit ...`: {cmd}"
             )
-    assert_no_noop_hooks("antigravity/appsec-cockpit/hooks.json", all_cmds)
+    assert_no_noop_hooks(rel, all_cmds)
 
 
 def github_heading_slug(title: str) -> str:
@@ -350,6 +391,8 @@ def main() -> int:
     if not agy_mkt.get("owner", {}).get("url", "").startswith("https://"):
         raise AssertionError("antigravity/marketplace.json missing owner.url")
     agy_entry = agy_mkt["plugins"][0]
+    if agy_entry.get("name") != "appsec-cockpit":
+        raise AssertionError("antigravity/marketplace.json plugin name must be `appsec-cockpit`")
     for field in ("homepage", "repository"):
         if not str(agy_entry.get(field, "")).startswith("https://"):
             raise AssertionError(f"antigravity/marketplace.json missing `{field}`")
@@ -372,6 +415,8 @@ def main() -> int:
     if codex_plug.get("version") != cargo_ver:
         raise AssertionError("plugins/appsec-cockpit/.codex-plugin/plugin.json version mismatch")
     codex_iface = codex_plug.get("interface", {})
+    if codex_iface.get("category") != "security":
+        raise AssertionError(".codex-plugin/plugin.json interface.category must be `security`")
     long_desc = codex_iface.get("longDescription", "")
     if "dual-compatible" in long_desc.lower():
         raise AssertionError(".codex-plugin/plugin.json must not say `dual-compatible`")
@@ -431,6 +476,7 @@ def main() -> int:
     validate_antigravity_hooks(manifests["antigravity/appsec-cockpit/hooks.json"])
     print("[OK] Hook schemas and matchers validated across Claude, Codex, and Antigravity")
 
+    expected_mcp_tools, ui_page_tool = parse_schema_mcp_tools(repo_root)
     agents_md = repo_root / "antigravity" / "appsec-cockpit" / "rules" / "AGENTS.md"
     agents_bytes = agents_md.read_bytes()
     if len(agents_bytes) > 24000:
@@ -438,12 +484,12 @@ def main() -> int:
     agents_text = agents_bytes.decode("utf-8")
     if agents_text.startswith("---"):
         raise AssertionError("antigravity/appsec-cockpit/rules/AGENTS.md must not contain YAML frontmatter")
-    for tool in EXPECTED_MCP_TOOLS:
+    for tool in [*expected_mcp_tools, ui_page_tool]:
         if tool not in agents_text:
             raise AssertionError(f"AGENTS.md missing MCP tool `{tool}`")
     if "ui://appsec-cockpit/cockpit.html" not in agents_text:
         raise AssertionError("AGENTS.md missing `ui://appsec-cockpit/cockpit.html`")
-    print("[OK] antigravity/appsec-cockpit/rules/AGENTS.md lists all 15 MCP tools & MCP App URI")
+    print("[OK] antigravity/appsec-cockpit/rules/AGENTS.md lists all schema.rs MCP tools & MCP App URI")
 
     p_launch = repo_root / "plugins" / "appsec-cockpit" / "scripts" / "run-appsec-cockpit"
     a_launch = repo_root / "antigravity" / "appsec-cockpit" / "scripts" / "run-appsec-cockpit"
@@ -476,18 +522,33 @@ def main() -> int:
         if expected_entry not in build_sh_text:
             raise AssertionError(f"antigravity/build-antigravity.sh missing checksum entry: {expected_entry}")
     readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    agy_readme_text = (repo_root / "antigravity" / "README.md").read_text(encoding="utf-8")
     for sha_label, sha_val in (
         ("APPSEC_COCKPIT_SHA256", launch_cockpit_sha),
         ("INFRA_ENGINE_SHA256", launch_engine_sha),
+        ("antigravity/marketplace.json sha256", sha),
     ):
         if sha_val not in readme_text:
             raise AssertionError(f"README.md missing {sha_label} ({sha_val})")
+    if sha not in agy_readme_text:
+        raise AssertionError(f"antigravity/README.md missing antigravity/marketplace.json sha256 ({sha})")
     print("[OK] Shell scripts syntax-checked and launcher/SHA-256 parity verified")
 
     p_logo = (repo_root / "plugins" / "appsec-cockpit" / "assets" / "logo.svg").read_bytes()
     a_logo = (repo_root / "antigravity" / "appsec-cockpit" / "assets" / "logo.svg").read_bytes()
     if p_logo != a_logo:
         raise AssertionError("logo.svg differs between plugins/ and antigravity/")
+
+    root_lic = (repo_root / "LICENSE").read_bytes()
+    p_lic = (repo_root / "plugins" / "appsec-cockpit" / "LICENSE").read_bytes()
+    a_lic = (repo_root / "antigravity" / "appsec-cockpit" / "LICENSE").read_bytes()
+    if not (root_lic == p_lic == a_lic):
+        raise AssertionError("LICENSE differs across root, plugins/appsec-cockpit/, and antigravity/appsec-cockpit/")
+
+    p_gi = (repo_root / "plugins" / "appsec-cockpit" / ".gitignore").read_bytes()
+    a_gi = (repo_root / "antigravity" / "appsec-cockpit" / ".gitignore").read_bytes()
+    if p_gi != a_gi:
+        raise AssertionError(".gitignore differs between plugins/appsec-cockpit/ and antigravity/appsec-cockpit/")
 
     validate_readme_toc_and_links(repo_root)
     print("[OK] README TOC anchors and relative markdown links verified")

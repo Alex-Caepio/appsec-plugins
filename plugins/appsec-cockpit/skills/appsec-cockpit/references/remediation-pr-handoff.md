@@ -4,31 +4,26 @@ Audit workflows (`threat-model`, `authz-idor-matrix`, `taint-sink-audit`, `owasp
 
 ## Guardrails
 
-1. **Explicit user consent gate**: Never modify `<target>` files during an audit or automatically after generating a proposal. Present the verified diff, affected files, and DSSE sandbox status first, and wait for explicit developer confirmation (e.g. "apply this fix" or "install the GitHub Actions workflow").
+1. **Main-session custody & explicit user consent gate**: Never modify `<target>` files during an audit or inside read-only audit subagents (audit subagents disallow edits, and `skills/appsec-cockpit/SKILL.md` omits `Edit` from `allowed-tools` to enforce read-only audit custody). All file edits (`Edit` / `edit_file`) and native project test runs **must** happen in the **main coding session** only after explicit developer confirmation (e.g., "apply this fix" or "install the GitHub Actions workflow").
 2. **Never auto-approve governance**: Do not mark `suppression`, `accepted_risk`, or `remediation_closure` four-eyes RBAC approvals without explicit human operator confirmation.
 
 ## Procedure
 
-1. **Generate & Sandbox-Verify Branchless Remediation**:
-   - Call `appsec_remediate` (`project: "<repo-root>"`, `finding_id: "<id>"`, `verify: true`, `dsse: true`, optional `out: "<state_dir>/artifacts/rem-<id>.json"`).
-   - Confirm `target_repo_modified: false`, `sandbox_dir_outside_project: true`, and inspect the unified diff + detached sandbox verification result + DSSE closure attestation path.
+1. **Prepare Verified Remediation Proposal**:
+   - **Persisted engine findings (`finding_id` exists)**: Call `appsec_remediate` (`project: "<repo-root>"`, `finding_id: "<id>"`, `verify: true`, `dsse: true`, optional `out: "<state_dir>/artifacts/rem-<id>.json"`). Confirm `target_repo_modified: false`, `sandbox_dir_outside_project: true`, and inspect the unified diff, detached sandbox verification result, and DSSE closure attestation path.
+   - **Manual findings (no persisted `finding_id`, e.g. from `authz-idor-matrix`, `taint-sink-audit`, `business-logic-race`)**: Draft a minimal, context-safe unified diff proposal in your response (or `<state_dir>/artifacts/rem-<id>.patch`) citing exact `file:line` callers/sanitizers without touching `<target>`.
 2. **Request Explicit Developer Approval**:
-   - Present:
-     - Finding ID, severity, `CWE`/`ASVS`, and `file:line`
-     - Proposed unified diff and behavioral impact
-     - Detached sandbox verification & DSSE attestation status
-   - Ask the developer to approve applying the patch to `<repo-root>`.
-3. **Apply Verified Patch (After Explicit Consent Only)**:
-   - Apply the approved unified diff cleanly to the target file(s) using standard edit tools (`Edit` / `edit_file` — note read-only audit subagents disallow edits, so apply from the main coding session after consent).
+   - Present Finding ID, severity, `CWE`/`ASVS`, `file:line`, proposed unified diff + behavioral impact, and detached sandbox/DSSE status (or `"manual-review-diff"` if no `finding_id`).
+   - Wait for explicit developer approval to apply the patch in the main coding session.
+3. **Apply Verified Patch in Main Session (After Explicit Consent Only)**:
+   - Apply the approved unified diff cleanly to the target file(s) from the **main coding session** using standard edit tools (`Edit` / `edit_file` — never from read-only audit subagents).
    - Inspect surrounding callers and imports to ensure zero compilation/type regressions.
 4. **Run Project Tests & Structural Closure Verification**:
-   - Run the repository's native unit/integration test suite and linter/typechecker (`cargo test`, `pytest`, `npm test`, `go test ./...`, etc.) to confirm functional behavior.
-   - Call `appsec_verify_fix` (`project: "<repo-root>"`, `finding_id: "<id>"`, `rule_id`, `file`, `target: "work"`) to confirm structural closure (`hits == 0` / zero remaining unguarded paths).
+   - From the main session (after consent), run the repository's native unit/integration test suite and linter/typechecker (`cargo test`, `pytest`, `npm test`, `go test ./...`, etc.) to confirm functional behavior.
+   - Verify closure:
+     - For persisted findings or built-in rules: call `appsec_verify_fix` (`project: "<repo-root>"`, `finding_id: "<id>"` or paired `rule_id` + `file`, `target: "work"`).
+     - For manual/custom-rule findings: re-sweep with your custom Semgrep rule (`semgrep --config <state_dir>/artifacts/variant-rule-<id>.yaml <repo-root>`) or `rg` and inspect callers to confirm zero remaining unguarded paths.
    - Re-run differential `appsec_gate` (`project: "<repo-root>"`, `base: "<base-ref>"`, `fail_on: "high"`, `fail_on_kev: true`) to confirm zero new or `reintroduced` blockers.
 5. **Generate PR Security Summary & Optional CI Workflow**:
-   - Summarize for the PR description:
-     - Fixed finding(s), `CWE`/`OWASP`/`ASVS` controls closed
-     - `appsec_verify_fix` closure verdict & `appsec_gate` result
-     - Project test suite commands executed and exact pass counts
-     - External DSSE closure attestation reference (`<state_dir>/...`)
-   - If the developer also wants automated PR gating, call `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`), show the template, and write `.github/workflows/appsec-gate.yml` or `.gitlab-ci.yml` using standard edit tools (`Edit` / `Write`) only upon explicit developer approval. Never pass an in-repo path to `appsec_ci_init`'s `out` parameter (`out` rejects target-repo paths; pass `out` only for external `<state_dir>/artifacts/` exports).
+   - Summarize for the PR description: fixed finding(s) + `CWE`/`OWASP`/`ASVS` controls closed, `appsec_verify_fix` / custom-sweep closure verdict & `appsec_gate` result, project test commands + pass counts, and external DSSE attestation path (`<state_dir>/...` if generated).
+   - If the developer also wants automated PR gating, call `appsec_ci_init` (`platform: "github" | "gitlab"`, `project: "<repo-root>"`, `dry_run: true`), show the template, and upon explicit approval write `.github/workflows/appsec-gate.yml` or update `.gitlab-ci.yml` from the main session using standard edit tools (`Edit` / `Write`). **Merge-if-exists guard**: if `.gitlab-ci.yml` (or `.github/workflows/appsec-gate.yml`) already exists, merge the AppSec gate job into existing stages/workflows instead of overwriting existing CI configuration. Never pass an in-repo path to `appsec_ci_init`'s `out` parameter (`out` rejects target-repo paths; pass `out` only for external `<state_dir>/artifacts/` exports).

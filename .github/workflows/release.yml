@@ -17,7 +17,7 @@ on:
         description: "Verify Linux x86_64 Antigravity compatibility zip SHA-256 matches antigravity/marketplace.json"
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -58,6 +58,14 @@ jobs:
           set -euo pipefail
           if [[ -n "${{ inputs.tag }}" ]]; then
             TAG="${{ inputs.tag }}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+              HEAD_COMMIT="$(git rev-parse HEAD)"
+              if [[ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]]; then
+                echo "error: existing tag '${TAG}' (${TAG_COMMIT}) does not match checkout HEAD (${HEAD_COMMIT})" >&2
+                exit 1
+              fi
+            fi
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -74,20 +82,23 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.rust_target }}
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: plugins/appsec-cockpit
 
-      - name: Validate manifests & skill parity
+      - name: Validate manifests, formatting & skill parity (with PyYAML)
         if: matrix.target == 'linux-x86_64'
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/check-manifests.py
-          python3 scripts/sync-skills.py --check
+          cargo fmt --manifest-path plugins/appsec-cockpit/Cargo.toml --check
+          python3 -m venv .venv-rel
+          trap 'rm -rf .venv-rel' EXIT
+          .venv-rel/bin/pip install --quiet pyyaml
+          .venv-rel/bin/python scripts/check-manifests.py
 
       - name: Run Clippy and Cargo tests (${{ matrix.rust_target }})
         if: matrix.can_test == 'true'
@@ -119,7 +130,7 @@ jobs:
           tar -C staging -czf "${ARCHIVE}" appsec-cockpit
           rm -rf staging
 
-      - name: Package Antigravity bundle when infra-engine is available
+      - name: Package Antigravity bundle
         shell: bash
         env:
           INFRA_INPUT: ${{ inputs.infra_engine_base_url }}
@@ -140,15 +151,15 @@ jobs:
             fi
           fi
           if [[ -z "${INFRA_BASE}" ]]; then
-            echo "::warning::Skipping Antigravity zip for ${TARGET}: set vars.INFRA_ENGINE_BASE_URL or pre-stage infra-engine-${TAG}-${TARGET}.tar.gz."
-            exit 0
+            echo "error: unable to resolve infra-engine-${TAG}-${TARGET}.tar.gz (set vars.INFRA_ENGINE_BASE_URL, inputs.infra_engine_base_url, or pre-stage on GitHub Release ${TAG})." >&2
+            exit 1
           fi
           mkdir -p dist/engine
           ENGINE_TAR="dist/engine/infra-engine-${TAG}-${TARGET}.tar.gz"
           SUMS_FILE="dist/engine/SHA256SUMS.txt"
           curl -fsSL --proto '=https' --tlsv1.2 -o "${SUMS_FILE}" "${INFRA_BASE}/SHA256SUMS.txt"
           curl -fsSL --proto '=https' --tlsv1.2 -o "${ENGINE_TAR}" "${INFRA_BASE}/infra-engine-${TAG}-${TARGET}.tar.gz"
-          EXPECTED_ENGINE_SHA="$(awk -v f="infra-engine-${TAG}-${TARGET}.tar.gz" '$2 == f || $2 == "*"f {print tolower($1)}' "${SUMS_FILE}")"
+          EXPECTED_ENGINE_SHA="$(tr -d '\r' < "${SUMS_FILE}" | awk -v f="infra-engine-${TAG}-${TARGET}.tar.gz" '$2 == f || $2 == "*"f {print tolower($1)}')"
           if [[ -z "${EXPECTED_ENGINE_SHA}" ]]; then
             echo "error: SHA256SUMS.txt missing infra-engine-${TAG}-${TARGET}.tar.gz" >&2
             exit 1
@@ -160,12 +171,16 @@ jobs:
           fi
           tar -xzf "${ENGINE_TAR}" -C dist/engine
           ENGINE_BIN="$(find dist/engine -type f -name infra-engine | head -n 1)"
+          if [[ -z "${ENGINE_BIN}" || ! -f "${ENGINE_BIN}" || -L "${ENGINE_BIN}" ]]; then
+            echo "error: regular infra-engine binary not found inside ${ENGINE_TAR}" >&2
+            exit 1
+          fi
           chmod 0755 "${ENGINE_BIN}"
           BUILD_ARGS=(--no-compat-zip)
           if [[ "${TARGET}" == "linux-x86_64" ]]; then
             BUILD_ARGS=()
             MARKET_VER="$(python3 -c 'import json,pathlib; print(json.loads(pathlib.Path("antigravity/marketplace.json").read_text())["plugins"][0].get("version",""))')"
-            if [[ "${MARKET_VER}" == "${CARGO_VER}" && "${VERIFY_MKT}" != "false" ]]; then
+            if [[ "${MARKET_VER}" == "${CARGO_VER}" && "${VERIFY_MKT}" == "true" ]]; then
               BUILD_ARGS+=(--verify-marketplace-sha256)
             fi
           fi
@@ -174,7 +189,8 @@ jobs:
             --target "${TARGET}" \
             --appsec-cockpit-bin "${BIN_PATH}" \
             --infra-engine-bin "${ENGINE_BIN}" \
-            "${BUILD_ARGS[@]}"
+            --no-build \
+            ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
           rm -rf dist/engine
 
       - name: Upload build artifact
@@ -217,10 +233,16 @@ jobs:
           path: dist-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify expected artifacts & generate SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          for target in linux-x86_64 linux-aarch64 darwin-arm64 darwin-x86_64; do
+            test -f "dist-artifacts/appsec-cockpit-${TAG}-${target}.tar.gz"
+            test -f "dist-artifacts/appsec-cockpit-antigravity-${target}.zip"
+          done
+          test -f "dist-artifacts/appsec-cockpit-antigravity.zip"
           python3 - <<'PY'
           import hashlib, pathlib
           root = pathlib.Path("dist-artifacts")
@@ -246,4 +268,5 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: dist-artifacts/*

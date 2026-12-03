@@ -17,7 +17,17 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        if let Ok(stat) = fs::read_to_string(proc_dir.join("stat"))
+            && let Some(rparen) = stat.rfind(')')
+            && let Some(state_ch) = stat[rparen + 1..].trim_start().chars().next()
+        {
+            return !matches!(state_ch, 'Z' | 'X');
+        }
+        true
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -33,14 +43,21 @@ pub fn is_pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         use std::process::{Command, Stdio};
+        let pid_str = pid.to_string();
         Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
             .is_ok_and(|o| {
-                o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).lines().any(|line| {
+                        line.split(',')
+                            .nth(1)
+                            .map(|col| col.trim().trim_matches('"'))
+                            == Some(pid_str.as_str())
+                    })
             })
     }
     #[cfg(not(any(unix, windows)))]
@@ -66,12 +83,13 @@ pub fn unix_o_nofollow() -> i32 {
     }
     #[cfg(all(
         target_os = "linux",
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
     ))]
     {
         0o400_000
@@ -88,7 +106,20 @@ pub fn unix_o_nofollow() -> i32 {
         0x0100
     }
     #[cfg(not(any(
-        target_os = "linux",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
@@ -409,6 +440,40 @@ pub fn home_dir() -> Option<PathBuf> {
     home_dir_with_env(&SystemEnv)
 }
 
+fn temp_user_tag(env: &dyn Env) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return format!("uid-{}", meta.uid());
+        }
+    }
+    let raw = env
+        .non_empty("USER")
+        .or_else(|| env.non_empty("LOGNAME"))
+        .or_else(|| env.non_empty("USERNAME"))
+        .unwrap_or_else(|| "local".to_string());
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "local".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn temp_state_root(env: &dyn Env) -> PathBuf {
+    std::env::temp_dir().join(format!("appsec-cockpit-{}", temp_user_tag(env)))
+}
+
 fn default_state_candidate_for_hash(hash16: &str, subdir: &str, env: &dyn Env) -> PathBuf {
     if let Some(xdg_state) = env.non_empty("XDG_STATE_HOME") {
         PathBuf::from(xdg_state)
@@ -420,10 +485,7 @@ fn default_state_candidate_for_hash(hash16: &str, subdir: &str, env: &dyn Env) -
             .join(subdir)
             .join(hash16)
     } else {
-        std::env::temp_dir()
-            .join("appsec-cockpit")
-            .join(subdir)
-            .join(hash16)
+        temp_state_root(env).join(subdir).join(hash16)
     }
 }
 
@@ -464,6 +526,39 @@ fn validate_external_state_candidate_with_env(
     } else {
         env.current_dir()?.join(raw_candidate)
     };
+    let temp_base = temp_state_root(env);
+    if paths_equal_or_inside(&abs, &temp_base)
+        && let Ok(meta) = fs::symlink_metadata(&temp_base)
+    {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing unsafe shared temp AppSec state base `{}`.",
+                temp_base.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(self_meta) = fs::metadata("/proc/self")
+                    && meta.uid() != self_meta.uid()
+                {
+                    return Err(format!(
+                        "Refusing temp AppSec state base `{}` owned by another UID.",
+                        temp_base.display()
+                    ));
+                }
+            }
+            if meta.permissions().mode() & 0o022 != 0 {
+                return Err(format!(
+                    "Refusing group/world-writable temp AppSec state base `{}`.",
+                    temp_base.display()
+                ));
+            }
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(&abs) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -673,7 +768,7 @@ pub fn resolve_threat_intel_state_dir_with_env(
             let legacy_cand = home.join(".local/share/appsec-cockpit/threat-intel");
             select_existing_or_new_state_candidate(new_cand, Some(legacy_cand))
         } else {
-            std::env::temp_dir().join("appsec-cockpit/threat-intel")
+            temp_state_root(env).join("threat-intel")
         };
     let validated = validate_external_state_candidate_with_env(&candidate, &[], env)?;
     create_private_state_dir(&validated, "threat-intel state directory")?;
@@ -980,5 +1075,55 @@ mod tests {
         .unwrap();
         assert!(is_plugin_dir_with_env(&self_sub, &env));
         assert!(validate_project_dir_with_env(self_sub.to_str().unwrap(), &env).is_err());
+    }
+
+    #[test]
+    fn temp_fallback_uses_per_user_tag_and_rejects_unsafe_shared_base() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("repo");
+        fs::create_dir_all(&proj).unwrap();
+
+        let mut env = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
+        env.set("USER", "alice@example.com");
+
+        let cand = default_state_candidate_for_hash("0123456789abcdef", "projects", &env);
+        let expected_tag = temp_user_tag(&env);
+        assert!(
+            cand.to_string_lossy()
+                .contains(&format!("appsec-cockpit-{expected_tag}")),
+            "expected per-user temp state base, got {}",
+            cand.display()
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(expected_tag, "alice_example_com");
+        #[cfg(target_os = "linux")]
+        assert!(expected_tag.starts_with("uid-"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = temp_state_root(&env);
+            if !base.exists() {
+                fs::create_dir_all(&base).unwrap();
+                fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+                let res =
+                    validate_external_state_candidate_with_env(&cand, &[proj.as_path()], &env);
+                let _ = fs::remove_dir_all(&base);
+                assert!(res.is_err());
+            } else {
+                // If an existing user temp dir already exists on this host, still verify mode check via temp_user_tag.
+                let perm_mode = fs::symlink_metadata(&base).unwrap().permissions().mode();
+                assert_eq!(perm_mode & 0o022, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pid_liveness_and_o_nofollow_basics() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(999_999));
+        assert!(is_pid_alive(std::process::id()));
+        #[cfg(unix)]
+        assert_ne!(unix_o_nofollow(), 0);
     }
 }

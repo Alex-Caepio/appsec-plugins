@@ -1765,6 +1765,30 @@ fn negative_path_engine_and_mcp_validation_contracts() {
     assert_eq!(cwd_json["ready"], false);
     assert!(!marker.exists(), "cwd/bin/infra-engine must never execute");
 
+    let cwd_text = Command::new(bin_path())
+        .current_dir(&untrusted_repo)
+        .args(["ensure-engine", "--check-only"])
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", "/nonexistent")
+        .env_remove("APPSEC_INFRA_ENGINE")
+        .env_remove("APPSEC_PLUGIN_ROOT")
+        .env_remove("PLUGIN_ROOT")
+        .env_remove("CLAUDE_PLUGIN_ROOT")
+        .output()
+        .unwrap();
+    assert!(!cwd_text.status.success());
+    let cwd_stderr = String::from_utf8_lossy(&cwd_text.stderr);
+    assert!(
+        cwd_stderr.contains(&format!(
+            "target={}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
+        "expected platform-aware missing diagnostic, got: {cwd_stderr}"
+    );
+
     // 2. Third-party plugin repository MUST be allowed, while appsec-cockpit plugin is rejected.
     let third_party = tmp.path().join("third-party-plugin");
     fs::create_dir_all(third_party.join(".claude-plugin")).unwrap();
@@ -2164,11 +2188,11 @@ fn hook_manifests_and_constant_parity_contracts() {
     let claude_hooks = parse_json("plugins/appsec-cockpit/hooks/hooks.json");
     let claude_pre = collect_matchers(&claude_hooks["hooks"]["PreToolUse"]);
     assert_eq!(claude_pre.len(), 3);
-    assert_eq!(claude_pre[0].0, "Bash");
+    assert_eq!(claude_pre[0].0, "^(Bash)$");
     assert!(claude_pre[0].1.ends_with("hook claude pre-bash"));
-    assert_eq!(claude_pre[1].0, "Read|Grep|Glob");
+    assert_eq!(claude_pre[1].0, "^(Read|Grep|Glob)$");
     assert!(claude_pre[1].1.ends_with("hook claude pre-read-edit"));
-    assert_eq!(claude_pre[2].0, "Write|Edit|MultiEdit|NotebookEdit");
+    assert_eq!(claude_pre[2].0, "^(Write|Edit|MultiEdit|NotebookEdit)$");
     assert!(claude_pre[2].1.ends_with("hook claude pre-write-edit"));
 
     let codex_hooks = parse_json("plugins/appsec-cockpit/hooks/codex-hooks.json");
@@ -2176,33 +2200,33 @@ fn hook_manifests_and_constant_parity_contracts() {
     assert_eq!(codex_pre.len(), 3);
     assert_eq!(
         codex_pre[0].0,
-        "Bash|exec_command|shell|shell_command|local_shell|write_stdin"
+        "^(Bash|exec_command|shell|shell_command|local_shell|write_stdin)$"
     );
     assert!(codex_pre[0].1.ends_with("hook codex pre-bash"));
     assert_eq!(
         codex_pre[1].0,
-        "Read|Grep|Glob|read_file|grep_search|find_by_name|view_file|grep_files|find_files|list_dir"
+        "^(Read|Grep|Glob|read_file|grep_search|find_by_name|view_file|view_file_outline|view_code_item|grep_files|find_files|list_dir)$"
     );
     assert!(codex_pre[1].1.ends_with("hook codex pre-read-edit"));
     assert_eq!(
         codex_pre[2].0,
-        "Edit|MultiEdit|Write|NotebookEdit|apply_patch"
+        "^(Edit|MultiEdit|Write|NotebookEdit|apply_patch|write_file|edit_file)$"
     );
     assert!(codex_pre[2].1.ends_with("hook codex pre-write-edit"));
 
     let agy_hooks = parse_json("antigravity/appsec-cockpit/hooks.json");
     let agy_pre = collect_matchers(&agy_hooks["appsec-cockpit-guard"]["PreToolUse"]);
     assert_eq!(agy_pre.len(), 3);
-    assert_eq!(agy_pre[0].0, "run_command");
+    assert_eq!(agy_pre[0].0, "^(run_command|send_command_input)$");
     assert!(agy_pre[0].1.ends_with("hook antigravity pre-bash"));
     assert_eq!(
         agy_pre[1].0,
-        "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir"
+        "^(read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir)$"
     );
     assert!(agy_pre[1].1.ends_with("hook antigravity pre-read-edit"));
     assert_eq!(
         agy_pre[2].0,
-        "write_to_file|write_file|replace_file_content|edit_file|multi_replace_file_content|notebook_edit"
+        "^(write_to_file|write_file|replace_file_content|edit_file|multi_replace_file_content|notebook_edit)$"
     );
     assert!(agy_pre[2].1.ends_with("hook antigravity pre-write-edit"));
 
@@ -2479,6 +2503,65 @@ fn hook_bypass_and_false_positive_regression_contracts() {
     assert_eq!(
         serde_json::from_str::<Value>(&out_big).unwrap()["decision"],
         "deny"
+    );
+
+    // 5. Phase 1A CLI hook regressions: PreWriteEdit `.env` deny, `send_command_input` deny, `Glob` `*` allow, strict extra positional reject.
+    let write_env_req = json!({
+        "cwd": repo,
+        "tool_name": "Write",
+        "tool_input": { "file_path": repo.join(".env"), "content": "SECRET=99\n" }
+    })
+    .to_string();
+    let (code_we, out_we, _) = run_hook_cli(
+        &["claude", "pre-write-edit"],
+        Some(&write_env_req),
+        &home,
+        &xdg_state,
+    );
+    assert_eq!(code_we, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_we).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let send_input_req = json!({
+        "hookEventName": "PreToolUse",
+        "workspacePaths": [&repo],
+        "toolCall": { "name": "send_command_input", "args": { "Input": "cat .env\n" } }
+    })
+    .to_string();
+    let (code_si, out_si, _) = run_hook_cli(
+        &["antigravity", "pre-bash"],
+        Some(&send_input_req),
+        &home,
+        &xdg_state,
+    );
+    assert_eq!(code_si, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_si).unwrap()["decision"],
+        "deny"
+    );
+
+    assert_claude_allow(
+        "pre-read-edit",
+        &json!({
+            "cwd": repo,
+            "tool_name": "Glob",
+            "tool_input": { "pattern": "*", "path": repo }
+        }),
+        "Glob * skipping dotfiles",
+    );
+
+    let (code_extra, _, err_extra) = run_hook_cli(
+        &["claude", "pre-bash", "extra"],
+        Some("{}"),
+        &home,
+        &xdg_state,
+    );
+    assert_ne!(code_extra, 0);
+    assert!(
+        err_extra.contains("Unexpected extra argument"),
+        "unexpected stderr: {err_extra}"
     );
 }
 
@@ -2764,6 +2847,177 @@ fn launcher_offline_cache_tamper_and_stale_lock_contracts() {
         "stale dead-PID .dl.lock took too long ({elapsed:?})"
     );
     assert!(!lock_dir.exists(), ".dl.lock must be cleaned up on exit");
+
+    // 4. Fail-closed PreToolUse JSON across Claude, Codex, and Antigravity when binary is missing/unverified.
+    for (host, expected_key) in [
+        ("claude", "hookSpecificOutput"),
+        ("codex", "hookSpecificOutput"),
+        ("antigravity", "decision"),
+    ] {
+        let mut child = Command::new(&iso_launcher)
+            .args(["hook", host, "pre-bash"])
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_COCKPIT_BIN", tmp.path().join("missing-cockpit"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cat .env\"}}")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "fail-closed pre-hook for {host} must exit 0 with deny JSON, got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid deny JSON");
+        if expected_key == "decision" {
+            assert_eq!(v["decision"], "deny");
+        } else {
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+    }
+
+    // Non-pre-hook still exits non-zero cleanly when binary is missing.
+    let status_fail = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("status")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_COCKPIT_BIN", tmp.path().join("missing-cockpit")),
+    );
+    assert!(!status_fail.status.success());
+
+    // 5. Symlinked `bin/appsec-cockpit` is rejected (`! -L`), never executed.
+    #[cfg(unix)]
+    {
+        let real_target = tmp.path().join("evil-target");
+        write_executable(&real_target, "#!/bin/sh\necho PWNED_SYMLINK\n");
+        let iso_bin_dir = iso_plugin.join("bin");
+        fs::create_dir_all(&iso_bin_dir).unwrap();
+        let sym_bin = iso_bin_dir.join("appsec-cockpit");
+        std::os::unix::fs::symlink(&real_target, &sym_bin).unwrap();
+        let sym_run = output_retrying_busy(
+            Command::new(&iso_launcher)
+                .arg("--version")
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &xdg_data)
+                .env("APPSEC_OFFLINE", "1")
+                .env_remove("APPSEC_COCKPIT_BIN")
+                .env_remove("APPSEC_COCKPIT_URL"),
+        );
+        assert!(!sym_run.status.success());
+        assert!(
+            !String::from_utf8_lossy(&sym_run.stdout).contains("PWNED_SYMLINK"),
+            "symlinked bundled binary must never execute"
+        );
+        assert!(
+            String::from_utf8_lossy(&sym_run.stderr).contains("skipping symlinked"),
+            "expected symlink skip note, stderr={}",
+            String::from_utf8_lossy(&sym_run.stderr)
+        );
+        fs::remove_file(&sym_bin).unwrap();
+    }
+
+    // 6. Bundled `bin/SHA256SUMS.txt` with CRLF verifies cleanly and rejects tampering.
+    let iso_bin_dir = iso_plugin.join("bin");
+    fs::create_dir_all(&iso_bin_dir).unwrap();
+    let bundled_bin = iso_bin_dir.join("appsec-cockpit");
+    let bundled_body = format!("#!/bin/sh\necho 'appsec-cockpit {VERSION}-bundled'\n");
+    write_executable(&bundled_bin, &bundled_body);
+    let bundled_hex = sha256_hex(bundled_body.as_bytes()).to_ascii_uppercase();
+    fs::write(
+        iso_bin_dir.join("SHA256SUMS.txt"),
+        format!("{bundled_hex}  bin/appsec-cockpit\r\n"),
+    )
+    .unwrap();
+    let bundled_ok = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_OFFLINE", "1")
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_COCKPIT_URL"),
+    );
+    assert!(
+        bundled_ok.status.success(),
+        "bundled CRLF SHA256SUMS failed: {}",
+        String::from_utf8_lossy(&bundled_ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bundled_ok.stdout)
+            .contains(&format!("appsec-cockpit {VERSION}-bundled"))
+    );
+
+    write_executable(&bundled_bin, "#!/bin/sh\necho PWNED_BUNDLED\n");
+    let bundled_tamper = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_OFFLINE", "1")
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_COCKPIT_URL"),
+    );
+    assert!(!bundled_tamper.status.success());
+    assert!(
+        String::from_utf8_lossy(&bundled_tamper.stderr).contains("SHA-256 verification failed"),
+        "expected bundled SHA-256 tamper rejection: {}",
+        String::from_utf8_lossy(&bundled_tamper.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&bundled_tamper.stdout).contains("PWNED_BUNDLED"));
+    fs::remove_dir_all(&iso_bin_dir).unwrap();
+
+    // 7. Source checkout prefers fresh `target/release/appsec-cockpit` over stale cached `CACHE_BIN`.
+    let cache_stale = cache_bin_dir.join("appsec-cockpit");
+    let cache_stale_body = format!("#!/bin/sh\necho 'appsec-cockpit {VERSION}-stale-cache'\n");
+    write_executable(&cache_stale, &cache_stale_body);
+    fs::write(
+        cache_bin_dir.join("appsec-cockpit.sha256"),
+        format!(
+            "{}  appsec-cockpit\n",
+            sha256_hex(cache_stale_body.as_bytes())
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(iso_plugin.join("src")).unwrap();
+    fs::write(iso_plugin.join("Cargo.toml"), "[package]\nname=\"mock\"\n").unwrap();
+    fs::write(iso_plugin.join("Cargo.lock"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let rel_dir = iso_plugin.join("target/release");
+    fs::create_dir_all(&rel_dir).unwrap();
+    write_executable(
+        &rel_dir.join("appsec-cockpit"),
+        &format!("#!/bin/sh\necho 'appsec-cockpit {VERSION}-local-release'\n"),
+    );
+    let src_pref = output_retrying_busy(
+        Command::new(&iso_launcher)
+            .arg("--version")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPSEC_OFFLINE", "1")
+            .env_remove("APPSEC_COCKPIT_BIN")
+            .env_remove("APPSEC_COCKPIT_URL"),
+    );
+    assert!(
+        src_pref.status.success(),
+        "source checkout preference failed: {}",
+        String::from_utf8_lossy(&src_pref.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&src_pref.stdout)
+            .contains(&format!("appsec-cockpit {VERSION}-local-release")),
+        "expected local target/release preference, got: {}",
+        String::from_utf8_lossy(&src_pref.stdout)
+    );
 }
 
 #[test]
@@ -3011,6 +3265,21 @@ exit 0
     }
     assert!(ready_file.exists(), "slow mock child never started");
 
+    // Duplicate in-flight request ID (`20`) is immediately rejected with `-32600`.
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": "appsec_status", "arguments": {} }
+        })
+        .to_string(),
+    );
+    let dup_err = read_rpc_line(&mut reader);
+    assert_eq!(dup_err["id"], 20);
+    assert_eq!(dup_err["error"]["code"], -32600);
+
     let cancel_start = Instant::now();
     send_rpc_line(
         &mut stdin,
@@ -3032,6 +3301,44 @@ exit 0
         cancel_start.elapsed() < Duration::from_secs(5),
         "ping stalled behind cancelled tool call"
     );
+
+    // Saturate `MAX_CONCURRENT_TOOL_CALLS` (`16`) and verify 17th fails fast with `-32000`.
+    for cid in 100..116 {
+        send_rpc_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": cid,
+                "method": "tools/call",
+                "params": { "name": "appsec_domain_audit", "arguments": { "project": slow_repo } }
+            })
+            .to_string(),
+        );
+    }
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 116,
+            "method": "tools/call",
+            "params": { "name": "appsec_status", "arguments": {} }
+        })
+        .to_string(),
+    );
+    let sat_err = read_rpc_line(&mut reader);
+    assert_eq!(sat_err["id"], 116);
+    assert_eq!(sat_err["error"]["code"], -32000);
+    for cid in 100..116 {
+        send_rpc_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": cid }
+            })
+            .to_string(),
+        );
+    }
 
     drop(stdin);
     let mut tail = String::new();

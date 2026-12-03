@@ -62,21 +62,44 @@ pub const RELEASE_MANIFEST: &[ReleaseSpec] = &[
         archive_sha256: None,
         bin_sha256: None,
     },
+    ReleaseSpec {
+        os: "windows",
+        arch: "x86_64",
+        version: "0.1.1",
+        archive_url: "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-windows-x86_64.tar.gz",
+        archive_sha256: None,
+        bin_sha256: None,
+    },
+    ReleaseSpec {
+        os: "windows",
+        arch: "aarch64",
+        version: "0.1.1",
+        archive_url: "https://github.com/Alex-Caepio/appsec-plugins/releases/download/v0.1.1/infra-engine-v0.1.1-windows-aarch64.tar.gz",
+        archive_sha256: None,
+        bin_sha256: None,
+    },
 ];
 
 pub fn target_release_spec(os: &str, arch: &str) -> Option<&'static ReleaseSpec> {
-    let norm_os = match os {
-        "darwin" => "macos",
+    let os_lc = os.trim().to_ascii_lowercase();
+    let norm_os = match os_lc.as_str() {
+        "darwin" | "macos" => "macos",
+        "win32" | "windows" => "windows",
         other => other,
     };
-    let norm_arch = match arch {
-        "arm64" => "aarch64",
-        "amd64" => "x86_64",
+    let arch_lc = arch.trim().to_ascii_lowercase();
+    let norm_arch = match arch_lc.as_str() {
+        "arm64" | "aarch64" => "aarch64",
+        "amd64" | "x86_64" | "x64" => "x86_64",
         other => other,
     };
     RELEASE_MANIFEST
         .iter()
         .find(|spec| spec.os == norm_os && spec.arch == norm_arch && spec.version == VERSION)
+}
+
+pub fn current_release_spec() -> Option<&'static ReleaseSpec> {
+    target_release_spec(env::consts::OS, env::consts::ARCH)
 }
 
 pub fn default_release_url(os: &str, arch: &str) -> String {
@@ -173,9 +196,29 @@ pub fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        true
+        if meta.len() == 0 {
+            return false;
+        }
+        let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "exe" | "bat" | "cmd" | "com"
+            )
+        });
+        if ext_ok {
+            return true;
+        }
+        let mut magic = [0u8; 2];
+        fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+            && (magic == *b"MZ" || magic == *b"#!")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        meta.len() > 0
     }
 }
 
@@ -191,7 +234,9 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
                 Ok(n) => match max_keep {
                     Some(limit) if out.len() < limit => {
                         let take = n.min(limit - out.len());
@@ -206,6 +251,31 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     })
 }
 
+/// Spawn `cmd`, retrying transient `ETXTBSY` (`ExecutableFileBusy`) when another
+/// thread in the same process concurrently `fork()`s while a new executable was written.
+fn spawn_retrying_busy(
+    cmd: &mut Command,
+    cancelled: Option<&AtomicBool>,
+    label: &str,
+) -> Result<std::process::Child, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for attempt in 0..20 {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(format!("Cancelled {label}."));
+        }
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("Failed executing {label}: {e}")),
+        }
+    }
+    unreachable!()
+}
+
 fn run_child_with_control(
     cmd: &mut Command,
     timeout: Duration,
@@ -213,12 +283,7 @@ fn run_child_with_control(
     max_keep: Option<usize>,
     label: &str,
 ) -> Result<CommandOutput, String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed executing {label}: {e}"))?;
+    let mut child = spawn_retrying_busy(cmd, cancelled, label)?;
 
     let out_handle = spawn_pipe_reader(child.stdout.take(), max_keep);
     let err_handle = spawn_pipe_reader(child.stderr.take(), max_keep);
@@ -244,6 +309,7 @@ fn run_child_with_control(
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -269,7 +335,7 @@ pub fn supports_appsec(bin: &Path) -> bool {
     cmd.arg("--help");
     let Ok(out) = run_child_with_control(
         &mut cmd,
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         None,
         Some(512 * 1024),
         &format!("`{}`", bin.display()),
@@ -308,7 +374,64 @@ pub fn check_engine_version_hint(bin: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+fn path_platform_tags(clean_name: &str) -> (Option<&'static str>, Option<&'static str>) {
+    let lower = clean_name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let os_tag = if tokens.contains(&"linux") {
+        Some("linux")
+    } else if tokens.contains(&"macos") || tokens.contains(&"darwin") {
+        Some("macos")
+    } else if tokens.contains(&"windows") || tokens.contains(&"win32") {
+        Some("windows")
+    } else {
+        None
+    };
+    let arch_tag =
+        if tokens.contains(&"x86_64") || tokens.contains(&"amd64") || tokens.contains(&"x64") {
+            Some("x86_64")
+        } else if tokens.contains(&"aarch64") || tokens.contains(&"arm64") {
+            Some("aarch64")
+        } else {
+            None
+        };
+    (os_tag, arch_tag)
+}
+
+fn norm_os_tag(os: &str) -> &str {
+    match os.to_ascii_lowercase().as_str() {
+        "darwin" | "macos" => "macos",
+        "win32" | "windows" => "windows",
+        "linux" => "linux",
+        _ => os,
+    }
+}
+
+fn norm_arch_tag(arch: &str) -> &str {
+    match arch.to_ascii_lowercase().as_str() {
+        "arm64" | "aarch64" => "aarch64",
+        "amd64" | "x86_64" | "x64" => "x86_64",
+        _ => arch,
+    }
+}
+
 fn parse_checksum_entry(contents: &str, target_names: &[&str]) -> Option<String> {
+    parse_checksum_entry_for_target(contents, target_names, env::consts::OS, env::consts::ARCH)
+}
+
+pub(crate) fn parse_checksum_entry_for_target(
+    contents: &str,
+    target_names: &[&str],
+    os: &str,
+    arch: &str,
+) -> Option<String> {
+    let want_os = norm_os_tag(os);
+    let want_arch = norm_arch_tag(arch);
+    let mut fallback: Option<String> = None;
+    let mut saw_platform_qualified = false;
+
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -321,38 +444,57 @@ fn parse_checksum_entry(contents: &str, target_names: &[&str]) -> Option<String>
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
+        let hash_lc = hash.to_ascii_lowercase();
         match parts.next() {
-            None if target_names.is_empty() => return Some(hash.to_ascii_lowercase()),
+            None if target_names.is_empty() => return Some(hash_lc),
             None => {}
             Some(raw_name) => {
                 let clean_name = raw_name.trim_start_matches(['*', '.', '/']);
-                if target_names.is_empty()
+                let matches_name = target_names.is_empty()
                     || target_names
                         .iter()
-                        .any(|t| clean_name == *t || clean_name.ends_with(&format!("/{t}")))
-                {
-                    return Some(hash.to_ascii_lowercase());
+                        .any(|t| clean_name == *t || clean_name.ends_with(&format!("/{t}")));
+                if !matches_name {
+                    continue;
+                }
+                let (entry_os, entry_arch) = path_platform_tags(clean_name);
+                if entry_os.is_some() || entry_arch.is_some() {
+                    saw_platform_qualified = true;
+                    let os_ok = entry_os.is_none_or(|o| o == want_os);
+                    let arch_ok = entry_arch.is_none_or(|a| a == want_arch);
+                    if os_ok && arch_ok {
+                        return Some(hash_lc);
+                    }
+                } else if fallback.is_none() {
+                    fallback = Some(hash_lc);
                 }
             }
         }
     }
-    None
+    if saw_platform_qualified {
+        None
+    } else {
+        fallback
+    }
 }
 
 fn expected_binary_sha256(candidate: &Path) -> Option<String> {
-    if let Some(spec) = target_release_spec(env::consts::OS, env::consts::ARCH)
+    if let Some(spec) = current_release_spec()
         && let Some(pinned) = spec.bin_sha256
     {
         return Some(pinned.to_ascii_lowercase());
     }
-    let sidecar = sidecar_sha256_path(candidate);
-    if let Ok(raw) = fs::read_to_string(&sidecar)
-        && let Some(hash) = parse_checksum_entry(&raw, &[])
-    {
-        return Some(hash);
-    }
     let fname = engine_filename();
     let targets = [fname];
+    let sidecar = sidecar_sha256_path(candidate);
+    if let Ok(raw) = fs::read_to_string(&sidecar) {
+        if let Some(hash) = parse_checksum_entry(&raw, &targets) {
+            return Some(hash);
+        }
+        if let Some(hash) = parse_checksum_entry(&raw, &[]) {
+            return Some(hash);
+        }
+    }
     let mut manifest_dirs = Vec::new();
     if let Some(p) = candidate.parent() {
         manifest_dirs.push(p.to_path_buf());
@@ -492,52 +634,84 @@ pub fn verify_sha256sum_subprocess(path: &Path, expected_hex: &str) -> Result<St
     verify_file_sha256(path, expected_hex)
 }
 
+#[derive(Debug)]
 struct DownloadLock {
     lock_dir: PathBuf,
+    owner_token: String,
 }
 
 impl DownloadLock {
-    fn acquire(parent_dir: &Path) -> Result<Self, String> {
+    fn is_lock_stale(lock_dir: &Path) -> bool {
+        let elapsed = fs::metadata(lock_dir)
+            .and_then(|meta| meta.modified())
+            .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+            .unwrap_or_default();
+        let owner_pid = fs::read_to_string(lock_dir.join("pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        elapsed > Duration::from_secs(300)
+            || (elapsed > Duration::from_secs(5) && owner_pid.is_some_and(|pid| !is_pid_alive(pid)))
+    }
+
+    fn acquire_with_timeout(parent_dir: &Path, timeout: Duration) -> Result<Self, String> {
         let lock_dir = parent_dir.join(".infra-engine.lock");
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let evict_lock = parent_dir.join(".infra-engine.lock.evict");
+        let deadline = Instant::now() + timeout;
         loop {
             match fs::create_dir(&lock_dir) {
                 Ok(()) => {
-                    let owner = lock_dir.join("pid");
+                    let nonce = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let owner_token = format!("{}:{nonce}", std::process::id());
                     if let Ok(mut f) = OpenOptions::new()
                         .create(true)
                         .write(true)
                         .truncate(true)
-                        .open(&owner)
+                        .open(lock_dir.join("pid"))
                     {
                         let _ = writeln!(f, "{}", std::process::id());
                     }
-                    return Ok(Self { lock_dir });
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(lock_dir.join("owner"))
+                    {
+                        let _ = writeln!(f, "{owner_token}");
+                    }
+                    return Ok(Self {
+                        lock_dir,
+                        owner_token,
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let elapsed = fs::metadata(&lock_dir)
-                        .and_then(|meta| meta.modified())
-                        .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
-                        .unwrap_or_default();
-                    let owner_pid = fs::read_to_string(lock_dir.join("pid"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u32>().ok());
-                    let is_stale = elapsed > Duration::from_secs(300)
-                        || (elapsed > Duration::from_secs(5)
-                            && owner_pid.is_some_and(|pid| !is_pid_alive(pid)));
-                    if is_stale {
-                        let nonce = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        let stale_trash = parent_dir.join(format!(
-                            ".infra-engine.lock.stale.{}.{nonce}",
-                            std::process::id()
-                        ));
-                        if fs::rename(&lock_dir, &stale_trash).is_ok() {
-                            let _ = fs::remove_dir_all(&stale_trash);
+                    if Self::is_lock_stale(&lock_dir) {
+                        let evict_stale = fs::metadata(&evict_lock)
+                            .and_then(|m| m.modified())
+                            .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                            .is_ok_and(|age| age > Duration::from_secs(30));
+                        if evict_stale {
+                            let _ = fs::remove_dir_all(&evict_lock);
                         }
-                        continue;
+                        if fs::create_dir(&evict_lock).is_ok() {
+                            if Self::is_lock_stale(&lock_dir) {
+                                let nonce = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                let stale_trash = parent_dir.join(format!(
+                                    ".infra-engine.lock.stale.{}.{nonce}",
+                                    std::process::id()
+                                ));
+                                if fs::rename(&lock_dir, &stale_trash).is_ok() {
+                                    let _ = fs::remove_dir_all(&stale_trash);
+                                }
+                            }
+                            let _ = fs::remove_dir_all(&evict_lock);
+                            continue;
+                        }
                     }
                     if Instant::now() >= deadline {
                         return Err(format!(
@@ -556,11 +730,20 @@ impl DownloadLock {
             }
         }
     }
+
+    fn acquire(parent_dir: &Path) -> Result<Self, String> {
+        Self::acquire_with_timeout(parent_dir, Duration::from_secs(60))
+    }
 }
 
 impl Drop for DownloadLock {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.lock_dir);
+        let still_ours = fs::read_to_string(self.lock_dir.join("owner"))
+            .map(|raw| raw.trim() == self.owner_token)
+            .unwrap_or(false);
+        if still_ours {
+            let _ = fs::remove_dir_all(&self.lock_dir);
+        }
     }
 }
 
@@ -841,11 +1024,11 @@ pub fn resolve_cockpit_source(engine_path: &Path, project: Option<&Path>) -> Opt
     resolve_cockpit_source_with_env(engine_path, project, &SystemEnv)
 }
 
-fn default_tool_timeout() -> Duration {
+pub fn default_tool_timeout() -> Duration {
     let secs = SystemEnv
         .non_empty("APPSEC_TOOL_TIMEOUT_SECS")
         .and_then(|raw| raw.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+        .map(|s| s.clamp(1, 3600))
         .unwrap_or(300);
     Duration::from_secs(secs)
 }
@@ -889,13 +1072,17 @@ mod tests {
     use tempfile::TempDir;
 
     fn write_exec(path: &Path, body: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, body).unwrap();
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).unwrap();
+        tmp.write_all(body.as_bytes()).unwrap();
+        tmp.flush().unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         }
+        tmp.persist(path).unwrap();
     }
 
     #[test]
@@ -1019,5 +1206,105 @@ mod tests {
         assert_eq!(target_release_spec("darwin", "arm64"), Some(mac_arm));
         assert!(target_release_spec("linux", "aarch64").is_some());
         assert!(target_release_spec("macos", "x86_64").is_some());
+
+        let win_x64 = target_release_spec("Win32", "AMD64").unwrap();
+        assert_eq!(win_x64.os, "windows");
+        assert_eq!(win_x64.arch, "x86_64");
+        assert_eq!(win_x64.archive_sha256, None);
+        assert_eq!(target_release_spec("windows", "x64"), Some(win_x64));
+        let win_arm = target_release_spec("WINDOWS", "arm64").unwrap();
+        assert_eq!(win_arm.arch, "aarch64");
+        assert!(target_release_spec("plan9", "x86_64").is_none());
+    }
+
+    #[test]
+    fn checksum_entry_disambiguates_targets_by_os_and_arch() {
+        let digest_lin = "1".repeat(64);
+        let digest_mac = "2".repeat(64);
+        let digest_win = "3".repeat(64);
+        let manifest = format!(
+            "{digest_lin}  dist/linux-x86_64/infra-engine\n\
+             {digest_mac}  dist/darwin-arm64/infra-engine\n\
+             {digest_win}  dist/windows-amd64/infra-engine.exe\n"
+        );
+        assert_eq!(
+            parse_checksum_entry_for_target(
+                &manifest,
+                &["infra-engine", "infra-engine.exe"],
+                "linux",
+                "x86_64"
+            ),
+            Some(digest_lin)
+        );
+        assert_eq!(
+            parse_checksum_entry_for_target(&manifest, &["infra-engine"], "macos", "aarch64"),
+            Some(digest_mac)
+        );
+        assert_eq!(
+            parse_checksum_entry_for_target(&manifest, &["infra-engine.exe"], "windows", "x86_64"),
+            Some(digest_win)
+        );
+        // Platform-qualified manifest for other architectures must NOT cross-match.
+        assert_eq!(
+            parse_checksum_entry_for_target(&manifest, &["infra-engine"], "linux", "aarch64"),
+            None
+        );
+
+        let generic = format!("{}  infra-engine\n", "a".repeat(64));
+        assert_eq!(
+            parse_checksum_entry_for_target(&generic, &["infra-engine"], "linux", "aarch64"),
+            Some("a".repeat(64))
+        );
+    }
+
+    #[test]
+    fn download_lock_contention_and_owner_token_drop_safety() {
+        let tmp = TempDir::new().unwrap();
+        let lock1 = DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_secs(1)).unwrap();
+
+        // Contention times out cleanly instead of hanging or smashing active lock.
+        let err =
+            DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_millis(120)).unwrap_err();
+        assert!(err.contains("Timed out"));
+
+        // Releasing in background unblocks waiter cleanly.
+        let lock_dir = tmp.path().join(".infra-engine.lock");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(lock1);
+            });
+            let lock2 =
+                DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_secs(3)).unwrap();
+            assert!(lock_dir.is_dir());
+            drop(lock2);
+        });
+        assert!(!lock_dir.exists());
+
+        // If owner token changes or disappears under us, Drop must not remove another owner's lock dir.
+        let foreign =
+            DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_secs(1)).unwrap();
+        fs::write(lock_dir.join("owner"), "other-owner-token\n").unwrap();
+        drop(foreign);
+        assert!(lock_dir.exists());
+        fs::remove_dir_all(&lock_dir).unwrap();
+
+        let missing_owner =
+            DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_secs(1)).unwrap();
+        fs::remove_file(lock_dir.join("owner")).unwrap();
+        drop(missing_owner);
+        assert!(lock_dir.exists());
+        fs::remove_dir_all(&lock_dir).unwrap();
+    }
+
+    #[test]
+    fn executable_check_rejects_empty_and_timeout_is_bounded() {
+        let tmp = TempDir::new().unwrap();
+        let empty = tmp.path().join("infra-engine");
+        fs::write(&empty, b"").unwrap();
+        assert!(!is_executable_file(&empty));
+
+        let d = default_tool_timeout();
+        assert!((1..=3600).contains(&d.as_secs()));
     }
 }

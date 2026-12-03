@@ -7,24 +7,24 @@ allowed-tools: Read, Grep, Glob, Write, Bash(git status *), Bash(git diff *), Ba
 
 # PR Security Review
 
-Review a code diff, local branch, or pull request strictly in read-only mode, checking trust-boundary deltas, differential `appsec_gate` verdicts, `appsec_verify_fix` structural closure, and `reintroduced` regressions.
+Review a code diff, local branch, or pull request strictly in read-only mode, checking trust-boundary deltas, differential `appsec_gate` verdicts, `appsec_verify_fix` structural closure, and `reintroduced` regressions. Optional flags/scope: `--base <ref>`, `--target <ref>`, `--baseline <file>`, `[scope]`.
 
 ## Custody & Evidence Rules (MANDATORY)
 
-Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): never edit `<target>` or run mutating `git checkout`/`git switch`/`git reset` commands; resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `pr-security-review-<scope>.md` strictly under `<state_dir>/artifacts/`, and keep secrets redacted via `appsec_scan`.
+Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/references/audit-standards.md): never edit `<target>` or run mutating `git checkout`/`git switch`/`git reset` commands; resolve `state_dir` via `appsec_status` (`project: "<repo-root>"`; if `!engine_ready`, call `appsec_ensure_engine` `check_only: false`), sanitize `<scope>` (`[a-zA-Z0-9._-]+`, no `/`), write `pr-security-review-<scope>.md` strictly under `<state_dir>/artifacts/`, and keep secrets redacted via `appsec_scan`.
 
 ## Procedure
 
 1. **Scope the Diff & Run Differential Scan / Gate**:
    - Inspect changed paths via read-only `git diff` / `git status` checks, prioritizing auth/session, routes/controllers, queries/persistence, parsers/uploads, crypto/secrets, lockfiles, and CI/IaC workflows.
-   - Call `appsec_scan` and `appsec_gate` (`project: "<repo-root>"`, `base: "<base-ref>"`, `target: "<target-ref>"`, optional `baseline` + `new_only: true` when baseline is supplied, `vex`, `ignore_vex_not_affected`, `fail_on`, `fail_on_kev`, `fail_on_sla_breach`, `fail_on_epss`, `deny_license`, `standard: "asvs_v5"`).
+   - Call `appsec_scan` and `appsec_gate` (`project: "<repo-root>"`, `base: "<base-ref>"`, `target: "<target-git-ref>"`, optional `baseline` + `new_only: true`, `vex`, `ignore_vex_not_affected`, `fail_on`, `fail_on_kev`, `fail_on_sla_breach`, `fail_on_epss`, `deny_license`, `standard: "asvs_v5"`, `summary_only: true` first on large diffs).
 2. **Analyze Security Deltas**:
    - **Trust boundaries & AuthZ**: new/modified routes lacking authn/RBAC/ownership checks, relaxed CORS/CSRF, mass-assignment fields (`API3`), shadow endpoints (`API9`).
    - **Taint & Sinks**: new raw SQL/NoSQL, shell calls, path traversal, template unescaping, SSRF, or unsafe deserialization.
    - **Business logic & state**: removed transactions/row locks, modified idempotency or numeric/quota invariants.
    - **Crypto, Secrets, SCA & CI**: new `sca_cve` (KEV/EPSS/CVSS/SLA/denied SPDX licenses), `pull_request_target`/unpinned CI changes, or `secret_audit.receipts`.
 3. **Verify Structural Closure (`appsec_verify_fix`) & `reintroduced` Regressions**:
-   - For diffs claiming to fix a finding: call `appsec_verify_fix` (`project: "<repo-root>"`, `finding_id`, `rule_id`, `file`, `target`, `commit`) and inspect surrounding callers/middleware to confirm **structural closure** (zero sibling unguarded paths remain).
+   - For diffs claiming to fix a finding: call `appsec_verify_fix` (`project: "<repo-root>"`, `finding_id` **or** paired `rule_id` + `file`, `target: "work"` | `"pr:N"` | `"commit:<sha>"`, optional `commit`). **Never** pass a git branch name from `appsec_scan.target` into `appsec_verify_fix.target`. Inspect surrounding callers/middleware to confirm **structural closure** (zero sibling unguarded paths remain).
    - If the diff reverts a guard or matches a previously resolved pattern, classify it explicitly as **`reintroduced`** (`BLOCK`).
    - Optionally preview a verified remediation patch and DSSE attestation via `appsec_remediate` (`project`, `finding_id`, `verify: true`, `dsse: true`) without modifying `<target>`.
 4. **Produce Diff Verdict**:
@@ -56,4 +56,4 @@ Emit standardized finding metadata per [audit-standards.md](../appsec-cockpit/re
 
 ## Final Output
 
-Stop after saving `<state_dir>/artifacts/pr-security-review-<scope>.md`. Output a concise Context Summary and Next Steps (`taint-sink-audit`, `authz-idor-matrix`, or `variant-rule-author`).
+Stop after saving `<state_dir>/artifacts/pr-security-review-<scope>.md`. Output a concise Context Summary and Next Steps (`variant-rule-author` primary; `taint-sink-audit`, `authz-idor-matrix` alternatives).

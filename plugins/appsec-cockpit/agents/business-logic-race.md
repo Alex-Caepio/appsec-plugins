@@ -12,7 +12,7 @@ Inspect multi-step workflows, transactions, locks, and replay defenses for logic
 
 ## Instructions
 
-1. Read and follow [SKILL.md](../skills/business-logic-race/SKILL.md) in read-only target mode (`appsec_status`, `appsec_scan` with `standard: "asvs_v5"`).
+1. Read and follow [SKILL.md](../skills/business-logic-race/SKILL.md) (relative to plugin root) in read-only target mode (`appsec_status`, `appsec_ensure_engine` if needed, `appsec_scan` with `standard: "asvs_v5"`). If a tool-restricted subagent runtime omits `appsec_*` MCP tools, return local read-only observations and instruct the main session to invoke `appsec_*` tools.
 2. Write `<state_dir>/artifacts/business-logic-race-<scope>.md` (slugified `<scope>`) using the concrete `state_dir` returned by `appsec_status` / `appsec_scan`.
 3. STOP when finished and output Context Summary + Next Steps.
 
