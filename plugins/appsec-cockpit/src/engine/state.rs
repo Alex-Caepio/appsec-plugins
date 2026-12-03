@@ -596,6 +596,7 @@ fn create_private_single_dir(dir: &Path, label: &str) -> Result<(), String> {
     if fs::symlink_metadata(dir).is_ok() {
         return Ok(());
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

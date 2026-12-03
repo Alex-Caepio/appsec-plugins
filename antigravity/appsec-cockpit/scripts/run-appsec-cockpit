@@ -505,7 +505,7 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
 fi
 
 # 5. Local Cargo release build fallback (for thin git checkouts when no binary existed yet).
-if [[ -n "${CARGO_MANIFEST}" && -z "${CARGO_PKG_NAME:-}" && "${IS_HOOK}" -eq 0 ]]; then
+if [[ -n "${CARGO_MANIFEST}" && "${IS_HOOK}" -eq 0 ]]; then
   if CARGO_BIN="$(find_cargo_bin)"; then
     CARGO_ARGS=(build --manifest-path "${CARGO_MANIFEST}" --release --locked)
     if [[ "${IS_OFFLINE}" -eq 1 ]]; then
