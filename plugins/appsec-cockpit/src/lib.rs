@@ -27,9 +27,14 @@ fn usage() -> &'static str {
 
 fn require_flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
     *index += 1;
-    args.get(*index)
+    let val = args
+        .get(*index)
         .cloned()
-        .ok_or_else(|| format!("Missing value after `{flag}`."))
+        .ok_or_else(|| format!("Missing value after `{flag}`."))?;
+    if val.starts_with("--") {
+        return Err(format!("Missing value after `{flag}` (found option `{val}`)."));
+    }
+    Ok(val)
 }
 
 fn cmd_ensure_engine(args: &[String]) -> Result<i32, String> {
@@ -55,12 +60,13 @@ fn cmd_ensure_engine(args: &[String]) -> Result<i32, String> {
         &json!({ "check_only": check_only }),
         None,
     )?;
+    let ready = val["ready"] == true;
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
         );
-    } else if val["ready"] == true {
+    } else if ready {
         println!(
             "infra-engine ready: {} (source={})",
             val["engine_path"].as_str().unwrap_or("unknown"),
@@ -72,9 +78,8 @@ fn cmd_ensure_engine(args: &[String]) -> Result<i32, String> {
             engine::INFRA_ENGINE_SHA256,
             val["offline"].as_bool().unwrap_or(false)
         );
-        return Ok(1);
     }
-    Ok(0)
+    Ok(if ready { 0 } else { 1 })
 }
 
 fn cmd_status(args: &[String]) -> Result<i32, String> {
@@ -113,7 +118,15 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
     if let Some(s) = state_dir {
         payload.insert("state_dir".into(), json!(s));
     }
-    let val = mcp::call_tool("appsec_status", &serde_json::Value::Object(payload), None)?;
+    let active_root = env::current_dir()
+        .ok()
+        .filter(|d| !engine::is_plugin_dir(d))
+        .map(|d| std::fs::canonicalize(&d).unwrap_or(d));
+    let val = mcp::call_tool(
+        "appsec_status",
+        &serde_json::Value::Object(payload),
+        active_root.as_deref(),
+    )?;
 
     if json_out {
         println!(
@@ -128,6 +141,8 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
                 eng["path"].as_str().unwrap_or(""),
                 eng["source"].as_str().unwrap_or("")
             );
+        } else if let Some(err) = val.get("engine_error").and_then(serde_json::Value::as_str) {
+            println!("infra-engine: <error: {err}>");
         } else {
             println!("infra-engine: <not provisioned — run `appsec-cockpit ensure-engine`>");
         }
