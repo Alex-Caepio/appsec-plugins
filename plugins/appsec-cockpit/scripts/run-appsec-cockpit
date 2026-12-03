@@ -263,13 +263,22 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
   TMP_DIR=""
   cleanup_dl() {
     if [[ -n "${TMP_DIR}" ]]; then
-      rm -rf "${TMP_DIR}"
+      rm -rf "${TMP_DIR}" >/dev/null 2>&1 || true
     fi
     if [[ "${LOCK_HELD}" -eq 1 ]]; then
       rm -rf "${LOCK_DIR}" >/dev/null 2>&1 || true
     fi
   }
-  trap cleanup_dl EXIT
+  fail_dl() {
+    local msg="${1:-}"
+    trap - EXIT
+    cleanup_dl
+    if [[ -n "${msg}" ]]; then
+      echo "${msg}" >&2
+    fi
+    exit 1
+  }
+  trap 'rc=$?; cleanup_dl; exit "${rc}"' EXIT
 
   waited=0
   while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
@@ -284,8 +293,7 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
     fi
     waited=$((waited + 1))
     if [[ "${waited}" -ge 120 ]]; then
-      echo "error: timed out waiting for appsec-cockpit download lock (${LOCK_DIR})." >&2
-      exit 1
+      fail_dl "error: timed out waiting for appsec-cockpit download lock (${LOCK_DIR})."
     fi
     sleep 0.25
   done
@@ -294,9 +302,11 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
 
   # Re-check cache after acquiring lock in case a parallel hook just finished installing it.
   if [[ -x "${CACHE_BIN}" && ! -L "${CACHE_BIN}" && -f "${CACHE_SHA_FILE}" ]] && binary_matches_host "${CACHE_BIN}"; then
-    verify_binary_against_sidecar "${CACHE_BIN}" 1 || exit 1
-    cleanup_dl
+    if ! verify_binary_against_sidecar "${CACHE_BIN}" 1; then
+      fail_dl
+    fi
     trap - EXIT
+    cleanup_dl
     exec "${CACHE_BIN}" "$@"
   fi
 
@@ -306,10 +316,11 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
   if curl -fsSL --proto "${PROTO_FLAG}" "${TLS_ARGS[@]}" --retry 2 --connect-timeout 15 --max-time 120 -o "${TMP_TAR}" "${DL_URL}" >&2; then
     ACTUAL_SHA256="$(compute_sha256 "${TMP_TAR}")"
     if [[ "${ACTUAL_SHA256}" != "${EXPECTED_TARBALL_SHA256}" ]]; then
-      echo "error: appsec-cockpit SHA-256 verification failed: expected ${EXPECTED_TARBALL_SHA256}, got ${ACTUAL_SHA256}" >&2
-      exit 1
+      fail_dl "error: appsec-cockpit SHA-256 verification failed: expected ${EXPECTED_TARBALL_SHA256}, got ${ACTUAL_SHA256}"
     fi
-    tar -xzf "${TMP_TAR}" -C "${TMP_DIR}"
+    if ! tar -xzf "${TMP_TAR}" -C "${TMP_DIR}"; then
+      fail_dl "error: failed to extract downloaded appsec-cockpit archive."
+    fi
     EXTRACTED=""
     if [[ -f "${TMP_DIR}/appsec-cockpit" && ! -L "${TMP_DIR}/appsec-cockpit" ]]; then
       EXTRACTED="${TMP_DIR}/appsec-cockpit"
@@ -317,25 +328,23 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
       EXTRACTED="${TMP_DIR}/bin/appsec-cockpit"
     fi
     if [[ -z "${EXTRACTED}" ]]; then
-      echo "error: downloaded archive did not contain regular appsec-cockpit binary." >&2
-      exit 1
+      fail_dl "error: downloaded archive did not contain regular appsec-cockpit binary."
     fi
     chmod 0755 "${EXTRACTED}"
     if ! binary_matches_host "${EXTRACTED}"; then
-      echo "error: downloaded appsec-cockpit binary is incompatible with ${OS_NAME}/${ARCH_NAME}." >&2
-      exit 1
+      fail_dl "error: downloaded appsec-cockpit binary is incompatible with ${OS_NAME}/${ARCH_NAME}."
     fi
     BIN_SHA256="$(compute_sha256 "${EXTRACTED}")"
     printf '%s  appsec-cockpit\n' "${BIN_SHA256}" > "${TMP_DIR}/appsec-cockpit.sha256"
     chmod 0644 "${TMP_DIR}/appsec-cockpit.sha256"
     mv -f "${EXTRACTED}" "${CACHE_BIN}"
     mv -f "${TMP_DIR}/appsec-cockpit.sha256" "${CACHE_SHA_FILE}"
-    cleanup_dl
     trap - EXIT
+    cleanup_dl
     exec "${CACHE_BIN}" "$@"
   fi
-  cleanup_dl
   trap - EXIT
+  cleanup_dl
 fi
 
 # 5. Local Cargo release build fallback (for thin git checkouts).

@@ -1401,11 +1401,15 @@ fn launcher_script_resolves_bundled_cached_and_verified_release_downloads() {
             .env_remove("APPSEC_COCKPIT_BIN")
             .env_remove("APPSEC_OFFLINE"),
     );
-    assert!(!mismatch.status.success());
+    let mis_out = String::from_utf8_lossy(&mismatch.stdout);
+    let mis_err = String::from_utf8_lossy(&mismatch.stderr);
     assert!(
-        String::from_utf8_lossy(&mismatch.stderr).contains("SHA-256 verification failed"),
-        "expected SHA-256 error: {}",
-        String::from_utf8_lossy(&mismatch.stderr)
+        !mismatch.status.success(),
+        "unexpected success (stdout={mis_out}, stderr={mis_err})"
+    );
+    assert!(
+        mis_err.contains("SHA-256 verification failed"),
+        "expected SHA-256 error: {mis_err}"
     );
 
     let cockpit_tar = repo_root().join("dist/appsec-cockpit-v0.1.1-linux-x86_64.tar.gz");
@@ -2745,8 +2749,12 @@ fn launcher_offline_cache_tamper_and_stale_lock_contracts() {
             .env_remove("APPSEC_OFFLINE"),
     );
     let elapsed = started.elapsed();
-    assert!(!stale_lock_run.status.success());
+    let lock_out = String::from_utf8_lossy(&stale_lock_run.stdout);
     let lock_err = String::from_utf8_lossy(&stale_lock_run.stderr);
+    assert!(
+        !stale_lock_run.status.success(),
+        "unexpected success (stdout={lock_out}, stderr={lock_err})"
+    );
     assert!(
         lock_err.contains("SHA-256 verification failed"),
         "expected fast lock eviction then download SHA-256 check, got: {lock_err}"
