@@ -1324,13 +1324,9 @@
       const isCiInit = effectiveTool === "appsec_ci_init" ||
         (!isExplicit && typeof parsed.template === "string" && (parsed.platform === "github" || parsed.platform === "gitlab"));
       const isEnsureEngine = effectiveTool === "appsec_ensure_engine" ||
-        (!isExplicit && (parsed.engine_ready != null || parsed.ready != null) && parsed.cockpit == null && !Array.isArray(parsed.projects) && !Array.isArray(parsed.findings));
+        (!isExplicit && (parsed.engine_ready != null || parsed.ready != null) && parsed.plugin !== "appsec-cockpit" && !Array.isArray(parsed.projects) && !Array.isArray(parsed.findings));
       const isThreatModel = effectiveTool === "appsec_threat_model" ||
         (!isExplicit && Boolean(parsed.stride_counts || parsed.threat_models || parsed.top_threats || parsed.threat_model_files));
-      const isCockpitUrl = effectiveTool === "appsec_cockpit_url" ||
-        (!isExplicit && parsed.mcp_app_uri != null && parsed.running != null);
-      const isCockpitStop = effectiveTool === "appsec_cockpit_stop" ||
-        (!isExplicit && Object.prototype.hasOwnProperty.call(parsed, "stopped_pid"));
       const isRem = effectiveTool === "appsec_remediate" || Boolean(
         remUnwrapped && (
           remUnwrapped.inner.diff ||
@@ -1348,7 +1344,7 @@
       const isPortfolio = effectiveTool === "appsec_portfolio" ||
         Array.isArray(parsed.projects) || parsed.needs_project_selection === true;
       const isStatus = effectiveTool === "appsec_status" ||
-        (parsed.cockpit != null && !Array.isArray(parsed.findings));
+        (!isExplicit && parsed.plugin === "appsec-cockpit" && !Array.isArray(parsed.findings));
       const isVerifyFix = effectiveTool === "appsec_verify_fix" ||
         (Boolean(parsed.rule_id || parsed.finding_id) && !isRem && !Array.isArray(parsed.findings) &&
           (parsed.verified != null || parsed.verified_fixed != null || parsed.closed != null || parsed.closed_structurally != null || parsed.closure_status != null || parsed.verdict != null));
@@ -1362,7 +1358,7 @@
         restorePostureStatus();
         const closed = parsed.verified_fixed === true || parsed.closed_structurally === true || parsed.verified === true || parsed.closed === true || parsed.exit_code === 0;
         showToast(closed ? "Fix verified closed" : "Fix still open (exit 2)", closed ? "success" : "warning");
-      } else if (isThreatIntel || isCiInit || isEnsureEngine || isCockpitUrl || isCockpitStop || isThreatModel) {
+      } else if (isThreatIntel || isCiInit || isEnsureEngine || isThreatModel) {
         restorePostureStatus();
       } else if (parsed.blocked === true || parsed.exit_code === 2 || gateDecisionClass(parsed.decision) === "danger") {
         setStatus("Blocked (exit 2)", "danger");
@@ -1459,49 +1455,6 @@
         clearStaleTargets(["threatModel"]);
         markTabDirty("overview");
         showToast("Threat model summary loaded", "success");
-        maybeSelectTab("overview", { skipRender: true });
-      } else if (isCockpitUrl) {
-        if (!state.tabData.status || typeof state.tabData.status !== "object") {
-          state.tabData.status = {
-            ok: true,
-            project: parsed.project || state.projectPath || undefined,
-            state_dir: parsed.state_dir || state.stateDir || undefined
-          };
-        }
-        state.tabData.status.cockpit = {
-          running: Boolean(parsed.running),
-          url: parsed.url || null,
-          port: parsed.port != null ? parsed.port : null,
-          pid: parsed.pid != null ? parsed.pid : null,
-          status: parsed.status || (parsed.running ? "running" : "stopped"),
-          pid_path: parsed.pid_path || null,
-          log_path: parsed.log_path || null,
-          mcp_app_uri: parsed.mcp_app_uri || null
-        };
-        if (!state.tabTimestamps.status) state.tabTimestamps.status = now;
-        showToast(
-          parsed.running && parsed.url ? "Standalone Web UI ready on port " + (parsed.port || "") : "Cockpit Web UI: " + (parsed.status || "stopped"),
-          parsed.running ? "success" : "info"
-        );
-        maybeSelectTab("overview", { skipRender: true });
-      } else if (isCockpitStop) {
-        if (!state.tabData.status || typeof state.tabData.status !== "object") {
-          state.tabData.status = {
-            ok: true,
-            project: parsed.project || state.projectPath || undefined,
-            state_dir: parsed.state_dir || state.stateDir || undefined
-          };
-        }
-        const prevCockpit = (state.tabData.status && state.tabData.status.cockpit) || {};
-        state.tabData.status.cockpit = {
-          running: Boolean(parsed.running),
-          url: parsed.running ? (prevCockpit.url || null) : null,
-          port: parsed.running ? (prevCockpit.port != null ? prevCockpit.port : null) : null,
-          status: parsed.status || (parsed.running ? "still_running" : "stopped"),
-          stopped_pid: parsed.stopped_pid != null ? parsed.stopped_pid : null
-        };
-        if (!state.tabTimestamps.status) state.tabTimestamps.status = now;
-        showToast(parsed.running ? "Standalone Web UI still running" : "Stopped standalone Web UI", parsed.running ? "warning" : "info");
         maybeSelectTab("overview", { skipRender: true });
       } else if (isRem) {
         const inner = remUnwrapped ? remUnwrapped.inner : parsed;

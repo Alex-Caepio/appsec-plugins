@@ -1,17 +1,17 @@
 # AppSec Cockpit (`appsec-cockpit`)
 
-Tri-host **Claude Code**, **OpenAI Codex CLI**, and **Google Antigravity** application security plugin providing **20 stdio JSON-RPC 2.0 MCP tools** (**16 model + 4 UI-only helpers**), **13 headless `appsec` CLI commands**, **11 security audit skills** (with progressive-disclosure `references/`), tri-host lifecycle safety hooks, and interactive Cockpit visualization (**Antigravity MCP App UI** built in plus optional standalone **Cockpit Web UI** on `http://127.0.0.1:18766/`).
+Tri-host **Claude Code**, **OpenAI Codex CLI**, and **Google Antigravity** application security plugin providing **18 stdio JSON-RPC 2.0 MCP tools** (**14 model + 4 app-only UI helpers**), **13 headless `appsec` CLI commands**, **11 security audit skills** (with progressive-disclosure `references/`), tri-host lifecycle safety hooks, and the built-in **AppSec Cockpit MCP App UI** (`ui://appsec-cockpit/cockpit.html`).
 
 ## Host Feature Support
 
 | Capability | Claude Code | Codex CLI | Google Antigravity (`antigravity/appsec-cockpit/`) |
 | --- | :---: | :---: | :---: |
-| **20 MCP Tools (16 Model + 4 UI)** | Yes (`.mcp.json`) | Yes (`.codex-mcp.json`) | Yes (`mcp_config.json`) |
+| **18 MCP Tools (14 Model + 4 UI)** | Yes (`.mcp.json`) | Yes (`.codex-mcp.json`) | Yes (`mcp_config.json`) |
 | **11 Audit Skills + `references/`** | Yes (`skills/`) | Yes (`skills/`) | Yes (`skills/`, synced via `scripts/sync-skills.py`) |
 | **11 Slash Commands** | Yes (`commands/*.md`) | No (use skills) | No (use skills) |
 | **11 Read-Only Subagents** | Yes (`agents/*.md`) | No | Yes (`agents/*.md`, prompt + `pre-write-edit` boundary) |
 | **Lifecycle Safety Hooks** | Yes (`hooks/hooks.json`) | Yes (`hooks/codex-hooks.json`, `[features].hooks = true`) | Yes (`hooks.json`) |
-| **Interactive UI** | Standalone Cockpit Web UI (`APPSEC_INFRA_SOURCE`) | Standalone Cockpit Web UI (`APPSEC_INFRA_SOURCE`) | Native MCP App (`ui://appsec-cockpit/cockpit.html`) + optional Web UI |
+| **Interactive UI** | MCP App resource in server + Skills/CLI | MCP App resource in server + Skills/CLI | Built-in MCP App (`ui://appsec-cockpit/cockpit.html`) |
 
 ## Key Capabilities
 
@@ -21,8 +21,8 @@ Tri-host **Claude Code**, **OpenAI Codex CLI**, and **Google Antigravity** appli
 - **AI/MCP, IaC/CI-CD, OCI & ELF Audits**: Static inspection of `.mcp.json`, `.codex/config.toml`, `.claude/settings*.json`, agent prompts (`LLM01`–`LLM10`), GitHub/GitLab/CircleCI/Azure/Jenkins pipelines, Docker/Compose/K8s/Helm/Kustomize/Terraform/Pulumi/Bicep/CloudFormation/Ansible (`A05`/`A08`), 5-family MCP red-teaming (`schema_tool_poisoning`, `indirect_prompt_injection`, `canary_prompt_leakage`, `tool_arg_command_injection`, `excessive_agency`), and pure-Rust OCI image tarball & ELF hardening (`NX`, `RELRO`, `PIE`, stack canary) inspection.
 - **OWASP ASVS 4.0/5.0 & Compliance Crosswalk**: Evaluates ASVS 4.0 (`V1`–`V14`) and ASVS 5.0 (`V1`–`V17`, `ASVS5-*`), WSTG checks, `auto_proof_link` evidence tracking, provenance-pinned SARIF 2.1.0, CISA KEV / FIRST EPSS / OSV threat-intel triage, severity SLAs (`7d`/`14d`/`30d`/`90d`), and Compliance Crosswalk (`nist_ssdf`, `pci_dss_v4`, `soc2`, `iso_27001`).
 - **PR Differential Policy Gate & CI Templates**: Combined scan + domain-audit + OWASP/posture gate (`appsec gate` exiting `2` on breach; CLI also supports `--publish`), plus GitHub Actions / GitLab CI templates (`appsec ci-init` / `appsec_ci_init`).
-- **Closed-Loop Remediation & Four-Eyes RBAC**: Proposes branchless unified diffs (`--project` untouched), verifies patches in a detached temporary sandbox (`--verify`), enforces RBAC + four-eyes approvals (`admin`, `security_reviewer`, `developer`, `viewer`) for `suppression`, `accepted_risk`, triage rules, and `remediation_closure`, and signs **Ed25519 DSSE / in-toto closure attestations** (`--dsse`).
-- **Multi-Repo Portfolio & Cockpit UI**: Cross-repo risk heatmap, CVE/package/SPDX-license rollup with 1-click DSSE portfolio sign-off (`appsec portfolio --dsse`), native Antigravity MCP App UI (`ui://appsec-cockpit/cockpit.html`), and optional standalone loopback Cockpit Web UI (`http://127.0.0.1:18766/` when `APPSEC_INFRA_SOURCE` is configured).
+- **Closed-Loop Remediation & DSSE Closure Attestations**: Proposes branchless unified diffs (`--project` untouched), verifies patches in a detached temporary sandbox (`--verify`), and signs **Ed25519 DSSE / in-toto closure attestations** (`--dsse`).
+- **Multi-Repo Portfolio & Built-In Cockpit MCP App UI**: Cross-repo risk scatter heatmap, CVE/package/SPDX-license rollup with 1-click DSSE portfolio sign-off (`appsec portfolio --dsse`), and the native built-in Antigravity MCP App UI (`ui://appsec-cockpit/cockpit.html`) bundling all **6 tabs** (`Overview`, `Findings`, `ASVS & Crosswalk`, `Remediation & DSSE`, `Audits & Verify`, and `Portfolio`) plus normalized **SARIF 2.1.0 view** directly inside the plugin binary.
 
 ## Installation
 
@@ -68,11 +68,11 @@ This repository stays lightweight (no compiled binaries committed in Git). On fi
 
 Once `appsec-cockpit` runs, `src/engine/locator.rs` independently resolves `infra-engine` in order: (1) `APPSEC_INFRA_ENGINE`, (2) non-symlink trusted sibling/plugin-root paths (`exe_dir`, `../bin`, plugin-root env vars; never target repo `./bin`), (3) non-symlink cached `~/.local/share/appsec-cockpit/v0.1.1/bin/infra-engine` with mandatory SHA-256 verification, (4) `$PATH` (`infra-engine --help` advertising `appsec`), and (5) SHA-256-verified Release download via `appsec_ensure_engine` / `ensure-engine`.
 
-## MCP Tools (20 Total: 16 Model + 4 UI Helpers)
+## MCP Tools (18 Total: 14 Model + 4 UI Helpers)
 
 | Tool | Purpose |
 | --- | --- |
-| `appsec_status` | Report `appsec-cockpit` version, resolved `infra-engine`, external `$APPSEC_STATE_DIR`, Cockpit URL status, and project posture (attaches MCP App UI) |
+| `appsec_status` | Report `appsec-cockpit` version, resolved `infra-engine`, external `$APPSEC_STATE_DIR`, and embedded project posture (attaches MCP App UI) |
 | `appsec_ensure_engine` | Verify or provision the SHA-256-pinned `infra-engine` binary (`check_only?` only; returns `ready` + `engine_ready`; takes no `project` parameter) |
 | `appsec_scan` | Run deterministic code-graph, redacted secret, SBOM/license, and optional preset scans (`publish?`, external `out?`; attaches `ui://appsec-cockpit/cockpit.html` MCP App UI, including `format: "sarif"`) |
 | `appsec_domain_audit` | Run AI/MCP and IaC/CI-CD static configuration audits (`ai_mcp`, `iac_cicd`, `all`; attaches MCP App UI `Audits & Verify` tab) |
@@ -85,8 +85,6 @@ Once `appsec-cockpit` runs, `src/engine/locator.rs` independently resolves `infr
 | `appsec_portfolio` | Aggregate multi-repo AppSec posture, SBOM/CVE/license exposure, external `out?`, and optional DSSE sign-off (attaches `aux_pane` + `global` MCP App UI entrypoints) |
 | `appsec_sync_threat_intel` | Synchronize CISA KEV, FIRST EPSS, and OSV feeds (canonical HTTPS, single `feed?`/`url?`, or offline `bundle?`) |
 | `appsec_ci_init` | Generate GitHub Actions or GitLab CI PR-gating workflow templates (`platform`, `project?`, `out?`, `dry_run?` — rejects in-repo `out` paths) |
-| `appsec_cockpit_url` | Check or start the standalone Cockpit Web UI (`http://127.0.0.1:18766/`, including Loopback DAST) when `APPSEC_INFRA_SOURCE` (`harness/web` + `wasm-ui`) is available |
-| `appsec_cockpit_stop` | Gracefully stop a running standalone Cockpit Web UI server tracked in external `$APPSEC_STATE_DIR` (`project?`, `state_dir?`, `force?`) |
 | `appsec_threat_model` | Inspect repository `attack_surface_summary`, domain-audit AI/MCP/IaC trust surfaces, and STRIDE distribution read-only (`scope?`, `refresh?`; attaches MCP App UI) |
 
 Interactive operations across all **10 UI-bound tools** inside `ui://appsec-cockpit/cockpit.html` are backed by **4 app-only helpers** (`_meta.ui.visibility: ["app"]`): `appsec_ui_findings_page` (sorted/filtered paging across `findings`, `secret_receipts`, `portfolio`, `crosswalk`, `domain_audit`, and `redteam`), `appsec_ui_state_get` / `appsec_ui_state_set` (bounded `<= 64 KiB` `<state_dir>/cockpit-ui-state.json` persistence for presets, gate policy, and UI preferences), and `appsec_ui_history` (baseline/VEX/git-ref `<datalist>` discovery and `posture_snapshots` sparklines).
@@ -113,7 +111,6 @@ infra-engine appsec sync-threat-intel --feeds cisa_kev,first_epss,osv_dev --stat
 infra-engine appsec portfolio --project /path/to/repo1 --project /path/to/repo2 --state-dir /tmp/appsec-state --dsse
 ```
 
-- Note: Loopback DAST runs via the standalone Cockpit Web UI (`appsec_cockpit_url`) when `APPSEC_INFRA_SOURCE` is available rather than an `appsec dast` CLI subcommand.
 - `poll-integrations`: Polls configured external ticketing/PR integration sources and reconciles finding/remediation status in external `$APPSEC_STATE_DIR` (`infra-engine appsec poll-integrations --help` for provider flags).
 - `retry-integrations`: Retries queued integration webhook/API deliveries stored in external `$APPSEC_STATE_DIR` (`infra-engine appsec retry-integrations --help` for queue/backoff options).
 

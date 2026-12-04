@@ -236,10 +236,6 @@ def adapt_body_for_antigravity(body: str) -> str:
         ("(`Edit` / `Write`)", "(`edit_file` / `write_file`)"),
         ("(`Edit` / `edit_file`", "(`edit_file` / `write_file`"),
         ("`Grep` / `rg`", "`rg` via `run_command`"),
-        (
-            "Open interactive governance, Loopback DAST, or DSSE verification via `appsec_cockpit_url`",
-            "Open the built-in Antigravity MCP App (`ui://appsec-cockpit/cockpit.html` via `appsec_status`/`appsec_scan`/`appsec_domain_audit`/`appsec_redteam`/`appsec_crosswalk`/`appsec_verify_fix`/`appsec_remediate`/`appsec_gate`/`appsec_portfolio`, or `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set)",
-        ),
     )
     for old, new in replacements:
         adapted = adapted.replace(old, new)

@@ -962,7 +962,7 @@ pub fn serve<R: BufRead, W: Write + Send>(
                                 "version": VERSION
                             },
                             "instructions": format!(
-                                "AppSec Cockpit MCP server (16 model-visible tools + 4 app-only UI helpers: appsec_ui_findings_page, appsec_ui_state_get, appsec_ui_state_set, appsec_ui_history + ui://appsec-cockpit/cockpit.html MCP App; roots_aware={client_supports_roots}). Always pass explicit `project` path to target repository; all AppSec databases, DSSE keys, and Cockpit logs remain strictly external to target repositories."
+                                "AppSec Cockpit MCP server (14 model-visible tools + 4 app-only UI helpers: appsec_ui_findings_page, appsec_ui_state_get, appsec_ui_state_set, appsec_ui_history + ui://appsec-cockpit/cockpit.html MCP App; roots_aware={client_supports_roots}). Always pass explicit `project` path to target repository; all AppSec databases, DSSE keys, and UI state remain strictly external to target repositories."
                             )
                         }
                     });
@@ -1456,7 +1456,7 @@ mod tests {
         assert_eq!(resps.len(), 5);
         assert!(resps[0].get("result").is_some());
         assert_eq!(resps[1]["result"], json!({}));
-        assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 18);
         assert_eq!(resps[3]["result"]["resources"].as_array().unwrap().len(), 1);
         assert_eq!(resps[4]["error"]["code"], -32602);
 

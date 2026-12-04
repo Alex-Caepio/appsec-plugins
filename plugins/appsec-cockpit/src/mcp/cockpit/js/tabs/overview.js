@@ -1459,26 +1459,6 @@
       ? "<span class='pill warning stale-pill' title='Workspace changed after remediation or fix verification; refresh Scan/Gate'>Stale</span>"
       : "";
 
-    const cockpit = (status && status.cockpit && typeof status.cockpit === "object")
-      ? status.cockpit
-      : (data.cockpit && typeof data.cockpit === "object" ? data.cockpit : null);
-    const cockpitRunning = Boolean(cockpit && cockpit.running);
-    const cockpitUrl = (cockpit && cockpit.url) || "";
-    const sourceAvail = Boolean((status && status.cockpit_source_available) || data.cockpit_source_available);
-    const hasSourceField = Boolean((status && Object.prototype.hasOwnProperty.call(status, "cockpit_source_available")) || Object.prototype.hasOwnProperty.call(data, "cockpit_source_available"));
-
-    let cockpitStatusHtml = "";
-    if (cockpitRunning && cockpitUrl) {
-      const linkPart = state.hostCapabilities.openLinks && isHttpUrl(cockpitUrl)
-        ? "<a href='#' class='link-btn open-url-btn' data-url='" + esc(cockpitUrl) + "'>" + esc(cockpitUrl) + "</a>"
-        : "<span class='mono'>" + esc(cockpitUrl) + "</span>";
-      cockpitStatusHtml = "<div class='actions-row'><span class='pill success'>Running</span>" + linkPart + "</div>";
-    } else if (sourceAvail) {
-      cockpitStatusHtml = "<div class='actions-row'><span class='pill neutral'>Stopped</span><span class='muted'>Loopback Web UI ready</span></div>";
-    } else if (hasSourceField) {
-      cockpitStatusHtml = "<span class='muted'>Unavailable (using built-in MCP App)</span>";
-    }
-
     const engineMissing = Boolean(status && status.engine_ready === false);
     const engineInfo = (status && status.infra_engine && status.infra_engine.path)
       ? status.infra_engine.path + (status.infra_engine.source ? " (" + status.infra_engine.source + ")" : "")
@@ -1523,19 +1503,8 @@
       ? "<button type='button' id='ov-ci-toggle-btn'>" + (state.ovCiOpen ? "Hide CI Gate YAML" : "CI Gate YAML\u2026") + "</button>"
       : "";
 
-    const webUiBtns = (hasTools && projDisplay)
-      ? (cockpitRunning
-          ? ((cockpitUrl && state.hostCapabilities.openLinks && isHttpUrl(cockpitUrl)
-                ? "<button type='button' class='open-url-btn' data-url='" + esc(cockpitUrl) + "'>Open Web UI</button>"
-                : "") +
-              "<button type='button' id='ov-cockpit-stop-btn' class='busy-lock'>Stop Web UI</button>")
-          : (sourceAvail
-              ? "<button type='button' id='ov-cockpit-start-btn' class='busy-lock'>Start Web UI</button>"
-              : ""))
-      : "";
-
-    const envActionsHtml = (ensureEngineBtn || syncTiMenuHtml || ciToggleBtn || webUiBtns)
-      ? "<div class='env-actions'>" + ensureEngineBtn + syncTiMenuHtml + ciToggleBtn + webUiBtns + "</div>"
+    const envActionsHtml = (ensureEngineBtn || syncTiMenuHtml || ciToggleBtn)
+      ? "<div class='env-actions'>" + ensureEngineBtn + syncTiMenuHtml + ciToggleBtn + "</div>"
       : "";
 
     return "<div class='card'>" +
@@ -1557,7 +1526,6 @@
         (engineInfo ? "<div class='kv-key'>Engine</div><div class='kv-val mono'>" + esc(engineInfo) + (engineErr ? " <span class='text-danger'>(" + esc(engineErr) + ")</span>" : "") + "</div>" : "") +
         "<div class='kv-key'>Threat Intel</div><div class='kv-val mono'>" + esc(tiSummary) + "</div>" +
         (sourceScan && sourceScan.dependencies_count != null ? "<div class='kv-key'>SBOM Deps</div><div class='kv-val mono'>" + esc(sourceScan.dependencies_count) + "</div>" : "") +
-        (cockpitStatusHtml ? "<div class='kv-key'>Web UI</div><div class='kv-val'>" + cockpitStatusHtml + "</div>" : "") +
       "</div>" +
       envActionsHtml +
       renderCiPreviewPanelHtml(hasTools, canMsg) +
@@ -2177,29 +2145,6 @@
           "\n```yaml\n" + ci.template + "\n```"
         ].filter(Boolean).join("\n");
         sendAiMessage(prompt);
-        return;
-      }
-
-      const startWebBtn = ev.target.closest("#ov-cockpit-start-btn");
-      if (startWebBtn) {
-        const proj = syncOverviewProjectFromInput();
-        if (!proj) {
-          showBanner("Enter a target project directory path first.", "warning");
-          return;
-        }
-        const args = { project: proj, start: true };
-        if (state.stateDir) args.state_dir = state.stateDir;
-        await invokeOverviewTool("appsec_cockpit_url", args, "Starting Cockpit Web UI...");
-        return;
-      }
-
-      const stopWebBtn = ev.target.closest("#ov-cockpit-stop-btn");
-      if (stopWebBtn) {
-        const proj = syncOverviewProjectFromInput();
-        const args = {};
-        if (proj) args.project = proj;
-        if (state.stateDir) args.state_dir = state.stateDir;
-        await invokeOverviewTool("appsec_cockpit_stop", args, "Stopping Cockpit Web UI...");
         return;
       }
 

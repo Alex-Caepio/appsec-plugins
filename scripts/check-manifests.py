@@ -47,9 +47,9 @@ def parse_schema_mcp_tools(repo_root: pathlib.Path) -> tuple[list[str], list[str
         raise AssertionError("Unable to parse tools_list() block from schema.rs")
     block = tools_block_match.group(1)
     model_tools = re.findall(r'name:\s*"(appsec_[a-z0-9_]+)"', block)
-    if len(model_tools) != 16 or len(set(model_tools)) != 16:
+    if len(model_tools) != 14 or len(set(model_tools)) != 14:
         raise AssertionError(
-            f"Expected 16 unique model MCP tools in schema.rs, found {len(model_tools)}: {model_tools}"
+            f"Expected 14 unique model MCP tools in schema.rs, found {len(model_tools)}: {model_tools}"
         )
     for cname in ui_const_names:
         if f"name: {cname}" not in block:
@@ -500,7 +500,7 @@ def main() -> int:
             raise AssertionError(f"AGENTS.md missing MCP tool `{tool}`")
     if "ui://appsec-cockpit/cockpit.html" not in agents_text:
         raise AssertionError("AGENTS.md missing `ui://appsec-cockpit/cockpit.html`")
-    print("[OK] antigravity/appsec-cockpit/rules/AGENTS.md lists all 20 schema.rs MCP tools & MCP App URI")
+    print("[OK] antigravity/appsec-cockpit/rules/AGENTS.md lists all 18 schema.rs MCP tools & MCP App URI")
 
     p_launch = repo_root / "plugins" / "appsec-cockpit" / "scripts" / "run-appsec-cockpit"
     a_launch = repo_root / "antigravity" / "appsec-cockpit" / "scripts" / "run-appsec-cockpit"

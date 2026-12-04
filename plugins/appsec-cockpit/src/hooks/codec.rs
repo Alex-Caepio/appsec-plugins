@@ -4,11 +4,7 @@ use crate::engine;
 use crate::engine::env::{Env, SystemEnv};
 use crate::engine::state::canonical_or_missing_with_env;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fs, path::PathBuf};
 
 pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
@@ -312,16 +308,6 @@ pub fn is_subagent_tool(name: &str) -> bool {
     matches!(name, "agent" | "task" | "invoke_subagent" | "spawn_agent")
 }
 
-fn probe_live_cockpit_url(state_dir: &Path) -> Option<String> {
-    engine::probe_cockpit_health(
-        state_dir,
-        true,
-        Duration::from_millis(150),
-        Duration::from_millis(250),
-    )
-    .map(|health| health.url)
-}
-
 pub fn build_boundary_context(
     roots: &[PathBuf],
     event: HookEvent,
@@ -366,9 +352,6 @@ pub fn build_boundary_context(
     );
     if let Some(state_dir) = &ext_state {
         parts.push(format!("External AppSec state: `{}`.", state_dir.display()));
-        if let Some(url) = probe_live_cockpit_url(state_dir) {
-            parts.push(format!("Cockpit URL: {url}."));
-        }
     }
     if has_repo_audit {
         parts.push(

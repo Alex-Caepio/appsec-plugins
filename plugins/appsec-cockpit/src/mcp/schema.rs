@@ -1,11 +1,10 @@
-//! MCP tool specifications (16 model-visible tools + 4 app-only UI helpers), Antigravity UI entrypoints, and schema-driven validation.
+//! MCP tool specifications (14 model-visible tools + 4 app-only UI helpers), Antigravity UI entrypoints, and schema-driven validation.
 
 use super::ui::UI_RESOURCE_URI;
 use serde_json::{Map, Value, json};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-pub const DEFAULT_COCKPIT_PORT: u16 = 18766;
 pub const UI_PAGE_TOOL_NAME: &str = "appsec_ui_findings_page";
 pub const UI_STATE_GET_TOOL_NAME: &str = "appsec_ui_state_get";
 pub const UI_STATE_SET_TOOL_NAME: &str = "appsec_ui_state_set";
@@ -105,13 +104,13 @@ pub fn canonical_tool_name(name: &str) -> &str {
     }
 }
 
-/// Exact 16 model-visible `appsec_*` MCP tools plus 4 UI-only helpers advertised via `tools/list`.
+/// Exact 14 model-visible `appsec_*` MCP tools plus 4 app-only UI helpers advertised via `tools/list`.
 pub fn tools_list() -> Vec<Value> {
     vec![
         tool_spec(ToolMetaCfg {
             name: "appsec_status",
             title: "AppSec Cockpit Status",
-            description: "Report appsec-cockpit version, resolved infra-engine binary, external state directory, Cockpit URL if running, and optional portfolio posture summary for a project.",
+            description: "Report appsec-cockpit version, resolved infra-engine binary, external state directory, and optional portfolio posture summary for a project.",
             properties: json!({
                 "project": {"type": "string", "description": "Target project directory path (optional)."},
                 "state_dir": {"type": "string", "description": "Optional external AppSec state directory outside project."}
@@ -419,43 +418,6 @@ pub fn tools_list() -> Vec<Value> {
             ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
-            name: "appsec_cockpit_url",
-            title: "Start or Check Cockpit Web UI",
-            description: "Check or start the loopback AppSec Cockpit Web UI (`infra-engine serve serve`) with PID/log stored in external state_dir and return clickable URL.",
-            properties: json!({
-                "project": {"type": "string", "description": "Existing target project root directory."},
-                "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
-                "port": {"type": "integer", "minimum": 0, "maximum": 65535, "description": "Loopback port (default 18766, or 0/auto free port)."},
-                "start": {"type": "boolean", "description": "Start server if not running (default: true). Pass false to check status only."}
-            }),
-            required: vec!["project"],
-            read_only: false,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-            ui_uri: None,
-            ui_entrypoints: false,
-            ui_visibility: None,
-        }),
-        tool_spec(ToolMetaCfg {
-            name: "appsec_cockpit_stop",
-            title: "Stop Cockpit Web UI",
-            description: "Stop the loopback AppSec Cockpit Web UI process tracked in external state_dir and reap/clean PID state.",
-            properties: json!({
-                "project": {"type": "string", "description": "Target project root directory (optional if `state_dir` is provided)."},
-                "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
-                "force": {"type": "boolean", "description": "Force stop (SIGKILL) if graceful termination does not exit."}
-            }),
-            required: vec![],
-            read_only: false,
-            destructive: true,
-            idempotent: true,
-            open_world: false,
-            ui_uri: None,
-            ui_entrypoints: false,
-            ui_visibility: None,
-        }),
-        tool_spec(ToolMetaCfg {
             name: "appsec_ensure_engine",
             title: "Verify or Provision infra-engine",
             description: "Verify or auto-provision the SHA-256 verified infra-engine Release binary.",
@@ -731,7 +693,7 @@ mod tests {
     #[test]
     fn tools_list_has_exact_tools_with_accurate_annotations_and_ui_meta() {
         let list = tools_list();
-        assert_eq!(list.len(), 20);
+        assert_eq!(list.len(), 18);
         let find = |n: &str| list.iter().find(|t| t["name"] == n).unwrap().clone();
 
         assert_eq!(find("appsec_redteam")["annotations"]["readOnlyHint"], false);
@@ -751,14 +713,6 @@ mod tests {
         );
         assert_eq!(
             find("appsec_ci_init")["annotations"]["destructiveHint"],
-            true
-        );
-        assert_eq!(
-            find("appsec_cockpit_stop")["annotations"]["destructiveHint"],
-            true
-        );
-        assert_eq!(
-            find("appsec_cockpit_stop")["annotations"]["idempotentHint"],
             true
         );
         assert_eq!(

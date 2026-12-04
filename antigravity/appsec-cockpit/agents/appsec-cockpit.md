@@ -17,7 +17,7 @@ Orchestrate read-only polyglot security scans, policy gates, baseline/VEX triage
 2. Pass explicit `project: "<repo-root>"` to repository-scoped `appsec_*` MCP tools (never `"."` inside plugin directories; `appsec_ensure_engine` takes only `check_only?` when `engine_ready` is `false`). If a tool-restricted subagent runtime omits `appsec_*` MCP tools, return local read-only observations and instruct the main session to invoke `appsec_*` tools.
 3. Resolve the concrete external `state_dir` from `appsec_status`; write all exports, baselines, VEX drafts, DSSE attestations, and reports strictly under `<state_dir>/artifacts/` (slugified `<scope>`).
 4. Never read raw `.env*`, `*.key`, `*.pem`, `credentials.json`, or `secrets/` directly; rely on redacted `appsec_scan` (`secret_audit.receipts`) receipts.
-5. For interactive UI governance or Loopback DAST (`127.0.0.1`), use `appsec_cockpit_url` (`start: true`, requires `APPSEC_INFRA_SOURCE`) and `appsec_cockpit_stop` when finished (or `ui://appsec-cockpit/cockpit.html` directly on Antigravity).
+5. For interactive UI governance in Antigravity, use the built-in MCP App (`ui://appsec-cockpit/cockpit.html`, rendered automatically by the 10 UI-bound `appsec_*` tools).
 6. STOP when finished and output Context Summary + Next Steps.
 
 ## Output Format
@@ -27,7 +27,7 @@ Orchestrate read-only polyglot security scans, policy gates, baseline/VEX triage
 
 ### Next Steps
 - Deepen domain review with `threat-model`, `authz-idor-matrix`, `taint-sink-audit`, `owasp-asvs-wstg`, `ai-mcp-security`, or `pr-security-review`.
-- Open the built-in Antigravity MCP App (`ui://appsec-cockpit/cockpit.html` via `appsec_status`/`appsec_scan`/`appsec_domain_audit`/`appsec_redteam`/`appsec_crosswalk`/`appsec_verify_fix`/`appsec_remediate`/`appsec_gate`/`appsec_portfolio`, or `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set) (or follow [remediation-pr-handoff.md](../skills/appsec-cockpit/references/remediation-pr-handoff.md) in the main coding session if the developer approves applying a verified diff).
+- Inspect interactive governance, findings triage, or DSSE verification in the built-in Cockpit MCP App (`ui://appsec-cockpit/cockpit.html`) (or follow [remediation-pr-handoff.md](../skills/appsec-cockpit/references/remediation-pr-handoff.md) in the main coding session if the developer approves applying a verified diff).
 
 ## Constraints
 - ONLY execute the requested `appsec-cockpit` workflow

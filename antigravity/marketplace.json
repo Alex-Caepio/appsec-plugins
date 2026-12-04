@@ -8,7 +8,7 @@
     {
       "name": "appsec-cockpit",
       "version": "0.1.1",
-      "description": "Read-only polyglot AppSec workbench (20 MCP tools: 16 model + 4 UI, Antigravity MCP App UI, 11 skills, 11 read-only subagents): deterministic SAST, redacted secrets & SBOM scans, OWASP Top 10 & ASVS 5.0 verification, MCP red-teaming, closed-loop sandbox remediation with DSSE attestations, PR diff gates, and Cockpit Web UI.",
+      "description": "Read-only polyglot AppSec workbench (18 MCP tools: 14 model + 4 app-only UI helpers, built-in Cockpit MCP App UI, 11 skills, 11 read-only subagents): deterministic SAST, redacted secrets & SBOM scans, OWASP Top 10 & ASVS 5.0 verification, MCP red-teaming, closed-loop sandbox remediation with DSSE attestations, portfolio rollup, and PR diff gates.",
       "category": "security",
       "homepage": "https://github.com/Alex-Caepio/appsec-plugins",
       "repository": "https://github.com/Alex-Caepio/appsec-plugins",

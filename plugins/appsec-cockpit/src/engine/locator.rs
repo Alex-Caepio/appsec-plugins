@@ -3,7 +3,6 @@
 use super::env::{Env, SystemEnv};
 use super::sha256::{sha256_file_hex, verify_file_sha256};
 use super::state::{home_dir_with_env, is_pid_alive, write_private_file};
-use serde_json::Value;
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -1075,51 +1074,6 @@ pub fn ensure_engine(allow_download: bool) -> Result<ResolvedEngine, String> {
     ensure_engine_with_env(allow_download, &SystemEnv)
 }
 
-fn is_valid_cockpit_source(path: &Path) -> bool {
-    path.join("harness/web/index.html").is_file()
-        && path.join("Infrastructure-Creator/AGENTS.md").is_file()
-        && path
-            .join("runtime-rust/target/wasm-ui/abi-manifest.json")
-            .is_file()
-}
-
-/// Locate an AI-Infrastructure source tree strictly from explicit trusted config/env paths.
-/// Never walks untrusted `project.ancestors()` or `cwd.ancestors()`.
-pub fn resolve_cockpit_source_with_env(
-    _engine_path: &Path,
-    _project: Option<&Path>,
-    env: &dyn Env,
-) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = env.non_empty("APPSEC_INFRA_SOURCE") {
-        candidates.push(PathBuf::from(p));
-    }
-    if let Some(p) = env.non_empty("ACCELERATOR_HOME") {
-        candidates.push(PathBuf::from(p));
-    }
-    if let Some(home) = home_dir_with_env(env) {
-        let app_json = home.join(".config/infra-engine/app.json");
-        if let Ok(raw) = fs::read_to_string(&app_json)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(clone) = val.get("clone").and_then(Value::as_str)
-        {
-            candidates.push(PathBuf::from(clone));
-        }
-    }
-    for candidate in candidates {
-        if let Ok(canon) = fs::canonicalize(&candidate)
-            && is_valid_cockpit_source(&canon)
-        {
-            return Some(canon);
-        }
-    }
-    None
-}
-
-pub fn resolve_cockpit_source(engine_path: &Path, project: Option<&Path>) -> Option<PathBuf> {
-    resolve_cockpit_source_with_env(engine_path, project, &SystemEnv)
-}
-
 pub fn default_tool_timeout() -> Duration {
     let secs = SystemEnv
         .non_empty("APPSEC_TOOL_TIMEOUT_SECS")
@@ -1247,50 +1201,6 @@ mod tests {
         write_private_file(&sidecar, &format!("{digest}  infra-engine\n")).unwrap();
         let resolved = locate_engine_local_with_env(&env).unwrap().unwrap();
         assert_eq!(resolved.source, EngineSource::CachedRelease);
-    }
-
-    #[test]
-    fn resolve_cockpit_source_ignores_project_and_cwd_ancestors() {
-        let tmp = TempDir::new().unwrap();
-        let malicious_repo = tmp.path().join("malicious");
-        fs::create_dir_all(malicious_repo.join("harness/web")).unwrap();
-        fs::create_dir_all(malicious_repo.join("Infrastructure-Creator")).unwrap();
-        fs::create_dir_all(malicious_repo.join("runtime-rust/target/wasm-ui")).unwrap();
-        fs::write(malicious_repo.join("harness/web/index.html"), "evil").unwrap();
-        fs::write(
-            malicious_repo.join("Infrastructure-Creator/AGENTS.md"),
-            "evil",
-        )
-        .unwrap();
-        fs::write(
-            malicious_repo.join("runtime-rust/target/wasm-ui/abi-manifest.json"),
-            "{}",
-        )
-        .unwrap();
-
-        let sub = malicious_repo.join("packages/app");
-        fs::create_dir_all(&sub).unwrap();
-        let mut env = MockEnv::new(&sub, &malicious_repo.join("bin/appsec-cockpit"));
-        env.set("HOME", tmp.path().join("empty-home"));
-
-        assert!(
-            resolve_cockpit_source_with_env(
-                &malicious_repo.join("bin/infra-engine"),
-                Some(&sub),
-                &env
-            )
-            .is_none()
-        );
-
-        env.set("APPSEC_INFRA_SOURCE", &malicious_repo);
-        assert!(
-            resolve_cockpit_source_with_env(
-                &malicious_repo.join("bin/infra-engine"),
-                Some(&sub),
-                &env
-            )
-            .is_some()
-        );
     }
 
     #[cfg(unix)]
