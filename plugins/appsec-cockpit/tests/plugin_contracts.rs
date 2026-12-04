@@ -3320,6 +3320,34 @@ exit 0
         "ping stalled behind cancelled tool call"
     );
 
+    // Wait for worker `20` to finish unregistering from `active_calls` (guard removes before
+    // sending `result`), so the saturation loop below deterministically starts from 0 in-flight.
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        send_rpc_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": "appsec_status", "arguments": {} }
+            })
+            .to_string(),
+        );
+        let probe = read_rpc_line(&mut reader);
+        assert_eq!(probe["id"], 20);
+        if probe.get("error").is_none() {
+            assert_eq!(probe["result"]["isError"], false);
+            break;
+        }
+        assert_eq!(probe["error"]["code"], -32600);
+        assert!(
+            Instant::now() < drain_deadline,
+            "cancelled request 20 did not release concurrency slot in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     // Saturate `MAX_CONCURRENT_TOOL_CALLS` (`16`) and verify 17th fails fast with `-32000`.
     for cid in 100..116 {
         send_rpc_line(

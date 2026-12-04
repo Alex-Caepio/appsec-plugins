@@ -27,7 +27,7 @@
   "interface": {
     "displayName": "AppSec Cockpit",
     "shortDescription": "Read-only polyglot AppSec cockpit with ASVS 5.0, MCP red-team, PR gates, DSSE remediation & Web UI",
-    "longDescription": "Tri-host AppSec Cockpit plugin for Codex CLI providing 15 MCP tools, 13 headless appsec CLI subcommands, 11 security audit skills, Codex lifecycle safety hooks, external state isolation, OWASP ASVS 4.0/5.0 & compliance crosswalks, 5-family MCP red-teaming, OCI/ELF & IaC/CI-CD audits, loopback DAST, KEV/EPSS/VEX PR differential gates, sandboxed fix verification with Ed25519 DSSE closure attestations, multi-repo portfolio rollups, and the local Cockpit Web UI.",
+    "longDescription": "Tri-host AppSec Cockpit plugin for Codex CLI providing 20 MCP tools (16 model + 4 UI), 13 headless appsec CLI subcommands, 11 security audit skills, Codex lifecycle safety hooks, external state isolation, OWASP ASVS 4.0/5.0 & compliance crosswalks, 5-family MCP red-teaming, OCI/ELF & IaC/CI-CD audits, loopback DAST, KEV/EPSS/VEX PR differential gates, sandboxed fix verification with Ed25519 DSSE closure attestations, multi-repo portfolio rollups, and the built-in MCP App / local Cockpit Web UI.",
     "developerName": "Alex-Caepio",
     "category": "security",
     "capabilities": [

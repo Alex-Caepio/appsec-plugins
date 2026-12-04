@@ -34,34 +34,44 @@ A standalone, tri-host **AppSec Cockpit** plugin marketplace and native extensio
 
 AppSec Cockpit offers two complementary visualization modes while keeping all state in external `$APPSEC_STATE_DIR` (`--state-dir`):
 
-1. **Antigravity MCP App UI (Built-In, Zero Extra Checkout)**: `ui://appsec-cockpit/cockpit.html` (`text/html;profile=mcp-app`, `light-dark()` + `@media (prefers-color-scheme: dark)` + `@media (forced-colors: active)` + reduced-motion support, `ui/request-display-mode` fullscreen/pip transitions, streaming child `notifications/progress` + `#loading-cancel-btn` `notifications/cancelled`, `{ type: "resource_link" }` context attachments, and Command Palette `Ctrl/Cmd+K`) renders **6 interactive tabs** (`Overview`, `Findings`, `ASVS & Crosswalk`, `Remediation & DSSE`, **`Audits & Verify`**, and `Portfolio`) plus normalized **SARIF 2.1.0 view** (`format: "sarif"`), `.trend-sparkline` posture telemetry, `<datalist>` baseline/VEX/git-ref pickers, drawer `n`/`p` stepping + live `.vex-impact-preview`, `.diff-split-panes`, `#port-sbom-panel` SBOM/denied-license exploration, and `<12px` `.cluster-badge-dot` scatter grouping inline or in Antigravity's side pane/sidebar across all **10 UI-bound tools**: `appsec_status`, `appsec_scan`, `appsec_domain_audit`, `appsec_redteam`, `appsec_crosswalk`, `appsec_verify_fix`, `appsec_remediate`, `appsec_gate`, `appsec_portfolio` (`aux_pane` + `global` entrypoints), and `appsec_threat_model`, backed by **4 UI-only helpers** (`appsec_ui_findings_page`, `appsec_ui_state_get`, `appsec_ui_state_set`, `appsec_ui_history`).
-2. **Standalone Localhost Cockpit Web UI (Requires `APPSEC_INFRA_SOURCE`)**: Launch via MCP (`appsec_cockpit_url` with `project` and `start: true`, stop via `appsec_cockpit_stop`) or terminal (`run-appsec-cockpit serve start --project /path/to/repo --port 18766`) when `APPSEC_INFRA_SOURCE` / `ACCELERATOR_HOME` points to a checkout supplying `harness/web/index.html`, `Infrastructure-Creator/AGENTS.md`, and `runtime-rust/target/wasm-ui/abi-manifest.json`.
-
-> **Preview Screenshot Note**: The four reference screenshots below (`docs/screenshots/01`–`04.png`) come from an earlier `AI-Infrastructure` development preview of the standalone Web UI and remain unrecaptured in this release. They still reflect the historical `AI Infrastructure / Harness` sidebar, an unconfigured `origin/codex/run-working-memory-pilot` git status banner, a sample `verification_failed` sandbox state in `02`, `/tmp/cockpit-shot-work/` sample paths in `04`, and narrow-viewport button wrapping in `01`.
+1. **Antigravity MCP App UI (Built-In, Zero Extra Checkout)**: `ui://appsec-cockpit/cockpit.html` (`text/html;profile=mcp-app`) ships directly inside the MCP server and renders inside Antigravity inline panes, side panes, or full-screen views with adaptive Light/Dark, high-contrast (`forced-colors`), and reduced-motion themes, fullscreen/PiP display-mode switching, live child progress notifications with cancellation, `⌘K` Command Palette, and context attachments. It organizes workflows into **6 interactive tabs** (`Overview`, `Findings`, `ASVS & Crosswalk`, `Remediation & DSSE`, `Audits & Verify`, and `Portfolio`) plus a normalized **SARIF 2.1.0 view** across all **10 UI-bound tools** (`appsec_status`, `appsec_scan`, `appsec_domain_audit`, `appsec_redteam`, `appsec_crosswalk`, `appsec_verify_fix`, `appsec_remediate`, `appsec_gate`, `appsec_portfolio` with `aux_pane` + `global` sidebar entrypoints, and `appsec_threat_model`), backed by **4 UI-only helpers** (`appsec_ui_findings_page`, `appsec_ui_state_get`, `appsec_ui_state_set`, `appsec_ui_history`).
+2. **Standalone Localhost Cockpit Web UI (Optional, Requires `APPSEC_INFRA_SOURCE`)**: Launch via MCP (`appsec_cockpit_url` with `project` and `start: true`, stop via `appsec_cockpit_stop`) or terminal (`run-appsec-cockpit serve start --project /path/to/repo --port 18766`) when `APPSEC_INFRA_SOURCE` / `ACCELERATOR_HOME` points to a local checkout supplying `harness/web/index.html`, `Infrastructure-Creator/AGENTS.md`, and `runtime-rust/target/wasm-ui/abi-manifest.json`.
 
 ### 1. Security Posture & Release Sign-Off Gate
 
-Tracks unique deduplicated vs. raw findings, severity breakdown (`Critical` / `High` / `Medium` / `Low`), SLA aging, redacted secret receipts (`Blocked` / `Warnings`), ASVS control readiness, and interactive release gate blockers (`RELEASE SIGN-OFF: BLOCKED`), with **Export Sign-Off**, **Sign-Off (DSSE)**, **Sign-Off (in-toto)**, and **Verify Attestation** actions.
+Tracks unique deduplicated vs. raw findings, severity distribution (`Critical` / `High` / `Medium` / `Low` / `Info`), multi-run posture & risk trend sparklines, redacted secret receipts (`2`+ masked indicators without leaking raw credentials), Attack Surface & STRIDE Threat Model summaries, and an interactive **Release Gate** policy & blocker matrix (`fail_on`, `fail_on_kev`, `fail_on_epss`, `fail_on_sla_breach`, `deny_license`, `max_open`, `baseline_diff`).
 
 ![AppSec Cockpit Posture & Release Sign-Off Overview](docs/screenshots/01-posture-overview.png)
 
-### 2. Findings Workbench & Detached Sandbox Auto-Remediation
+### 2. Findings Workbench & Triage Drawer
 
-Correlates findings across scanners (`infra-graph`, `secret-audit`, `ai-mcp-audit`, `mcp-redteam`), annotates each issue with **CWE**, **OWASP Top 10:2021**, **API Top 10:2023**, **LLM Top 10**, **ASVS**, and **WSTG** tags, and supports **Propose Fix Diff → Sandbox Verify & Attest → Ed25519 DSSE Closure Verification** against a detached temporary sandbox copy (`Target files untouched`) with explicit regression check visibility.
+Correlates deduplicated findings across scanners (`sast-taint`, `authz-matrix`, `ai-mcp-audit`, `sca-osv`, `iac-cicd-audit`, `crypto-audit`, `sca-sbom`), annotates each record with **CWE**, **OWASP Top 10:2021**, **API Top 10:2023**, **LLM Top 10**, **ASVS 5.0**, **CISA KEV**, **EPSS**, and **SLA** badges, separates redacted **Secret Receipts**, and opens a keyboard-navigable (`n`/`p`) **Detail Drawer** with evidence snippets, remediation guidance, OpenVEX / CycloneDX VEX blocker impact previews, crosswalk jumps, and one-click sandbox remediation or verification.
 
-![AppSec Cockpit Findings Workbench and Detached Sandbox Auto-Remediation](docs/screenshots/02-findings-remediation.png)
+![AppSec Cockpit Findings Workbench and Detail Drawer](docs/screenshots/02-findings-remediation.png)
 
 ### 3. OWASP ASVS 4.0 / 5.0 & Compliance Crosswalk
 
-Evaluates **OWASP ASVS 4.0** (`V1`–`V14`) and **ASVS 5.0** (`V1`–`V17`, including `ASVS5-*` agentic and supply-chain controls), linking live findings, regression proof telemetry (`Proofs: pass / fail`), and CWE identifiers directly into cross-framework compliance readiness across **NIST SSDF SP 800-218**, **PCI-DSS v4.0**, **SOC 2 Trust Services**, and **ISO/IEC 27001:2022 Annex A**, with Markdown, JSON, and DSSE exports.
+Evaluates **OWASP ASVS 4.0** (`V1`–`V14`) and **ASVS 5.0** (`V1`–`V17`, including agentic/MCP and supply-chain controls) with side-by-side **ASVS v4 vs. v5 Delta** tracking, cross-framework readiness across **NIST SSDF SP 800-218**, **PCI-DSS v4.0**, **SOC 2 Trust Services**, and **ISO/IEC 27001:2022 Annex A**, expandable control rows linking open/closed findings and CWE/ASVS identifiers, and Markdown/JSON export.
 
 ![AppSec Cockpit OWASP ASVS 5.0 and Compliance Crosswalk](docs/screenshots/03-owasp-asvs-crosswalk.png)
 
-### 4. Multi-Repository Portfolio Rollup & Risk Heatmap
+### 4. Detached Sandbox Auto-Remediation & Ed25519 DSSE Attestation
 
-Aggregates AppSec posture across multiple standalone or monorepo projects (`works without system.json`), surfacing a searchable repository risk & deduplication heatmap, cross-repo **CVE / Package / SPDX License** filtering, cross-repository compliance readiness rollup, and **DSSE Portfolio Sign-Off**.
+Generates targeted fix patches in an isolated sandbox copy (`Isolated Sandbox`, `Repo Untouched`), renders unified and **Split-Pane Side-by-Side Diffs** with token-level intra-line highlighting, executes multi-stage **Regression Checks** (`appsec-verify-fix`, test suite, typecheck, secret audit), and seals every verified patch in an inspectable **Ed25519 DSSE / `in-toto` Closure Attestation**.
 
-![AppSec Cockpit Multi-Repository Portfolio Rollup and Risk Heatmap](docs/screenshots/04-portfolio-rollup.png)
+![AppSec Cockpit Detached Sandbox Remediation Split Diff and DSSE Attestation](docs/screenshots/05-remediation-dsse.png)
+
+### 5. Domain Audits, MCP Adversarial Red-Team & Fix Verification
+
+Unifies **Fix Closure Verification** (`closed_structurally`, AST taint/sink elimination checks, direct `Re-verify` and `Re-run Gate` closed-loop actions), **Domain Security Audits** (`ai_mcp`, `iac_cicd`, `oci_elf`, `crypto`, supply chain), and **5-Family MCP Adversarial Red-Team** probes (`prompt_injection`, `path_traversal`, `ssrf_loopback`, `schema_confusion`, tool abuse) behind filterable status breakdown telemetry.
+
+![AppSec Cockpit Domain Audits, MCP Red-Team and Fix Closure Verification](docs/screenshots/06-audits-verify.png)
+
+### 6. Multi-Repository Portfolio Rollup, Risk Scatter & SBOM Explorer
+
+Aggregates AppSec posture across standalone or monorepo projects (`Repositories`, `Open Findings`, `Avg ASVS Readiness`, `Blocked Gates`, `SLA / KEV`), surfacing a **Posture Trend Sparkline**, **Cross-Repository Compliance Rollup**, a quadrant-locked **Risk vs. ASVS Readiness** scatter plot with non-overlapping cluster badges, and cross-repo **CVE / Package / SPDX Denied License** filtering.
+
+![AppSec Cockpit Multi-Repository Portfolio Rollup and Risk Scatter](docs/screenshots/04-portfolio-rollup.png)
 
 ---
 
@@ -373,7 +383,7 @@ appsec-plugins/
 ├── scripts/
 │   ├── check-manifests.py                     # Validates all 12 JSON manifests, hook schemas, rules & scripts
 │   └── sync-skills.py                         # Deterministic sync/check between plugins/ and antigravity/
-├── docs/screenshots/                          # Reference Cockpit Web UI screenshots (4 PNGs)
+├── docs/screenshots/                          # Reference AppSec Cockpit UI screenshots (6 PNGs)
 ├── antigravity/                               # Native Google Antigravity extension & reproducible zip packager
 │   ├── README.md                              # Antigravity packaging & install guide
 │   ├── marketplace.json                       # Pinned Release URL + SHA-256 marketplace index
