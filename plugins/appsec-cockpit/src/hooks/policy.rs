@@ -3,10 +3,13 @@
 pub use super::paths::*;
 
 use super::lexer::{
-    ShellToken, expand_shell_vars, extract_heredocs, extract_shell_c_script, split_shell_pipelines,
-    split_shell_segments, tokenize_shell_tokens, tokenize_shell_words, unwrap_command_prefix,
+    ParsedPipeline, ShellToken, expand_shell_vars, expand_shell_vars_variants_checked,
+    extract_shell_c_script_with_pos, is_shell_whitespace, join_shell_args,
+    parse_shell_pipelines_with_heredocs_checked, split_powershell_pipelines_checked,
+    split_shell_segments, tokenize_powershell_words, tokenize_shell_tokens_checked,
+    tokenize_shell_words, unwrap_command_prefix,
 };
-use crate::engine::{self, home_dir};
+use crate::engine::{self, canonical_or_missing, home_dir};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -165,7 +168,13 @@ fn is_shell_write_verb(verb_base: &str) -> bool {
             | "chown"
             | "tar"
             | "bsdtar"
+            | "zip"
             | "unzip"
+            | "7z"
+            | "cpio"
+            | "gzip"
+            | "bzip2"
+            | "xz"
             | "dd"
             | "rm"
             | "rmdir"
@@ -351,19 +360,21 @@ fn has_inline_eval_flag(verb_base: &str, args: &[String]) -> bool {
             if a == "--" || a == "-" {
                 break;
             }
-            if a == "-m" || a.starts_with("-m") {
-                return false;
-            }
             if a.starts_with("-W") || a.starts_with("-X") {
-                if a.len() == 2 {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                i += if a.len() == 2 { 2 } else { 1 };
                 continue;
             }
-            if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c') {
-                return true;
+            if a.starts_with('-') && !a.starts_with("--") {
+                for ch in a[1..].chars() {
+                    if ch == 'c' {
+                        return true;
+                    }
+                    if ch == 'm' {
+                        return false;
+                    }
+                }
+                i += 1;
+                continue;
             }
             if !a.starts_with('-') {
                 return false;
@@ -439,7 +450,12 @@ fn has_inline_eval_flag(verb_base: &str, args: &[String]) -> bool {
     false
 }
 
-fn check_python_module_args(verb_base: &str, args: &[String], roots: &[PathBuf]) -> Option<String> {
+fn check_python_module_args(
+    verb_base: &str,
+    args: &[String],
+    roots: &[PathBuf],
+    cwd: Option<&Path>,
+) -> Option<String> {
     let norm = normalize_verb_base(verb_base);
     if !(norm.starts_with("python") || norm.starts_with("pypy")) {
         return None;
@@ -451,19 +467,22 @@ fn check_python_module_args(verb_base: &str, args: &[String], roots: &[PathBuf])
             break;
         }
         if a.starts_with("-W") || a.starts_with("-X") {
-            if a.len() == 2 {
-                i += 2;
-            } else {
-                i += 1;
-            }
+            i += if a.len() == 2 { 2 } else { 1 };
             continue;
         }
-        if a == "-m" || a.starts_with("-m") {
-            let (mod_name, rest_start) = if a == "-m" {
+        if a.starts_with('-')
+            && !a.starts_with("--")
+            && let Some(m_byte) = a[1..].find('m')
+        {
+            if a[1..1 + m_byte].contains('c') {
+                return None;
+            }
+            let after_m = &a[1 + m_byte + 1..];
+            let (mod_name, rest_start) = if after_m.is_empty() {
                 let next = args.get(i + 1)?;
                 (next.as_str(), i + 2)
             } else {
-                (&a[2..], i + 1)
+                (after_m, i + 1)
             };
             let mod_lc = mod_name.to_ascii_lowercase();
             let rest = &args[rest_start..];
@@ -471,6 +490,12 @@ fn check_python_module_args(verb_base: &str, args: &[String], roots: &[PathBuf])
                 return Some(format!(
                     "Running `{verb_base} -m {mod_name}` may serve secret repository files over HTTP and is blocked."
                 ));
+            }
+            if mod_lc == "timeit" {
+                let joined = rest.join(" ");
+                if let Some(reason) = check_inline_body(verb_base, &joined, roots, cwd, true) {
+                    return Some(reason);
+                }
             }
             let is_stdlib_file_mod = matches!(
                 mod_lc.as_str(),
@@ -489,20 +514,30 @@ fn check_python_module_args(verb_base: &str, args: &[String], roots: &[PathBuf])
                     | "fileinput"
                     | "pydoc"
                     | "compileall"
+                    | "doctest"
+                    | "tokenize"
+                    | "difflib"
+                    | "tabnanny"
+                    | "ast"
+                    | "dis"
+                    | "py_compile"
+                    | "pickletools"
+                    | "cprofile"
+                    | "profile"
             );
             if is_stdlib_file_mod {
                 for arg in rest {
-                    if arg_targets_secret(arg, roots, true) {
+                    if arg_targets_secret(arg, roots, cwd, true) {
                         return Some(format!(
                             "Python stdlib module `{mod_name}` targeting sensitive secret file `{arg}` is blocked."
                         ));
                     }
-                    if let Some(reason) = arg_targets_audit_write(arg, roots) {
+                    if let Some(reason) = arg_targets_audit_write(arg, roots, cwd) {
                         return Some(reason);
                     }
                 }
                 if matches!(mod_lc.as_str(), "zipfile" | "tarfile" | "shutil")
-                    && let Some(reason) = check_bulk_dir_exfil(mod_name, rest, roots)
+                    && let Some(reason) = check_bulk_dir_exfil(mod_name, rest, roots, cwd)
                 {
                     return Some(reason);
                 }
@@ -548,7 +583,7 @@ fn extract_arg_path_candidates(arg: &str) -> Vec<String> {
         let mut pos = 1;
         while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
             pos += 1;
-            if pos < bytes.len() {
+            if pos < bytes.len() && arg.is_char_boundary(pos) {
                 let attached = arg[pos..].trim_start_matches(['@', '=']);
                 if !attached.is_empty() {
                     push_unique(attached);
@@ -559,7 +594,12 @@ fn extract_arg_path_candidates(arg: &str) -> Vec<String> {
             }
         }
     }
-    if arg.len() > 7 && arg[..7].eq_ignore_ascii_case("file://") {
+    if arg.len() > 7
+        && arg
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"file://"))
+    {
         let norm = strip_file_uri(arg);
         push_unique(norm.as_ref());
     }
@@ -685,28 +725,99 @@ fn decode_inline_string_escapes(body: &str) -> String {
     out
 }
 
-fn sanitize_safe_env_templates(body: &str) -> String {
-    let merged = collapse_concatenated_string_literals(body);
-    let mut clean = merged;
-    for suffix in [
-        ".env.test.example",
-        ".env.example",
-        ".env.sample",
-        ".env.template",
-        ".env.dist",
-        ".env.schema",
-        ".env.defaults",
-    ] {
-        clean = clean.replace(suffix, "__SAFE_ENV_TEMPLATE__");
+fn is_template_slice_or_mutation(tail: &str) -> bool {
+    let after_quote = tail.trim_start_matches(['\'', '"', '`', ' ', '\t']);
+    if after_quote.starts_with('[') {
+        return true;
     }
-    clean
+    let lc = after_quote.to_ascii_lowercase();
+    [
+        ".slice",
+        ".substr",
+        ".substring",
+        ".split",
+        ".replace",
+        ".removesuffix",
+        ".rstrip",
+        ".strip",
+        ".chop",
+        ".chomp",
+    ]
+    .iter()
+    .any(|m| lc.starts_with(m))
+}
+
+fn sanitize_safe_env_templates(body: &str) -> (String, bool) {
+    let merged = collapse_concatenated_string_literals(body);
+    let mut out = String::with_capacity(merged.len());
+    let mut saw_sliced_template = false;
+    let bytes = merged.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if merged[i..].starts_with(".env.")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            let mut end = i + 5;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'_' | b'-'))
+            {
+                end += 1;
+            }
+            let cand = &merged[i..end];
+            let cand_lc = cand.to_ascii_lowercase();
+            if is_safe_env_template(&cand_lc) {
+                if is_template_slice_or_mutation(&merged[end..]) {
+                    saw_sliced_template = true;
+                    out.push_str(cand);
+                } else {
+                    out.push_str("__SAFE_ENV_TEMPLATE__");
+                }
+                i = end;
+                continue;
+            }
+        }
+        if let Some(ch) = merged[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, saw_sliced_template)
+}
+
+fn contains_boundary_token(haystack: &str, needle: &str, check_code_ext: bool) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let tail = &haystack[end..];
+        let next_word = tail
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .next()
+            .unwrap_or("");
+        let full_ident = format!("{needle}{next_word}");
+        let preceded_by_pub = idx >= 4
+            && matches!(
+                &haystack[idx.saturating_sub(7)..idx],
+                s if s.ends_with("public-") || s.ends_with("public_") || s.ends_with("pub-") || s.ends_with("pub")
+            );
+        if !(check_code_ext && has_non_secret_code_extension(&full_ident)) && !preceded_by_pub {
+            return true;
+        }
+        start = end;
+    }
+    false
 }
 
 fn check_sanitized_inline_body(
     verb_base: &str,
     sanitized: &str,
     roots: &[PathBuf],
+    cwd: Option<&Path>,
     strict_pem: bool,
+    allow_hint_scan: bool,
 ) -> Option<String> {
     for frag in sanitized.split(|ch: char| {
         ch.is_whitespace()
@@ -716,17 +827,23 @@ fn check_sanitized_inline_body(
             )
     }) {
         if !frag.is_empty() {
-            if is_sensitive_secret_path_with_roots(frag, roots, strict_pem)
-                || is_sensitive_secret_glob(frag, roots, strict_pem)
+            if !allow_hint_scan && frag.len() >= 2 && frag.starts_with('/') && frag.ends_with('/') {
+                continue;
+            }
+            if is_sensitive_secret_path_with_cwd(frag, roots, cwd, strict_pem)
+                || is_sensitive_secret_glob_with_cwd(frag, roots, cwd, strict_pem)
             {
                 return Some(format!(
                     "Inline `{verb_base}` access to sensitive secret material (`{frag}`) is blocked."
                 ));
             }
-            if let Some(reason) = check_write_inside_repo_audit_state(frag, roots) {
+            if let Some(reason) = check_write_inside_repo_audit_state_with_cwd(frag, roots, cwd) {
                 return Some(reason);
             }
         }
+    }
+    if !allow_hint_scan {
+        return None;
     }
     let lower = sanitized.to_ascii_lowercase();
     for hint in [
@@ -736,13 +853,6 @@ fn check_sanitized_inline_body(
         "/.env",
         "/.ssh/id_",
         ".ssh/id_",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-        "key.pem",
-        "private.pem",
-        "secret.pem",
         ".aws/credentials",
         ".netrc",
         ".git-credentials",
@@ -759,6 +869,20 @@ fn check_sanitized_inline_body(
             ));
         }
     }
+    for key_hint in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"] {
+        if contains_boundary_token(&lower, key_hint, true) {
+            return Some(format!(
+                "Inline `{verb_base}` access to sensitive secret material (`{key_hint}`) is blocked."
+            ));
+        }
+    }
+    for pem_hint in ["key.pem", "private.pem", "secret.pem"] {
+        if contains_boundary_token(&lower, pem_hint, false) {
+            return Some(format!(
+                "Inline `{verb_base}` access to sensitive secret material (`{pem_hint}`) is blocked."
+            ));
+        }
+    }
     None
 }
 
@@ -766,19 +890,52 @@ fn check_inline_body(
     verb_base: &str,
     body: &str,
     roots: &[PathBuf],
+    cwd: Option<&Path>,
     strict_pem: bool,
 ) -> Option<String> {
-    let raw_sanitized = sanitize_safe_env_templates(body);
-    if let Some(reason) = check_sanitized_inline_body(verb_base, &raw_sanitized, roots, strict_pem)
-    {
+    check_inline_body_with_hints(verb_base, body, roots, cwd, strict_pem, true)
+}
+
+fn check_inline_body_with_hints(
+    verb_base: &str,
+    body: &str,
+    roots: &[PathBuf],
+    cwd: Option<&Path>,
+    strict_pem: bool,
+    allow_hint_scan: bool,
+) -> Option<String> {
+    let (raw_sanitized, sliced) = sanitize_safe_env_templates(body);
+    if sliced {
+        return Some(format!(
+            "Inline `{verb_base}` slicing or mutating `.env` template literal is blocked."
+        ));
+    }
+    if let Some(reason) = check_sanitized_inline_body(
+        verb_base,
+        &raw_sanitized,
+        roots,
+        cwd,
+        strict_pem,
+        allow_hint_scan,
+    ) {
         return Some(reason);
     }
     let decoded = decode_inline_string_escapes(body);
     if decoded != body {
-        let dec_sanitized = sanitize_safe_env_templates(&decoded);
-        if let Some(reason) =
-            check_sanitized_inline_body(verb_base, &dec_sanitized, roots, strict_pem)
-        {
+        let (dec_sanitized, dec_sliced) = sanitize_safe_env_templates(&decoded);
+        if dec_sliced {
+            return Some(format!(
+                "Inline `{verb_base}` slicing or mutating `.env` template literal is blocked."
+            ));
+        }
+        if let Some(reason) = check_sanitized_inline_body(
+            verb_base,
+            &dec_sanitized,
+            roots,
+            cwd,
+            strict_pem,
+            allow_hint_scan,
+        ) {
             return Some(reason);
         }
     }
@@ -788,9 +945,11 @@ fn check_inline_body(
 fn check_state_dir_value_outside_roots(
     state_raw: &str,
     target_roots: &[PathBuf],
+    cwd: Option<&Path>,
 ) -> Option<String> {
     for root in target_roots {
-        let resolved_state = resolve_against_root(state_raw, root);
+        let base_dir = cwd.unwrap_or(root.as_path());
+        let resolved_state = resolve_against_root(state_raw, base_dir);
         if engine::inside_dir(&resolved_state, root) {
             return Some(format!(
                 "AppSec state directory `{state_raw}` resolves inside target project `{}`; pass an external state directory outside the repository.",
@@ -857,20 +1016,41 @@ fn extract_git_subcommand_idx(args: &[String]) -> Option<(usize, &str)> {
 
 fn extract_substitution_inner_tokens(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if !raw.contains("$(") && !raw.contains('`') {
+    if !raw.contains("$(") && !raw.contains('`') && !raw.contains("<(") && !raw.contains(">(") {
         return out;
     }
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+        if (chars[i] == '$' || chars[i] == '<' || chars[i] == '>') && chars.get(i + 1) == Some(&'(')
+        {
             let mut depth = 1usize;
             let mut j = i + 2;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut esc = false;
             while j < chars.len() && depth > 0 {
-                if chars[j] == '(' {
-                    depth += 1;
-                } else if chars[j] == ')' {
-                    depth -= 1;
+                let c = chars[j];
+                if esc {
+                    esc = false;
+                    j += 1;
+                    continue;
+                }
+                if c == '\\' && !in_sq {
+                    esc = true;
+                    j += 1;
+                    continue;
+                }
+                if c == '\'' && !in_dq {
+                    in_sq = !in_sq;
+                } else if c == '"' && !in_sq {
+                    in_dq = !in_dq;
+                } else if !in_sq && !in_dq {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth -= 1;
+                    }
                 }
                 j += 1;
             }
@@ -897,18 +1077,84 @@ fn extract_substitution_inner_tokens(raw: &str) -> Vec<String> {
     out
 }
 
-fn arg_targets_secret(arg: &str, roots: &[PathBuf], strict_pem: bool) -> bool {
+/// Extract `(is_output_proc, inner_cmd)` for `<(...)` and `>(...)` process substitutions inside `arg`.
+fn extract_proc_subst_inners(arg: &str) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    if !arg.contains("<(") && !arg.contains(">(") {
+        return out;
+    }
+    let chars: Vec<char> = arg.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if (chars[i] == '<' || chars[i] == '>') && chars.get(i + 1) == Some(&'(') {
+            let is_output = chars[i] == '>';
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut esc = false;
+            while j < chars.len() && depth > 0 {
+                let c = chars[j];
+                if esc {
+                    esc = false;
+                    j += 1;
+                    continue;
+                }
+                if c == '\\' && !in_sq {
+                    esc = true;
+                    j += 1;
+                    continue;
+                }
+                if c == '\'' && !in_dq {
+                    in_sq = !in_sq;
+                } else if c == '"' && !in_sq {
+                    in_dq = !in_dq;
+                } else if !in_sq && !in_dq {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth -= 1;
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j > i + 2 {
+                let inner: String = chars[i + 2..j - 1].iter().collect();
+                out.push((is_output, inner));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_proc_subst_script_payloads(inner: &str) -> Vec<String> {
+    let mut payloads = Vec::new();
+    for seg in split_shell_segments(inner) {
+        let toks = tokenize_shell_words(&seg);
+        for p in extract_upstream_script_payloads(&toks) {
+            if !payloads.contains(&p) {
+                payloads.push(p);
+            }
+        }
+    }
+    payloads
+}
+
+fn arg_targets_secret(arg: &str, roots: &[PathBuf], cwd: Option<&Path>, strict_pem: bool) -> bool {
     for candidate in extract_arg_path_candidates(arg) {
-        if is_sensitive_secret_path_with_roots(&candidate, roots, strict_pem)
-            || is_sensitive_secret_glob(&candidate, roots, strict_pem)
+        if is_sensitive_secret_path_with_cwd(&candidate, roots, cwd, strict_pem)
+            || is_sensitive_secret_glob_with_cwd(&candidate, roots, cwd, strict_pem)
         {
             return true;
         }
     }
     for sub_tok in extract_substitution_inner_tokens(arg) {
         for candidate in extract_arg_path_candidates(&sub_tok) {
-            if is_sensitive_secret_path_with_roots(&candidate, roots, strict_pem)
-                || is_sensitive_secret_glob(&candidate, roots, strict_pem)
+            if is_sensitive_secret_path_with_cwd(&candidate, roots, cwd, strict_pem)
+                || is_sensitive_secret_glob_with_cwd(&candidate, roots, cwd, strict_pem)
             {
                 return true;
             }
@@ -917,15 +1163,17 @@ fn arg_targets_secret(arg: &str, roots: &[PathBuf], strict_pem: bool) -> bool {
     false
 }
 
-fn arg_targets_audit_write(arg: &str, roots: &[PathBuf]) -> Option<String> {
+fn arg_targets_audit_write(arg: &str, roots: &[PathBuf], cwd: Option<&Path>) -> Option<String> {
     for candidate in extract_arg_path_candidates(arg) {
-        if let Some(reason) = check_write_inside_repo_audit_state(&candidate, roots) {
+        if let Some(reason) = check_write_inside_repo_audit_state_with_cwd(&candidate, roots, cwd) {
             return Some(reason);
         }
     }
     for sub_tok in extract_substitution_inner_tokens(arg) {
         for candidate in extract_arg_path_candidates(&sub_tok) {
-            if let Some(reason) = check_write_inside_repo_audit_state(&candidate, roots) {
+            if let Some(reason) =
+                check_write_inside_repo_audit_state_with_cwd(&candidate, roots, cwd)
+            {
                 return Some(reason);
             }
         }
@@ -940,34 +1188,34 @@ fn has_direct_secret_file(dir: &Path) -> bool {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let lower = name.to_ascii_lowercase();
-        if (lower == ".env" || lower.starts_with(".env.")) && !is_safe_env_template(&lower) {
-            return true;
-        }
         if matches!(
             lower.as_str(),
-            ".netrc"
-                | ".git-credentials"
-                | ".npmrc"
-                | ".pypirc"
-                | ".pgpass"
-                | ".terraform.tfstate"
-                | "terraform.tfstate"
-                | "credentials.json"
-                | ".ssh"
-                | ".aws"
+            ".ssh" | ".aws" | ".docker" | ".kube" | "credentials"
         ) {
+            return true;
+        }
+        if is_sensitive_secret_path(&name, false) {
+            return true;
+        }
+        if scan_key_or_cert_file_is_private(&entry.path()) == Some(true) {
             return true;
         }
     }
     false
 }
 
-fn check_bulk_dir_exfil(verb_base: &str, args: &[String], roots: &[PathBuf]) -> Option<String> {
+fn check_bulk_dir_exfil(
+    verb_base: &str,
+    args: &[String],
+    roots: &[PathBuf],
+    cwd: Option<&Path>,
+) -> Option<String> {
     let mut base_dir_override: Option<PathBuf> = None;
     let mut i = 0;
     let mut positionals: Vec<String> = Vec::new();
     let is_tar = matches!(verb_base, "tar" | "bsdtar");
     let is_zip = verb_base == "zip";
+    let is_7z = verb_base == "7z";
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1004,7 +1252,10 @@ fn check_bulk_dir_exfil(verb_base: &str, args: &[String], roots: &[PathBuf]) -> 
             i += 2;
             continue;
         }
-        if matches!(arg, "-o" | "--output" | "--exclude" | "--exclude-from") {
+        if matches!(
+            arg,
+            "-o" | "--output" | "--exclude" | "--exclude-from" | "-t" | "--target-directory"
+        ) {
             i += 2;
             continue;
         }
@@ -1016,9 +1267,11 @@ fn check_bulk_dir_exfil(verb_base: &str, args: &[String], roots: &[PathBuf]) -> 
         i += 1;
     }
 
-    // For `zip out.zip inputs...`, skip the first positional (output archive) when multiple args exist.
+    // For `zip out.zip inputs...` or `7z a out.7z inputs...`, skip the subcommand/output archive.
     let inspect_slice = if is_zip && positionals.len() > 1 {
         &positionals[1..]
+    } else if is_7z && positionals.len() > 2 && matches!(positionals[0].as_str(), "a" | "u") {
+        &positionals[2..]
     } else {
         &positionals[..]
     };
@@ -1029,20 +1282,35 @@ fn check_bulk_dir_exfil(verb_base: &str, args: &[String], roots: &[PathBuf]) -> 
         if cleaned.is_empty() {
             continue;
         }
-        for root in roots {
+        if is_sensitive_secret_dir_with_cwd(cleaned, roots, cwd) {
+            return Some(format!(
+                "Bulk `{verb_base}` operation on sensitive secret directory `{raw}` is blocked."
+            ));
+        }
+        let check_bases: Vec<&Path> = if let Some(cur) = cwd {
+            vec![cur]
+        } else {
+            roots.iter().map(PathBuf::as_path).collect()
+        };
+        for base in check_bases {
             let resolved = if let Some(ref base_ov) = base_dir_override {
-                let base_resolved = resolve_against_root(&base_ov.to_string_lossy(), root);
+                let base_resolved = resolve_against_root(&base_ov.to_string_lossy(), base);
                 resolve_against_root(cleaned, &base_resolved)
             } else {
-                resolve_against_root(cleaned, root)
+                resolve_against_root(cleaned, base)
             };
-            let is_root_or_ancestor = engine::inside_dir(root, &resolved);
+            let canon_resolved =
+                canonical_or_missing(&resolved).unwrap_or_else(|_| resolved.clone());
+            let is_root_or_ancestor = roots
+                .iter()
+                .any(|root| engine::inside_dir(root, &canon_resolved));
             let is_home = home
                 .as_ref()
-                .is_some_and(|h| resolved == *h || engine::inside_dir(h, &resolved));
+                .is_some_and(|h| canon_resolved == *h || engine::inside_dir(h, &canon_resolved));
             if is_root_or_ancestor
                 || is_home
-                || (resolved.is_dir() && has_direct_secret_file(&resolved))
+                || is_sensitive_secret_dir_with_cwd(&canon_resolved.to_string_lossy(), roots, cwd)
+                || (canon_resolved.is_dir() && has_direct_secret_file(&canon_resolved))
             {
                 return Some(format!(
                     "Bulk `{verb_base}` operation on directory `{raw}` may sweep sensitive secret files."
@@ -1053,18 +1321,127 @@ fn check_bulk_dir_exfil(verb_base: &str, args: &[String], roots: &[PathBuf]) -> 
     None
 }
 
+fn find_matching_sed_brace(chars: &[char], start_after_open: usize) -> Option<usize> {
+    let mut i = start_after_open;
+    let mut depth = 1usize;
+    let mut at_cmd = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            at_cmd = true;
+            continue;
+        }
+        if at_cmd {
+            while i < chars.len()
+                && (matches!(chars[i], ' ' | '\t' | '\n' | ';')
+                    || chars[i].is_ascii_digit()
+                    || matches!(chars[i], '$' | ',' | '+' | '~' | '!'))
+            {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            if chars[i] == '/' {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i = (i + 2).min(chars.len());
+                    } else if chars[i] == '/' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                let delim = chars[i + 1];
+                i += 2;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i = (i + 2).min(chars.len());
+                    } else if chars[i] == delim {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            at_cmd = false;
+            continue;
+        }
+        match c {
+            '{' => {
+                depth += 1;
+                at_cmd = true;
+                i += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                at_cmd = true;
+                i += 1;
+            }
+            ';' | '\n' => {
+                at_cmd = true;
+                i += 1;
+            }
+            's' | 'y' => {
+                let Some(&delim) = chars.get(i + 1) else {
+                    i += 1;
+                    continue;
+                };
+                i += 2;
+                let mut part_idx = 0u8;
+                while i < chars.len() && part_idx < 2 {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                    } else if chars[i] == delim {
+                        part_idx += 1;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            _ => {
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
 fn check_sed_script(
     script: &str,
     roots: &[PathBuf],
+    cwd: Option<&Path>,
     depth: u8,
     vars: &mut HashMap<String, String>,
 ) -> Option<String> {
+    if depth > 8 {
+        return Some("Nested `sed` script depth limit exceeded; failing closed.".to_string());
+    }
     let chars: Vec<char> = script.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ';' || chars[i] == ':') {
+        while i < chars.len() && (chars[i].is_whitespace() || matches!(chars[i], ';' | ':' | '}')) {
             if chars[i] == ':' {
-                while i < chars.len() && !matches!(chars[i], ';' | '\n') {
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
                     i += 1;
                 }
             } else {
@@ -1083,14 +1460,27 @@ fn check_sed_script(
         // Skip optional sed addresses (`1,10`, `$`, `/regex/`, `\c...c`).
         while i < chars.len() {
             let c = chars[i];
-            if c.is_ascii_digit() || matches!(c, '$' | ',' | '+' | '~' | '!' | ' ') {
+            if c.is_ascii_digit() || matches!(c, '$' | ',' | '+' | '~' | '!' | ' ' | '\t') {
                 i += 1;
             } else if c == '/' {
                 i += 1;
                 while i < chars.len() {
                     if chars[i] == '\\' {
-                        i += 2;
+                        i = (i + 2).min(chars.len());
                     } else if chars[i] == '/' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if c == '\\' && i + 1 < chars.len() {
+                let delim = chars[i + 1];
+                i += 2;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i = (i + 2).min(chars.len());
+                    } else if chars[i] == delim {
                         i += 1;
                         break;
                     } else {
@@ -1101,7 +1491,7 @@ fn check_sed_script(
                 break;
             }
         }
-        while i < chars.len() && chars[i] == ' ' {
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
             i += 1;
         }
         if i >= chars.len() {
@@ -1110,6 +1500,15 @@ fn check_sed_script(
         let cmd = chars[i];
         i += 1;
         match cmd {
+            '{' => {
+                if let Some(end) = find_matching_sed_brace(&chars, i) {
+                    let block: String = chars[i..end].iter().collect();
+                    if let Some(reason) = check_sed_script(&block, roots, cwd, depth + 1, vars) {
+                        return Some(reason);
+                    }
+                    i = end + 1;
+                }
+            }
             's' | 'y' => {
                 let Some(&delim) = chars.get(i) else {
                     break;
@@ -1142,10 +1541,16 @@ fn check_sed_script(
                         flags.push(chars[i]);
                         i += 1;
                     }
-                    if flags.contains('e') {
-                        if let Some(reason) =
-                            check_bash_command_depth(&replacement, roots, depth + 1, vars)
-                        {
+                    let pre_w_flags = flags.split_once('w').map_or(flags.as_str(), |(f, _)| f);
+                    if pre_w_flags.contains('e') {
+                        if let Some(reason) = check_bash_command_depth_with_cwd(
+                            &replacement,
+                            roots,
+                            cwd,
+                            depth + 1,
+                            vars,
+                            false,
+                        ) {
                             return Some(reason);
                         }
                         if replacement.contains('&') || replacement.contains('\\') {
@@ -1154,10 +1559,25 @@ fn check_sed_script(
                             );
                         }
                     }
+                    if let Some((_, w_target_raw)) = flags.split_once('w') {
+                        let trimmed = w_target_raw.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(reason) =
+                                check_write_inside_repo_audit_state_with_cwd(trimmed, roots, cwd)
+                            {
+                                return Some(reason);
+                            }
+                            if is_sensitive_secret_path_with_cwd(trimmed, roots, cwd, true) {
+                                return Some(format!(
+                                    "Secret target write via `sed s/.../.../w {trimmed}` is blocked."
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             'r' | 'R' => {
-                while i < chars.len() && chars[i] == ' ' {
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
                     i += 1;
                 }
                 let start = i;
@@ -1166,14 +1586,14 @@ fn check_sed_script(
                 }
                 let path_arg: String = chars[start..i].iter().collect();
                 let trimmed = path_arg.trim();
-                if !trimmed.is_empty() && arg_targets_secret(trimmed, roots, true) {
+                if !trimmed.is_empty() && arg_targets_secret(trimmed, roots, cwd, true) {
                     return Some(format!(
                         "Raw secret read via `sed {cmd} {trimmed}` is blocked."
                     ));
                 }
             }
             'w' | 'W' => {
-                while i < chars.len() && chars[i] == ' ' {
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
                     i += 1;
                 }
                 let start = i;
@@ -1183,10 +1603,12 @@ fn check_sed_script(
                 let path_arg: String = chars[start..i].iter().collect();
                 let trimmed = path_arg.trim();
                 if !trimmed.is_empty() {
-                    if let Some(reason) = check_write_inside_repo_audit_state(trimmed, roots) {
+                    if let Some(reason) =
+                        check_write_inside_repo_audit_state_with_cwd(trimmed, roots, cwd)
+                    {
                         return Some(reason);
                     }
-                    if is_sensitive_secret_path_with_roots(trimmed, roots, true) {
+                    if is_sensitive_secret_path_with_cwd(trimmed, roots, cwd, true) {
                         return Some(format!(
                             "Secret target write via `sed {cmd} {trimmed}` is blocked."
                         ));
@@ -1194,7 +1616,7 @@ fn check_sed_script(
                 }
             }
             'e' => {
-                while i < chars.len() && chars[i] == ' ' {
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
                     i += 1;
                 }
                 let start = i;
@@ -1208,7 +1630,9 @@ fn check_sed_script(
                         "GNU `sed e` pattern-space shell execution is blocked.".to_string(),
                     );
                 }
-                if let Some(reason) = check_bash_command_depth(trimmed, roots, depth + 1, vars) {
+                if let Some(reason) =
+                    check_bash_command_depth_with_cwd(trimmed, roots, cwd, depth + 1, vars, false)
+                {
                     return Some(reason);
                 }
             }
@@ -1225,18 +1649,41 @@ fn check_sed_script(
 fn check_sed_args(
     args: &[String],
     roots: &[PathBuf],
+    cwd: Option<&Path>,
     depth: u8,
     vars: &mut HashMap<String, String>,
 ) -> Option<String> {
     let mut scripts = Vec::new();
+    let mut file_args = Vec::new();
     let mut saw_e_or_f = false;
+    let mut in_place = false;
     let mut i = 0;
+
+    let mut handle_script_file = |f: &str| -> Option<String> {
+        if arg_targets_secret(f, roots, cwd, true) {
+            return Some(format!("Raw secret read via `sed -f {f}` is blocked."));
+        }
+        for (is_out, inner) in extract_proc_subst_inners(f) {
+            if !is_out {
+                for p in extract_proc_subst_script_payloads(&inner) {
+                    if let Some(reason) = check_sed_script(&p, roots, cwd, depth + 1, vars) {
+                        return Some(reason);
+                    }
+                }
+            }
+        }
+        None
+    };
+
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--" {
-            if !saw_e_or_f && let Some(s) = args.get(i + 1) {
+            let mut rest = &args[i + 1..];
+            if !saw_e_or_f && let Some((s, tail)) = rest.split_first() {
                 scripts.push(s.clone());
+                rest = tail;
             }
+            file_args.extend(rest.iter().cloned());
             break;
         }
         if matches!(arg, "-e" | "--expression") {
@@ -1256,42 +1703,107 @@ fn check_sed_args(
         if matches!(arg, "-f" | "--file") {
             saw_e_or_f = true;
             if let Some(f) = args.get(i + 1)
-                && arg_targets_secret(f, roots, true)
+                && let Some(reason) = handle_script_file(f)
             {
-                return Some(format!("Raw secret read via `sed -f {f}` is blocked."));
+                return Some(reason);
             }
             i += 2;
             continue;
         }
         if let Some(f) = arg.strip_prefix("--file=") {
             saw_e_or_f = true;
-            if arg_targets_secret(f, roots, true) {
-                return Some(format!("Raw secret read via `sed --file={f}` is blocked."));
+            if let Some(reason) = handle_script_file(f) {
+                return Some(reason);
             }
             i += 1;
             continue;
         }
-        if arg.starts_with("-i") || arg == "--in-place" || arg.starts_with("--in-place=") {
-            if arg == "-i" && args.get(i + 1).is_some_and(|s| !s.starts_with('-')) {
-                // Note `-i` takes no separate suffix arg in GNU sed unless attached (`-i.bak`).
-            }
+        if arg == "--in-place" || arg.starts_with("--in-place=") {
+            in_place = true;
             i += 1;
             continue;
         }
-        if arg.starts_with('-') {
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let mut consumed = false;
+            for (byte_pos, ch) in arg[1..].char_indices() {
+                let after = &arg[1 + byte_pos + ch.len_utf8()..];
+                match ch {
+                    'e' => {
+                        saw_e_or_f = true;
+                        if after.is_empty() {
+                            if let Some(s) = args.get(i + 1) {
+                                scripts.push(s.clone());
+                            }
+                            i += 2;
+                        } else {
+                            scripts.push(after.to_string());
+                            i += 1;
+                        }
+                        consumed = true;
+                        break;
+                    }
+                    'f' => {
+                        saw_e_or_f = true;
+                        if after.is_empty() {
+                            if let Some(f) = args.get(i + 1)
+                                && let Some(reason) = handle_script_file(f)
+                            {
+                                return Some(reason);
+                            }
+                            i += 2;
+                        } else {
+                            if let Some(reason) = handle_script_file(after) {
+                                return Some(reason);
+                            }
+                            i += 1;
+                        }
+                        consumed = true;
+                        break;
+                    }
+                    'i' => {
+                        in_place = true;
+                        if after.is_empty()
+                            && args
+                                .get(i + 1)
+                                .is_some_and(|s| s.is_empty() || s.starts_with('.'))
+                        {
+                            // Skip BSD/macOS `-i ''` or `-i .bak` separate suffix arg.
+                            i += 2;
+                            consumed = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !consumed {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--") {
             i += 1;
             continue;
         }
         if !saw_e_or_f {
             saw_e_or_f = true;
             scripts.push(arg.to_string());
+        } else {
+            file_args.push(arg.to_string());
         }
         i += 1;
     }
 
     for script in scripts {
-        if let Some(reason) = check_sed_script(&script, roots, depth, vars) {
+        if let Some(reason) = check_sed_script(&script, roots, cwd, depth, vars) {
             return Some(reason);
+        }
+    }
+    if in_place {
+        for f in file_args {
+            if let Some(reason) = arg_targets_audit_write(&f, roots, cwd) {
+                return Some(reason);
+            }
         }
     }
     None
@@ -1316,21 +1828,40 @@ fn is_safe_find_name_pattern(pat: &str) -> bool {
 fn check_find_args(
     args: &[String],
     roots: &[PathBuf],
+    cwd: Option<&Path>,
     depth: u8,
     vars: &mut HashMap<String, String>,
     seen_pipeline_secret: &mut bool,
 ) -> Option<String> {
     let mut name_patterns: Vec<String> = Vec::new();
-    let mut has_or = false;
+    let mut search_paths: Vec<String> = Vec::new();
+    let mut in_predicates = false;
+    let mut unsafe_expr = false;
     let mut follows_symlinks = false;
-    let mut exec_blocks: Vec<Vec<String>> = Vec::new();
+    let mut exec_blocks: Vec<(Vec<String>, bool)> = Vec::new();
+
+    let is_current_safe = |unsafe_expr: bool, follows_symlinks: bool, pats: &[String]| -> bool {
+        !unsafe_expr
+            && !follows_symlinks
+            && !pats.is_empty()
+            && pats.iter().all(|pat| is_safe_find_name_pattern(pat))
+    };
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if !in_predicates && !matches!(arg, "-L" | "-P" | "-H" | "-O" | "-D") {
+            if arg.starts_with('-') || matches!(arg, "!" | "(" | ",") {
+                in_predicates = true;
+            } else {
+                search_paths.push(arg.to_string());
+                i += 1;
+                continue;
+            }
+        }
         match arg {
-            "-o" | "-or" => {
-                has_or = true;
+            "-o" | "-or" | "!" | "-not" | "," => {
+                unsafe_expr = true;
                 i += 1;
             }
             "-L" | "-follow" => {
@@ -1343,12 +1874,14 @@ fn check_find_args(
                 }
                 i += 2;
             }
-            "-fprint" | "-fls" => {
+            "-fprint" | "-fprint0" | "-fls" => {
                 if let Some(target) = args.get(i + 1) {
-                    if let Some(reason) = check_write_inside_repo_audit_state(target, roots) {
+                    if let Some(reason) =
+                        check_write_inside_repo_audit_state_with_cwd(target, roots, cwd)
+                    {
                         return Some(reason);
                     }
-                    if is_sensitive_secret_path_with_roots(target, roots, true) {
+                    if is_sensitive_secret_path_with_cwd(target, roots, cwd, true) {
                         return Some(format!(
                             "Secret target write via `find {arg} {target}` is blocked."
                         ));
@@ -1358,10 +1891,12 @@ fn check_find_args(
             }
             "-fprintf" => {
                 if let Some(target) = args.get(i + 1) {
-                    if let Some(reason) = check_write_inside_repo_audit_state(target, roots) {
+                    if let Some(reason) =
+                        check_write_inside_repo_audit_state_with_cwd(target, roots, cwd)
+                    {
                         return Some(reason);
                     }
-                    if is_sensitive_secret_path_with_roots(target, roots, true) {
+                    if is_sensitive_secret_path_with_cwd(target, roots, cwd, true) {
                         return Some(format!(
                             "Secret target write via `find -fprintf {target}` is blocked."
                         ));
@@ -1370,6 +1905,7 @@ fn check_find_args(
                 i += 3;
             }
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let safe_before = is_current_safe(unsafe_expr, follows_symlinks, &name_patterns);
                 i += 1;
                 let mut sub = Vec::new();
                 while i < args.len() {
@@ -1381,7 +1917,7 @@ fn check_find_args(
                     i += 1;
                 }
                 if !sub.is_empty() {
-                    exec_blocks.push(sub);
+                    exec_blocks.push((sub, safe_before));
                 }
             }
             _ => {
@@ -1390,14 +1926,39 @@ fn check_find_args(
         }
     }
 
-    let safe_name_filter = !has_or
-        && !follows_symlinks
-        && !name_patterns.is_empty()
-        && name_patterns
-            .iter()
-            .all(|pat| is_safe_find_name_pattern(pat));
+    let safe_name_filter = is_current_safe(unsafe_expr, follows_symlinks, &name_patterns);
 
-    for sub in exec_blocks {
+    let targets_secret_search_root = {
+        let paths_to_check: Vec<&str> = if search_paths.is_empty() {
+            vec!["."]
+        } else {
+            search_paths.iter().map(String::as_str).collect()
+        };
+        let home = home_dir();
+        paths_to_check.iter().any(|sp| {
+            if is_sensitive_secret_dir_with_cwd(sp, roots, cwd) {
+                return true;
+            }
+            let base_opt = cwd.or_else(|| roots.first().map(PathBuf::as_path));
+            if let Some(base) = base_opt {
+                let resolved = resolve_against_root(sp, base);
+                let canon = canonical_or_missing(&resolved).unwrap_or(resolved);
+                let is_root_or_ancestor = roots.iter().any(|r| engine::inside_dir(r, &canon));
+                let is_home = home
+                    .as_ref()
+                    .is_some_and(|h| canon == *h || engine::inside_dir(h, &canon));
+                is_root_or_ancestor || is_home || (canon.is_dir() && has_direct_secret_file(&canon))
+            } else {
+                false
+            }
+        })
+    };
+
+    if !safe_name_filter && (targets_secret_search_root || follows_symlinks) {
+        *seen_pipeline_secret = true;
+    }
+
+    for (sub, safe_before) in exec_blocks {
         let sanitized: Vec<String> = sub
             .iter()
             .map(|t| t.replace("{}", "__FIND_ITEM__"))
@@ -1405,7 +1966,9 @@ fn check_find_args(
         if let Some(reason) = check_segment_tokens(
             &sanitized,
             &[],
+            &[],
             roots,
+            cwd,
             depth + 1,
             vars,
             seen_pipeline_secret,
@@ -1422,7 +1985,7 @@ fn check_find_args(
                 || is_shell_binary(&verb_base)
                 || is_script_interpreter(&verb_base);
             let touches_match = sub.iter().any(|t| t.contains("{}"));
-            if !safe_name_filter && reads_files && touches_match {
+            if !safe_before && reads_files && touches_match {
                 return Some(format!(
                     "Unfiltered `find ... -exec {verb_base}` targeting `{}` could expose sensitive secret files.",
                     "{}"
@@ -1434,7 +1997,12 @@ fn check_find_args(
     None
 }
 
-fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Option<String> {
+fn check_grep_args(
+    verb_label: &str,
+    args: &[String],
+    roots: &[PathBuf],
+    cwd: Option<&Path>,
+) -> Option<String> {
     let mut saw_pattern_flag = false;
     let mut pattern_consumed = false;
     let mut after_double_dash = false;
@@ -1460,7 +2028,7 @@ fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Opti
         if !after_double_dash && matches!(arg, "-f" | "--file") {
             saw_pattern_flag = true;
             if let Some(path) = args.get(i + 1)
-                && arg_targets_secret(path, roots, true)
+                && arg_targets_secret(path, roots, cwd, true)
             {
                 return Some(format!(
                     "Raw secret read/exfiltration blocked (`{verb_label}` on `{path}`). Use `appsec_scan` for secret-redacted inspection."
@@ -1471,7 +2039,7 @@ fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Opti
         }
         if !after_double_dash && let Some(path) = arg.strip_prefix("--file=") {
             saw_pattern_flag = true;
-            if arg_targets_secret(path, roots, true) {
+            if arg_targets_secret(path, roots, cwd, true) {
                 return Some(format!(
                     "Raw secret read/exfiltration blocked (`{verb_label}` on `{path}`). Use `appsec_scan` for secret-redacted inspection."
                 ));
@@ -1481,7 +2049,7 @@ fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Opti
         }
         if !after_double_dash && matches!(arg, "-g" | "--glob" | "--include") {
             if let Some(glob) = args.get(i + 1)
-                && is_sensitive_secret_glob(glob, roots, true)
+                && is_sensitive_secret_glob_with_cwd(glob, roots, cwd, true)
             {
                 return Some(format!(
                     "Search pattern `{glob}` targeting sensitive secret files is blocked (`{verb_label}`)."
@@ -1495,7 +2063,7 @@ fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Opti
                 .strip_prefix("--glob=")
                 .or_else(|| arg.strip_prefix("--include="))
         {
-            if is_sensitive_secret_glob(glob, roots, true) {
+            if is_sensitive_secret_glob_with_cwd(glob, roots, cwd, true) {
                 return Some(format!(
                     "Search pattern `{glob}` targeting sensitive secret files is blocked (`{verb_label}`)."
                 ));
@@ -1545,16 +2113,38 @@ fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Opti
             {
                 saw_pattern_flag = true;
                 let attached = &arg[1 + f_pos + 1..];
-                if !attached.is_empty() && arg_targets_secret(attached, roots, true) {
+                if !attached.is_empty() && arg_targets_secret(attached, roots, cwd, true) {
                     return Some(format!(
                         "Raw secret read/exfiltration blocked (`{verb_label}` on `{arg}`). Use `appsec_scan` for secret-redacted inspection."
                     ));
                 } else if attached.is_empty()
                     && let Some(path) = args.get(i + 1)
                 {
-                    if arg_targets_secret(path, roots, true) {
+                    if arg_targets_secret(path, roots, cwd, true) {
                         return Some(format!(
                             "Raw secret read/exfiltration blocked (`{verb_label}` on `{path}`). Use `appsec_scan` for secret-redacted inspection."
+                        ));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            if !arg.starts_with("--")
+                && let Some(g_pos) = arg[1..].find('g')
+            {
+                let attached = &arg[1 + g_pos + 1..];
+                if !attached.is_empty() {
+                    if is_sensitive_secret_glob_with_cwd(attached, roots, cwd, true) {
+                        return Some(format!(
+                            "Search pattern `{attached}` targeting sensitive secret files is blocked (`{verb_label}`)."
+                        ));
+                    }
+                    i += 1;
+                    continue;
+                } else if let Some(glob) = args.get(i + 1) {
+                    if is_sensitive_secret_glob_with_cwd(glob, roots, cwd, true) {
+                        return Some(format!(
+                            "Search pattern `{glob}` targeting sensitive secret files is blocked (`{verb_label}`)."
                         ));
                     }
                     i += 2;
@@ -1577,7 +2167,9 @@ fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Opti
             i += 1;
             continue;
         }
-        if arg_targets_secret(arg, roots, true) {
+        if arg_targets_secret(arg, roots, cwd, true)
+            || is_sensitive_secret_dir_with_cwd(arg, roots, cwd)
+        {
             return Some(format!(
                 "Raw secret read/exfiltration blocked (`{verb_label}` on `{arg}`). Use `appsec_scan` for secret-redacted inspection."
             ));
@@ -1590,6 +2182,7 @@ fn check_grep_args(verb_label: &str, args: &[String], roots: &[PathBuf]) -> Opti
 fn check_git_config_overrides(
     args: &[String],
     roots: &[PathBuf],
+    cwd: Option<&Path>,
     depth: u8,
     vars: &mut HashMap<String, String>,
 ) -> Option<String> {
@@ -1631,12 +2224,17 @@ fn check_git_config_overrides(
                     )
                     || key_lc.starts_with("pager.")
                 {
-                    if let Some(reason) =
-                        check_bash_command_depth(cmd_candidate, roots, depth + 1, vars)
-                    {
+                    if let Some(reason) = check_bash_command_depth_with_cwd(
+                        cmd_candidate,
+                        roots,
+                        cwd,
+                        depth + 1,
+                        vars,
+                        false,
+                    ) {
                         return Some(reason);
                     }
-                    if arg_targets_secret(cmd_candidate, roots, true) {
+                    if arg_targets_secret(cmd_candidate, roots, cwd, true) {
                         return Some(format!(
                             "Git config override `{key}` referencing sensitive secret material is blocked."
                         ));
@@ -1649,7 +2247,7 @@ fn check_git_config_overrides(
     None
 }
 
-fn check_git_log_args(args: &[String], roots: &[PathBuf]) -> Option<String> {
+fn check_git_log_args(args: &[String], roots: &[PathBuf], cwd: Option<&Path>) -> Option<String> {
     let has_patch = args
         .iter()
         .take_while(|a| a.as_str() != "--")
@@ -1691,7 +2289,7 @@ fn check_git_log_args(args: &[String], roots: &[PathBuf]) -> Option<String> {
             i += 1;
             continue;
         }
-        if arg_targets_secret(arg, roots, true) {
+        if arg_targets_secret(arg, roots, cwd, true) {
             return Some(format!(
                 "Raw secret read via `git log -p {arg}` is blocked."
             ));
@@ -1699,6 +2297,66 @@ fn check_git_log_args(args: &[String], roots: &[PathBuf]) -> Option<String> {
         i += 1;
     }
     None
+}
+
+fn format_printf_args(fmt: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        return fmt.to_string();
+    }
+    let mut out = String::new();
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut arg_idx = 0usize;
+    let mut pass = 0usize;
+    loop {
+        let prev_idx = arg_idx;
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '%' && i + 1 < chars.len() {
+                let mut j = i + 1;
+                while j < chars.len() && matches!(chars[j], '-' | '+' | ' ' | '#' | '0'..='9' | '.')
+                {
+                    j += 1;
+                }
+                if let Some(&spec) = chars.get(j) {
+                    match spec {
+                        '%' => {
+                            out.push('%');
+                            i = j + 1;
+                            continue;
+                        }
+                        's' | 'b' | 'q' => {
+                            if let Some(val) = args.get(arg_idx) {
+                                if spec == 'b' {
+                                    out.push_str(&decode_inline_string_escapes(val));
+                                } else {
+                                    out.push_str(val);
+                                }
+                                arg_idx += 1;
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                        'c' | 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'f' | 'e' | 'g' => {
+                            if let Some(val) = args.get(arg_idx) {
+                                out.push_str(val);
+                                arg_idx += 1;
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        pass += 1;
+        if arg_idx >= args.len() || arg_idx == prev_idx || pass >= 64 {
+            break;
+        }
+    }
+    out
 }
 
 fn extract_upstream_script_payloads(upstream_tokens: &[String]) -> Vec<String> {
@@ -1735,14 +2393,35 @@ fn extract_upstream_script_payloads(upstream_tokens: &[String]) -> Vec<String> {
         }
         "printf" => {
             let mut start = 0;
-            if args.first().map(String::as_str) == Some("-v") {
-                start = 2;
+            if let Some(first) = args.first().map(String::as_str) {
+                if first == "-v" {
+                    start = 2;
+                } else if first.starts_with("-v") && first.len() > 2 {
+                    start = 1;
+                }
+            }
+            if args.get(start).map(String::as_str) == Some("--") {
+                start += 1;
             }
             if args.len() <= start {
                 return Vec::new();
             }
-            let raw = args[start..].join(" ");
-            vec![raw.clone(), decode_inline_string_escapes(&raw)]
+            let fmt = &args[start];
+            let fmt_args = &args[start + 1..];
+            let mut out = Vec::new();
+            if fmt_args.is_empty() {
+                out.push(fmt.clone());
+                out.push(decode_inline_string_escapes(fmt));
+            } else {
+                let formatted = format_printf_args(fmt, fmt_args);
+                out.push(formatted.clone());
+                out.push(decode_inline_string_escapes(&formatted));
+                let joined_args = fmt_args.join(" ");
+                if !joined_args.is_empty() && !out.contains(&joined_args) {
+                    out.push(joined_args);
+                }
+            }
+            out
         }
         _ => Vec::new(),
     }
@@ -1755,11 +2434,28 @@ fn shell_has_non_stdin_script_file(args: &[String]) -> bool {
         if arg == "--" {
             return args.get(i + 1).is_some_and(|next| next != "-");
         }
+        if matches!(arg, "--rcfile" | "--init-file") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--rcfile=") || arg.starts_with("--init-file=") {
+            i += 1;
+            continue;
+        }
         if matches!(arg, "-o" | "+o" | "-O" | "+O" | "-c") {
             i += 2;
             continue;
         }
-        if arg.starts_with('-') || arg.starts_with('+') {
+        if (arg.starts_with('-') || arg.starts_with('+')) && !arg.starts_with("--") && arg.len() > 1
+        {
+            if arg.ends_with('o') || arg.ends_with('O') || arg.ends_with('c') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--") || arg.starts_with('+') {
             i += 1;
             continue;
         }
@@ -1788,39 +2484,162 @@ fn interpreter_has_non_stdin_script_file(args: &[String]) -> bool {
     false
 }
 
-pub fn check_bash_command(command: &str, roots: &[PathBuf]) -> Option<String> {
-    let mut vars = HashMap::new();
-
-    for (header, body) in extract_heredocs(command) {
-        for seg in split_shell_segments(&header) {
-            let header_tokens = tokenize_shell_words(&seg);
-            let uw = unwrap_command_prefix(&header_tokens);
-            if let Some(verb_tok) = header_tokens.get(uw.verb_idx) {
-                let raw_verb = verb_tok.trim_start_matches(['(', '{']);
-                let verb_base = normalize_verb_base(raw_verb);
-                if is_shell_binary(&verb_base)
-                    && let Some(reason) = check_bash_command_depth(&body, roots, 1, &mut vars)
-                {
-                    return Some(reason);
-                }
-                if (is_script_interpreter(&verb_base)
-                    || matches!(verb_base.as_str(), "awk" | "gawk" | "mawk" | "nawk" | "sed"))
-                    && let Some(reason) = check_inline_body(&verb_base, &body, roots, true)
-                {
-                    return Some(reason);
-                }
-            }
-        }
+fn resolve_cwd_target(raw: &str, roots: &[PathBuf], cur_cwd: Option<&Path>) -> Option<PathBuf> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return None;
     }
+    let uri_norm = strip_file_uri(cleaned);
+    let expanded = expand_tilde(uri_norm.as_ref());
+    let pb = PathBuf::from(&expanded);
+    if pb.is_absolute() {
+        return Some(canonical_or_missing(&pb).unwrap_or_else(|_| engine::normalize_lexical(&pb)));
+    }
+    if let Some(cur) = cur_cwd {
+        let joined = cur.join(&pb);
+        return Some(
+            canonical_or_missing(&joined).unwrap_or_else(|_| engine::normalize_lexical(&joined)),
+        );
+    }
+    let base = roots
+        .iter()
+        .find(|r| r.join(&pb).exists())
+        .or_else(|| roots.first())?;
+    let joined = base.join(&pb);
+    Some(canonical_or_missing(&joined).unwrap_or_else(|_| engine::normalize_lexical(&joined)))
+}
 
-    check_bash_command_depth(command, roots, 0, &mut vars)
+fn looks_like_powershell(cmd: &str) -> bool {
+    let lc = cmd.to_ascii_lowercase();
+    [
+        "pwsh",
+        "powershell",
+        "get-content",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "select-string",
+        "compress-archive",
+        "expand-archive",
+        "set-content",
+        "out-file",
+        "add-content",
+        "new-item",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+fn parallel_command_before_sep(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == ":::" || a == "::::" {
+            return None;
+        }
+        if a == "--" {
+            return args.get(i + 1).filter(|s| s.as_str() != ":::").cloned();
+        }
+        if matches!(
+            a,
+            "-j" | "--jobs"
+                | "-S"
+                | "--sshlogin"
+                | "-I"
+                | "--replace"
+                | "--colsep"
+                | "-C"
+                | "-N"
+                | "--max-args"
+                | "-n"
+                | "--delimiter"
+                | "-d"
+                | "--tagstring"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a.to_string());
+    }
+    None
+}
+
+fn extract_awk_script_only(
+    args: &[String],
+    roots: &[PathBuf],
+    cwd: Option<&Path>,
+) -> (Option<String>, bool) {
+    let mut saw_f = false;
+    let mut script = None;
+    let mut has_secret_f = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            if !saw_f && script.is_none() {
+                script = args.get(i + 1).cloned();
+            }
+            break;
+        }
+        if matches!(a, "-f" | "--file") {
+            saw_f = true;
+            if let Some(f) = args.get(i + 1)
+                && arg_targets_secret(f, roots, cwd, true)
+            {
+                has_secret_f = true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(f) = a.strip_prefix("--file=").or_else(|| a.strip_prefix("-f"))
+            && !f.is_empty()
+        {
+            saw_f = true;
+            if arg_targets_secret(f, roots, cwd, true) {
+                has_secret_f = true;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(a, "-F" | "-v" | "--field-separator" | "--assign") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += 1;
+            continue;
+        }
+        if !saw_f && script.is_none() {
+            script = Some(a.to_string());
+        }
+        i += 1;
+    }
+    (script, has_secret_f)
+}
+
+pub fn check_bash_command(command: &str, roots: &[PathBuf]) -> Option<String> {
+    check_bash_command_with_cwd(command, roots, None)
+}
+
+pub fn check_bash_command_with_cwd(
+    command: &str,
+    roots: &[PathBuf],
+    initial_cwd: Option<&Path>,
+) -> Option<String> {
+    let mut vars = HashMap::new();
+    check_bash_command_depth_with_cwd(command, roots, initial_cwd, 0, &mut vars, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn check_segment_tokens(
     tokens: &[String],
     token_variants: &[Vec<String>],
+    brace_truncated_flags: &[bool],
     roots: &[PathBuf],
+    cwd: Option<&Path>,
     depth: u8,
     vars: &mut HashMap<String, String>,
     seen_pipeline_secret: &mut bool,
@@ -1828,14 +2647,23 @@ fn check_segment_tokens(
     upstream_segments: &[Vec<String>],
 ) -> Option<String> {
     if depth > 8 {
-        return None;
+        return Some(
+            "Nested shell command recursion limit exceeded; failing closed to protect secret and custody boundaries."
+                .to_string(),
+        );
     }
 
     let uw = unwrap_command_prefix(tokens);
+    let seg_cwd_owned = uw
+        .chdir
+        .as_deref()
+        .and_then(|d| resolve_cwd_target(d, roots, cwd));
+    let seg_cwd = seg_cwd_owned.as_deref().or(cwd);
+
     if record_vars {
         for (k, v) in &uw.env_assignments {
             if k == "APPSEC_STATE_DIR"
-                && let Some(reason) = check_state_dir_value_outside_roots(v, roots)
+                && let Some(reason) = check_state_dir_value_outside_roots(v, roots, seg_cwd)
             {
                 return Some(reason);
             }
@@ -1844,10 +2672,10 @@ fn check_segment_tokens(
     }
 
     for wt in &uw.write_targets {
-        if let Some(reason) = arg_targets_audit_write(wt, roots) {
+        if let Some(reason) = arg_targets_audit_write(wt, roots, seg_cwd) {
             return Some(reason);
         }
-        if is_sensitive_secret_path_with_roots(wt, roots, true) {
+        if is_sensitive_secret_path_with_cwd(wt, roots, seg_cwd, true) {
             return Some(format!(
                 "Write target `{wt}` targeting sensitive secret file is blocked."
             ));
@@ -1859,6 +2687,24 @@ fn check_segment_tokens(
         && !variants.is_empty()
     {
         for variant in variants {
+            if variant.chars().any(is_shell_whitespace) {
+                let tail = join_shell_args(&tokens[uw.verb_idx + 1..]);
+                let recombined = if tail.is_empty() {
+                    variant.clone()
+                } else {
+                    format!("{variant} {tail}")
+                };
+                if let Some(reason) = check_bash_command_depth_with_cwd(
+                    &recombined,
+                    roots,
+                    seg_cwd,
+                    depth + 1,
+                    vars,
+                    false,
+                ) {
+                    return Some(reason);
+                }
+            }
             let mut cloned = tokens.to_vec();
             cloned[uw.verb_idx] = variant.clone();
             let mut empty_vars: Vec<Vec<String>> = vec![Vec::new(); cloned.len()];
@@ -1869,7 +2715,9 @@ fn check_segment_tokens(
             if let Some(reason) = check_segment_tokens(
                 &cloned,
                 &empty_vars,
+                brace_truncated_flags,
                 roots,
+                seg_cwd,
                 depth + 1,
                 vars,
                 seen_pipeline_secret,
@@ -1879,6 +2727,14 @@ fn check_segment_tokens(
                 return Some(reason);
             }
         }
+    }
+
+    if brace_truncated_flags
+        .get(uw.verb_idx)
+        .copied()
+        .unwrap_or(false)
+    {
+        return Some("Truncated brace expansion in command verb; failing closed.".to_string());
     }
 
     // Check shell input redirections (`<`, `<>`) for secret reads,
@@ -1893,9 +2749,19 @@ fn check_segment_tokens(
                     .flat_map(|v| v.iter().map(String::as_str)),
             )
             .collect();
+        let target_truncated = brace_truncated_flags
+            .get(target_idx)
+            .copied()
+            .unwrap_or(false);
         if matches!(pair[0].as_str(), "<" | "<>") {
+            if target_truncated {
+                return Some(
+                    "Truncated brace expansion on input redirection target; failing closed."
+                        .to_string(),
+                );
+            }
             for cand in &candidates {
-                if arg_targets_secret(cand, roots, true) {
+                if arg_targets_secret(cand, roots, seg_cwd, true) {
                     return Some(format!(
                         "Raw secret shell redirection blocked (`{} {}`). Use `appsec_scan` for secret-redacted inspection.",
                         pair[0], cand
@@ -1904,11 +2770,17 @@ fn check_segment_tokens(
             }
         }
         if matches!(pair[0].as_str(), ">" | ">>" | "<>") {
+            if target_truncated {
+                return Some(
+                    "Truncated brace expansion on output redirection target; failing closed."
+                        .to_string(),
+                );
+            }
             for cand in &candidates {
-                if let Some(reason) = arg_targets_audit_write(cand, roots) {
+                if let Some(reason) = arg_targets_audit_write(cand, roots, seg_cwd) {
                     return Some(reason);
                 }
-                if is_sensitive_secret_path_with_roots(cand, roots, true) {
+                if is_sensitive_secret_path_with_cwd(cand, roots, seg_cwd, true) {
                     return Some(format!(
                         "Shell output redirection targeting sensitive secret file `{cand}` is blocked."
                     ));
@@ -1918,13 +2790,18 @@ fn check_segment_tokens(
     }
 
     for extra_script in &uw.extra_scripts {
-        if let Some(reason) = check_bash_command_depth(extra_script, roots, depth + 1, vars) {
+        if let Some(reason) =
+            check_bash_command_depth_with_cwd(extra_script, roots, seg_cwd, depth + 1, vars, false)
+        {
             return Some(reason);
         }
     }
 
     if uw.verb_idx >= tokens.len() {
-        if tokens.iter().any(|t| arg_targets_secret(t, roots, true)) {
+        if tokens
+            .iter()
+            .any(|t| arg_targets_secret(t, roots, seg_cwd, true))
+        {
             *seen_pipeline_secret = true;
         }
         return None;
@@ -1947,7 +2824,7 @@ fn check_segment_tokens(
                 && !k.starts_with('-')
             {
                 if k == "APPSEC_STATE_DIR"
-                    && let Some(reason) = check_state_dir_value_outside_roots(v, roots)
+                    && let Some(reason) = check_state_dir_value_outside_roots(v, roots, seg_cwd)
                 {
                     return Some(reason);
                 }
@@ -1962,50 +2839,156 @@ fn check_segment_tokens(
         .skip(uw.verb_idx + 1)
         .flat_map(|v| v.iter().cloned())
         .collect();
+    let any_arg_truncated = brace_truncated_flags
+        .iter()
+        .skip(uw.verb_idx + 1)
+        .any(|&t| t);
+
+    if any_arg_truncated
+        && (is_secret_dump_or_exfil_verb(raw_verb)
+            || is_shell_write_verb(&verb_base)
+            || is_shell_binary(&verb_base)
+            || is_script_interpreter(&verb_base))
+    {
+        return Some(format!(
+            "Truncated brace expansion on `{verb_base}` cannot be statically verified; failing closed."
+        ));
+    }
+
+    // Inspect `<(...)` and `>(...)` process substitution payloads passed to shells, interpreters, `awk`, or `>(...)` sinks.
+    for arg in args {
+        for (is_output, inner) in extract_proc_subst_inners(arg) {
+            if !is_output {
+                let payloads = extract_proc_subst_script_payloads(&inner);
+                if is_shell_binary(&verb_base)
+                    || matches!(verb_base.as_str(), "pwsh" | "powershell" | "source" | ".")
+                {
+                    let is_ps = matches!(verb_base.as_str(), "pwsh" | "powershell");
+                    for p in &payloads {
+                        if let Some(reason) = check_bash_command_depth_with_cwd(
+                            p,
+                            roots,
+                            seg_cwd,
+                            depth + 1,
+                            vars,
+                            is_ps,
+                        ) {
+                            return Some(reason);
+                        }
+                    }
+                } else if is_script_interpreter(&verb_base)
+                    || matches!(verb_base.as_str(), "awk" | "gawk" | "mawk" | "nawk")
+                {
+                    for p in &payloads {
+                        if let Some(reason) = check_inline_body(&verb_base, p, roots, seg_cwd, true)
+                        {
+                            return Some(reason);
+                        }
+                    }
+                } else if verb_base == "sed" {
+                    for p in &payloads {
+                        if let Some(reason) = check_sed_script(p, roots, seg_cwd, depth + 1, vars) {
+                            return Some(reason);
+                        }
+                    }
+                }
+            } else {
+                // `>(...)` sink receiving stdout from `tokens` or `upstream_segments`.
+                for seg in split_shell_segments(&inner) {
+                    let sink_toks = tokenize_shell_words(&seg);
+                    let sink_uw = unwrap_command_prefix(&sink_toks);
+                    if let Some(sink_verb) = sink_toks.get(sink_uw.verb_idx) {
+                        let sink_base = normalize_verb_base(sink_verb);
+                        let sink_is_shell = is_shell_binary(&sink_base)
+                            || matches!(sink_base.as_str(), "pwsh" | "powershell" | "parallel");
+                        let sink_is_interp = is_script_interpreter(&sink_base);
+                        if sink_is_shell || sink_is_interp {
+                            let mut payload_srcs = extract_upstream_script_payloads(tokens);
+                            for up in upstream_segments {
+                                payload_srcs.extend(extract_upstream_script_payloads(up));
+                            }
+                            for p in payload_srcs {
+                                if sink_is_shell
+                                    && let Some(reason) = check_bash_command_depth_with_cwd(
+                                        &p,
+                                        roots,
+                                        seg_cwd,
+                                        depth + 1,
+                                        vars,
+                                        matches!(sink_base.as_str(), "pwsh" | "powershell"),
+                                    )
+                                {
+                                    return Some(reason);
+                                }
+                                if sink_is_interp
+                                    && let Some(reason) =
+                                        check_inline_body(&sink_base, &p, roots, seg_cwd, true)
+                                {
+                                    return Some(reason);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Check `<<<` here-string RHS for shells, script interpreters, and `awk`/`sed`.
     for pair in args.windows(2) {
         if pair[0] == "<<<" {
             let rhs = pair[1].as_str();
             if is_shell_binary(&verb_base) {
-                if let Some(reason) = check_bash_command_depth(rhs, roots, depth + 1, vars) {
+                if let Some(reason) =
+                    check_bash_command_depth_with_cwd(rhs, roots, seg_cwd, depth + 1, vars, false)
+                {
                     return Some(reason);
                 }
             } else if matches!(verb_base.as_str(), "pwsh" | "powershell") {
-                if let Some(reason) = check_inline_body(&verb_base, rhs, roots, true) {
+                if let Some(reason) = check_inline_body(&verb_base, rhs, roots, seg_cwd, true) {
                     return Some(reason);
                 }
-                if let Some(reason) = check_bash_command_depth(rhs, roots, depth + 1, vars) {
+                if let Some(reason) =
+                    check_bash_command_depth_with_cwd(rhs, roots, seg_cwd, depth + 1, vars, true)
+                {
                     return Some(reason);
                 }
             } else if is_script_interpreter(&verb_base)
                 || matches!(verb_base.as_str(), "awk" | "gawk" | "mawk" | "nawk")
             {
-                if let Some(reason) = check_inline_body(&verb_base, rhs, roots, true) {
+                if let Some(reason) = check_inline_body(&verb_base, rhs, roots, seg_cwd, true) {
                     return Some(reason);
                 }
             } else if verb_base == "sed"
-                && let Some(reason) = check_sed_script(rhs, roots, depth + 1, vars)
+                && let Some(reason) = check_sed_script(rhs, roots, seg_cwd, depth + 1, vars)
             {
                 return Some(reason);
             }
         }
     }
 
-    // Check piped stdin scripts (`echo "cat .env" | bash`, `printf ... | python3`, etc.).
+    // Check piped stdin scripts (`echo "cat .env" | bash`, `printf ... | python3`, `echo ... | parallel`, etc.).
     if !upstream_segments.is_empty() {
         if (is_shell_binary(&verb_base) || matches!(verb_base.as_str(), "pwsh" | "powershell"))
-            && extract_shell_c_script(args).is_none()
+            && extract_shell_c_script_with_pos(args).is_none()
             && !shell_has_non_stdin_script_file(args)
         {
+            let is_ps = matches!(verb_base.as_str(), "pwsh" | "powershell");
             for up in upstream_segments {
                 for script in extract_upstream_script_payloads(up) {
-                    if let Some(reason) = check_bash_command_depth(&script, roots, depth + 1, vars)
-                    {
+                    if let Some(reason) = check_bash_command_depth_with_cwd(
+                        &script,
+                        roots,
+                        seg_cwd,
+                        depth + 1,
+                        vars,
+                        is_ps,
+                    ) {
                         return Some(reason);
                     }
-                    if matches!(verb_base.as_str(), "pwsh" | "powershell")
-                        && let Some(reason) = check_inline_body(&verb_base, &script, roots, true)
+                    if is_ps
+                        && let Some(reason) =
+                            check_inline_body(&verb_base, &script, roots, seg_cwd, true)
                     {
                         return Some(reason);
                     }
@@ -2017,7 +3000,24 @@ fn check_segment_tokens(
         {
             for up in upstream_segments {
                 for script in extract_upstream_script_payloads(up) {
-                    if let Some(reason) = check_inline_body(&verb_base, &script, roots, true) {
+                    if let Some(reason) =
+                        check_inline_body(&verb_base, &script, roots, seg_cwd, true)
+                    {
+                        return Some(reason);
+                    }
+                }
+            }
+        } else if verb_base == "parallel" && parallel_command_before_sep(args).is_none() {
+            for up in upstream_segments {
+                for script in extract_upstream_script_payloads(up) {
+                    if let Some(reason) = check_bash_command_depth_with_cwd(
+                        &script,
+                        roots,
+                        seg_cwd,
+                        depth + 1,
+                        vars,
+                        false,
+                    ) {
                         return Some(reason);
                     }
                 }
@@ -2027,8 +3027,24 @@ fn check_segment_tokens(
 
     // Unwrap nested shells (`bash -c`, `sh -lc`, `fish -c`, etc.) and direct secret script args (`bash -x .env`).
     if is_shell_binary(&verb_base) {
-        if let Some(nested) = extract_shell_c_script(args) {
-            if let Some(reason) = check_bash_command_depth(nested, roots, depth + 1, vars) {
+        if let Some((nested, pos_args)) = extract_shell_c_script_with_pos(args) {
+            let mut nested_vars = vars.clone();
+            for (idx, pval) in pos_args.iter().enumerate().take(10) {
+                nested_vars.insert(idx.to_string(), pval.clone());
+            }
+            if pos_args.len() > 1 {
+                let joined_pos = pos_args[1..].join(" ");
+                nested_vars.insert("@".to_string(), joined_pos.clone());
+                nested_vars.insert("*".to_string(), joined_pos);
+            }
+            if let Some(reason) = check_bash_command_depth_with_cwd(
+                nested,
+                roots,
+                seg_cwd,
+                depth + 1,
+                &mut nested_vars,
+                false,
+            ) {
                 return Some(reason);
             }
         } else {
@@ -2041,7 +3057,23 @@ fn check_segment_tokens(
                     i += 1;
                     continue;
                 }
+                if !after_dd && matches!(a, "--rcfile" | "--init-file") {
+                    i += 2;
+                    continue;
+                }
+                if !after_dd && (a.starts_with("--rcfile=") || a.starts_with("--init-file=")) {
+                    i += 1;
+                    continue;
+                }
                 if !after_dd && matches!(a, "-o" | "+o" | "-O" | "+O") {
+                    i += 2;
+                    continue;
+                }
+                if !after_dd
+                    && (a.starts_with('-') || a.starts_with('+'))
+                    && !a.starts_with("--")
+                    && (a.ends_with('o') || a.ends_with('O'))
+                {
                     i += 2;
                     continue;
                 }
@@ -2049,7 +3081,7 @@ fn check_segment_tokens(
                     i += 1;
                     continue;
                 }
-                if arg_targets_secret(a, roots, true) {
+                if arg_targets_secret(a, roots, seg_cwd, true) {
                     return Some(format!(
                         "Executing shell `{verb_base}` on sensitive secret file `{a}` is blocked."
                     ));
@@ -2057,7 +3089,7 @@ fn check_segment_tokens(
                 i += 1;
             }
             for variant in &arg_variants {
-                if arg_targets_secret(variant, roots, true) {
+                if arg_targets_secret(variant, roots, seg_cwd, true) {
                     return Some(format!(
                         "Executing shell `{verb_base}` on sensitive secret file `{variant}` is blocked."
                     ));
@@ -2066,35 +3098,108 @@ fn check_segment_tokens(
         }
     }
     if verb_base == "eval" && !args.is_empty() {
-        let nested = args.join(" ");
-        if let Some(reason) = check_bash_command_depth(&nested, roots, depth + 1, vars) {
-            return Some(reason);
+        let eval_slice = if args.first().map(String::as_str) == Some("--") {
+            &args[1..]
+        } else {
+            args
+        };
+        if !eval_slice.is_empty() {
+            let nested = eval_slice.join(" ");
+            if let Some(reason) =
+                check_bash_command_depth_with_cwd(&nested, roots, seg_cwd, depth + 1, vars, false)
+            {
+                return Some(reason);
+            }
+        }
+    }
+
+    // Check `parallel ... ::: <commands>` when no template verb precedes `:::`.
+    if verb_base == "parallel"
+        && let Some(sep_pos) = args.iter().position(|a| a == ":::")
+        && parallel_command_before_sep(args).is_none()
+    {
+        for cmd_arg in &args[sep_pos + 1..] {
+            if let Some(reason) =
+                check_bash_command_depth_with_cwd(cmd_arg, roots, seg_cwd, depth + 1, vars, false)
+            {
+                return Some(reason);
+            }
         }
     }
 
     // Block `xargs` / `parallel` secret reads whenever any earlier segment in the same pipeline referenced a secret.
     if matches!(verb_base.as_str(), "xargs" | "parallel") && *seen_pipeline_secret {
-        for arg in args {
-            if !arg.starts_with('-') {
-                let target_norm = normalize_verb_base(arg);
-                if is_secret_dump_or_exfil_verb(arg)
-                    || is_script_interpreter(&target_norm)
-                    || is_shell_write_verb(&target_norm)
-                    || is_shell_binary(&target_norm)
-                    || matches!(target_norm.as_str(), "env" | "busybox")
-                {
-                    return Some(format!(
-                        "Piped `... | {verb_base} {arg}` targeting sensitive secret files is blocked."
-                    ));
-                }
+        let mut idx = 0;
+        let mut after_dd = false;
+        while idx < args.len() {
+            let arg = args[idx].as_str();
+            if !after_dd && arg == "--" {
+                after_dd = true;
+                idx += 1;
+                continue;
             }
+            if !after_dd
+                && matches!(
+                    arg,
+                    "-I" | "-L"
+                        | "-n"
+                        | "-P"
+                        | "-d"
+                        | "-E"
+                        | "-s"
+                        | "-a"
+                        | "-j"
+                        | "-S"
+                        | "-N"
+                        | "-C"
+                        | "--max-args"
+                        | "--max-procs"
+                        | "--replace"
+                        | "--delimiter"
+                        | "--eof"
+                        | "--arg-file"
+                        | "--jobs"
+                        | "--sshlogin"
+                        | "--colsep"
+                        | "--tagstring"
+                )
+            {
+                idx += 2;
+                continue;
+            }
+            if !after_dd && arg.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            let target_norm = normalize_verb_base(arg);
+            if is_secret_dump_or_exfil_verb(arg)
+                || is_script_interpreter(&target_norm)
+                || is_shell_write_verb(&target_norm)
+                || is_shell_binary(&target_norm)
+                || matches!(target_norm.as_str(), "env" | "busybox")
+            {
+                return Some(format!(
+                    "Piped `... | {verb_base} {arg}` targeting sensitive secret files is blocked."
+                ));
+            }
+            idx += 1;
+        }
+        if verb_base == "parallel" && parallel_command_before_sep(args).is_none() {
+            return Some("Piped `... | parallel` with secret input is blocked.".to_string());
         }
     }
 
-    // Check `git` subcommands and `-c` overrides before setting `seen_pipeline_secret`.
+    // Check `git` subcommands, `-C`, and `-c` overrides before setting `seen_pipeline_secret`.
     let mut skip_git_hygiene = false;
+    let mut git_cwd_owned: Option<PathBuf> = None;
     if verb_base == "git" {
-        if let Some(reason) = check_git_config_overrides(args, roots, depth, vars) {
+        for c_dir in extract_all_flag_values(args, &["-C"]) {
+            if let Some(resolved) = resolve_cwd_target(&c_dir, roots, seg_cwd) {
+                git_cwd_owned = Some(resolved);
+            }
+        }
+        let git_cwd = git_cwd_owned.as_deref().or(seg_cwd);
+        if let Some(reason) = check_git_config_overrides(args, roots, git_cwd, depth, vars) {
             return Some(reason);
         }
         if let Some((sub_idx, sub)) = extract_git_subcommand_idx(args) {
@@ -2104,19 +3209,22 @@ fn check_segment_tokens(
             {
                 skip_git_hygiene = true;
             } else if sub == "grep" {
-                return check_grep_args("git grep", after_sub, roots);
+                return check_grep_args("git grep", after_sub, roots, git_cwd);
             } else if sub == "log" {
-                return check_git_log_args(after_sub, roots);
+                return check_git_log_args(after_sub, roots, git_cwd);
             }
         }
     }
+    let effective_cwd = git_cwd_owned.as_deref().or(seg_cwd);
 
     // Track secret path references strictly within the active pipeline (`|`), skipping exempt `git` commands.
     if !skip_git_hygiene
-        && (tokens.iter().any(|t| arg_targets_secret(t, roots, true))
+        && (tokens
+            .iter()
+            .any(|t| arg_targets_secret(t, roots, effective_cwd, true))
             || arg_variants
                 .iter()
-                .any(|v| arg_targets_secret(v, roots, true)))
+                .any(|v| arg_targets_secret(v, roots, effective_cwd, true)))
     {
         *seen_pipeline_secret = true;
     }
@@ -2127,11 +3235,13 @@ fn check_segment_tokens(
             verb_base.as_str(),
             "grep" | "egrep" | "fgrep" | "rg" | "zgrep" | "bzgrep" | "xzgrep"
         ) {
-            if let Some(reason) = check_grep_args(&verb_base, args, roots) {
+            if let Some(reason) = check_grep_args(&verb_base, args, roots, effective_cwd) {
                 return Some(reason);
             }
             for variant in &arg_variants {
-                if arg_targets_secret(variant, roots, true) {
+                if arg_targets_secret(variant, roots, effective_cwd, true)
+                    || is_sensitive_secret_dir_with_cwd(variant, roots, effective_cwd)
+                {
                     return Some(format!(
                         "Raw secret read/exfiltration blocked (`{verb_base}` on `{variant}`). Use `appsec_scan` for secret-redacted inspection."
                     ));
@@ -2144,26 +3254,50 @@ fn check_segment_tokens(
                 true
             };
             for arg in args.iter().chain(arg_variants.iter()) {
-                if arg_targets_secret(arg, roots, strict_pem) {
+                if arg_targets_secret(arg, roots, effective_cwd, strict_pem) {
                     return Some(format!(
                         "Raw secret read/exfiltration blocked (`{verb_base}` on `{arg}`). Use `appsec_scan` for secret-redacted inspection."
                     ));
                 }
             }
             if matches!(verb_base.as_str(), "awk" | "gawk" | "mawk" | "nawk") {
-                let joined = args.join(" ");
-                if let Some(reason) = check_inline_body(&verb_base, &joined, roots, true) {
-                    return Some(reason);
+                let (awk_prog, has_secret_f) = extract_awk_script_only(args, roots, effective_cwd);
+                if has_secret_f {
+                    return Some(format!("Raw secret read via `{verb_base} -f` is blocked."));
+                }
+                if let Some(prog) = awk_prog {
+                    let has_io = prog.contains("getline")
+                        || prog.contains('<')
+                        || prog.contains('>')
+                        || prog.contains("system(")
+                        || prog.contains("system (")
+                        || prog.contains('|');
+                    if let Some(reason) = check_inline_body_with_hints(
+                        &verb_base,
+                        &prog,
+                        roots,
+                        effective_cwd,
+                        true,
+                        has_io,
+                    ) {
+                        return Some(reason);
+                    }
                 }
             }
             if verb_base == "sed"
-                && let Some(reason) = check_sed_args(args, roots, depth, vars)
+                && let Some(reason) = check_sed_args(args, roots, effective_cwd, depth, vars)
             {
                 return Some(reason);
             }
             if verb_base == "find"
-                && let Some(reason) =
-                    check_find_args(args, roots, depth, vars, seen_pipeline_secret)
+                && let Some(reason) = check_find_args(
+                    args,
+                    roots,
+                    effective_cwd,
+                    depth,
+                    vars,
+                    seen_pipeline_secret,
+                )
             {
                 return Some(reason);
             }
@@ -2182,7 +3316,7 @@ fn check_segment_tokens(
                     | "xcopy"
                     | "robocopy"
                     | "compress-archive"
-            ) && let Some(reason) = check_bulk_dir_exfil(&verb_base, args, roots)
+            ) && let Some(reason) = check_bulk_dir_exfil(&verb_base, args, roots, effective_cwd)
             {
                 return Some(reason);
             }
@@ -2194,22 +3328,41 @@ fn check_segment_tokens(
     if is_script_interpreter(&verb_base) {
         if has_inline_eval_flag(&verb_base, args) {
             let joined = args.join(" ");
-            if let Some(reason) = check_inline_body(&verb_base, &joined, roots, true) {
+            if let Some(reason) = check_inline_body(&verb_base, &joined, roots, effective_cwd, true)
+            {
                 return Some(reason);
             }
             if matches!(verb_base.as_str(), "pwsh" | "powershell") {
                 for decoded in extract_powershell_encoded_payloads(args) {
-                    if let Some(reason) = check_inline_body(&verb_base, &decoded, roots, true) {
-                        return Some(reason);
-                    }
-                    if let Some(reason) = check_bash_command_depth(&decoded, roots, depth + 1, vars)
+                    if let Some(reason) =
+                        check_inline_body(&verb_base, &decoded, roots, effective_cwd, true)
                     {
                         return Some(reason);
                     }
+                    if let Some(reason) = check_bash_command_depth_with_cwd(
+                        &decoded,
+                        roots,
+                        effective_cwd,
+                        depth + 1,
+                        vars,
+                        true,
+                    ) {
+                        return Some(reason);
+                    }
+                }
+                if let Some(reason) = check_bash_command_depth_with_cwd(
+                    &joined,
+                    roots,
+                    effective_cwd,
+                    depth + 1,
+                    vars,
+                    true,
+                ) {
+                    return Some(reason);
                 }
             }
         }
-        if let Some(reason) = check_python_module_args(&verb_base, args, roots) {
+        if let Some(reason) = check_python_module_args(&verb_base, args, roots, effective_cwd) {
             return Some(reason);
         }
     }
@@ -2217,7 +3370,7 @@ fn check_segment_tokens(
     // 3. Block shell write commands writing into repo `.appsec-audit`/`.appsec-state`/state artifacts.
     if is_shell_write_verb(&verb_base) {
         for arg in args.iter().chain(arg_variants.iter()) {
-            if let Some(reason) = arg_targets_audit_write(arg, roots) {
+            if let Some(reason) = arg_targets_audit_write(arg, roots, effective_cwd) {
                 return Some(reason);
             }
         }
@@ -2242,7 +3395,9 @@ fn check_segment_tokens(
             &["-O", "--output-document"]
         };
         for out_path in extract_all_flag_values(args, out_flags) {
-            if let Some(reason) = check_write_inside_repo_audit_state(&out_path, roots) {
+            if let Some(reason) =
+                check_write_inside_repo_audit_state_with_cwd(&out_path, roots, effective_cwd)
+            {
                 return Some(reason);
             }
             if verb_base == "curl" {
@@ -2271,7 +3426,8 @@ fn check_segment_tokens(
                         .next()
                         .and_then(|u| u.rsplit('/').next())
                         .filter(|s| !s.is_empty())
-                    && let Some(reason) = check_write_inside_repo_audit_state(fname, roots)
+                    && let Some(reason) =
+                        check_write_inside_repo_audit_state_with_cwd(fname, roots, effective_cwd)
                 {
                     return Some(reason);
                 }
@@ -2288,9 +3444,8 @@ fn check_segment_tokens(
         let explicit_states = extract_all_flag_values(args, &["--state-dir"]);
         if !explicit_states.is_empty() {
             let mut check_roots = roots.to_vec();
-            let base_root = roots
-                .first()
-                .map(PathBuf::as_path)
+            let base_root = effective_cwd
+                .or_else(|| roots.first().map(PathBuf::as_path))
                 .unwrap_or_else(|| Path::new("."));
             for p in explicit_projects {
                 let resolved_proj = resolve_against_root(&p, base_root);
@@ -2299,7 +3454,8 @@ fn check_segment_tokens(
                 }
             }
             for state_raw in explicit_states {
-                if let Some(reason) = check_state_dir_value_outside_roots(&state_raw, &check_roots)
+                if let Some(reason) =
+                    check_state_dir_value_outside_roots(&state_raw, &check_roots, effective_cwd)
                 {
                     return Some(reason);
                 }
@@ -2309,63 +3465,277 @@ fn check_segment_tokens(
     None
 }
 
+struct ExpandedSegment {
+    tokens: Vec<String>,
+    variants: Vec<Vec<String>>,
+    brace_truncated: Vec<bool>,
+}
+
 fn expand_segment_tokens(
     raw_tokens: Vec<ShellToken>,
     vars: &HashMap<String, String>,
-) -> (Vec<String>, Vec<Vec<String>>) {
+) -> Result<ExpandedSegment, String> {
     let mut tokens = Vec::with_capacity(raw_tokens.len());
     let mut variants = Vec::with_capacity(raw_tokens.len());
+    let mut truncated_flags = Vec::with_capacity(raw_tokens.len());
+
     for raw in raw_tokens {
-        let expanded = expand_shell_vars(&raw.text, vars);
+        let expanded_list = expand_shell_vars_variants_checked(&raw.text, vars)?;
+        let primary = expanded_list
+            .first()
+            .cloned()
+            .unwrap_or_else(|| raw.text.clone());
+
         if !raw.had_quotes
             && raw.text.contains('$')
-            && expanded != raw.text
-            && expanded.chars().any(char::is_whitespace)
+            && expanded_list.len() == 1
+            && primary != raw.text
+            && primary.chars().any(is_shell_whitespace)
         {
-            let split = tokenize_shell_words(&expanded);
+            let split = tokenize_shell_words(&primary);
             if !split.is_empty() {
                 for s in split {
                     tokens.push(s);
                     variants.push(Vec::new());
+                    truncated_flags.push(raw.brace_truncated);
                 }
                 continue;
             }
         }
-        let brace_exp: Vec<String> = raw
-            .brace_variants
-            .into_iter()
-            .map(|v| expand_shell_vars(&v, vars))
-            .collect();
-        tokens.push(expanded);
-        variants.push(brace_exp);
+
+        let mut token_vars: Vec<String> = expanded_list.into_iter().skip(1).collect();
+        for bv in raw.brace_variants {
+            for exp in expand_shell_vars_variants_checked(&bv, vars)? {
+                if !token_vars.contains(&exp) {
+                    token_vars.push(exp);
+                }
+            }
+        }
+        tokens.push(primary);
+        variants.push(token_vars);
+        truncated_flags.push(raw.brace_truncated);
     }
-    (tokens, variants)
+    Ok(ExpandedSegment {
+        tokens,
+        variants,
+        brace_truncated: truncated_flags,
+    })
 }
 
-fn check_bash_command_depth(
-    command: &str,
+fn update_cwd_from_builtin(
+    tokens: &[String],
     roots: &[PathBuf],
+    cur_cwd: &mut Option<PathBuf>,
+    prev_cwd: &mut Option<PathBuf>,
+    dir_stack: &mut Vec<PathBuf>,
+) {
+    let uw = unwrap_command_prefix(tokens);
+    let Some(verb_tok) = tokens.get(uw.verb_idx) else {
+        return;
+    };
+    let verb_base = normalize_verb_base(verb_tok.trim_start_matches(['(', '{']));
+    let args = &tokens[uw.verb_idx + 1..];
+    match verb_base.as_str() {
+        "cd" => {
+            let mut target: Option<&str> = None;
+            let mut after_dd = false;
+            for a in args {
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') && a != "-" {
+                    continue;
+                }
+                target = Some(a.as_str());
+                break;
+            }
+            match target {
+                Some("-") => {
+                    if let Some(prev) = prev_cwd.clone() {
+                        *prev_cwd = cur_cwd.clone();
+                        *cur_cwd = Some(prev);
+                    }
+                }
+                Some(raw) => {
+                    let clean = raw.trim_end_matches([')', '}']);
+                    if let Some(new_dir) = resolve_cwd_target(clean, roots, cur_cwd.as_deref()) {
+                        *prev_cwd = cur_cwd.clone();
+                        *cur_cwd = Some(new_dir);
+                    }
+                }
+                None => {
+                    if let Some(home) = home_dir() {
+                        *prev_cwd = cur_cwd.clone();
+                        *cur_cwd = Some(home);
+                    }
+                }
+            }
+        }
+        "pushd" => {
+            let mut target: Option<&str> = None;
+            for a in args {
+                if a == "-n" {
+                    continue;
+                }
+                if a.starts_with(['+', '-']) && a[1..].chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                target = Some(a.as_str());
+                break;
+            }
+            if let Some(raw) = target {
+                let clean = raw.trim_end_matches([')', '}']);
+                if let Some(new_dir) = resolve_cwd_target(clean, roots, cur_cwd.as_deref()) {
+                    let push_cur = cur_cwd
+                        .clone()
+                        .or_else(|| roots.first().cloned())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    dir_stack.push(push_cur);
+                    *prev_cwd = cur_cwd.clone();
+                    *cur_cwd = Some(new_dir);
+                }
+            }
+        }
+        "popd" => {
+            if let Some(popped) = dir_stack.pop() {
+                *prev_cwd = cur_cwd.clone();
+                *cur_cwd = Some(popped);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_pipeline_heredocs(
+    pl: &ParsedPipeline,
+    roots: &[PathBuf],
+    cwd: Option<&Path>,
     depth: u8,
     vars: &mut HashMap<String, String>,
 ) -> Option<String> {
+    for hd in &pl.heredocs {
+        for seg in split_shell_segments(&hd.header) {
+            let header_tokens = tokenize_shell_words(&seg);
+            let uw = unwrap_command_prefix(&header_tokens);
+            if let Some(verb_tok) = header_tokens.get(uw.verb_idx) {
+                let raw_verb = verb_tok.trim_start_matches(['(', '{']);
+                let verb_base = normalize_verb_base(raw_verb);
+                let expanded_body = if !hd.quoted {
+                    Some(expand_shell_vars(&hd.body, vars))
+                } else {
+                    None
+                };
+                if is_shell_binary(&verb_base) {
+                    if let Some(reason) = check_bash_command_depth_with_cwd(
+                        &hd.body,
+                        roots,
+                        cwd,
+                        depth + 1,
+                        vars,
+                        false,
+                    ) {
+                        return Some(reason);
+                    }
+                    if let Some(ref exp) = expanded_body
+                        && exp != &hd.body
+                        && let Some(reason) = check_bash_command_depth_with_cwd(
+                            exp,
+                            roots,
+                            cwd,
+                            depth + 1,
+                            vars,
+                            false,
+                        )
+                    {
+                        return Some(reason);
+                    }
+                }
+                if is_script_interpreter(&verb_base)
+                    || matches!(verb_base.as_str(), "awk" | "gawk" | "mawk" | "nawk" | "sed")
+                {
+                    if let Some(reason) = check_inline_body(&verb_base, &hd.body, roots, cwd, true)
+                    {
+                        return Some(reason);
+                    }
+                    if let Some(ref exp) = expanded_body
+                        && exp != &hd.body
+                        && let Some(reason) = check_inline_body(&verb_base, exp, roots, cwd, true)
+                    {
+                        return Some(reason);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_bash_command_depth_with_cwd(
+    command: &str,
+    roots: &[PathBuf],
+    initial_cwd: Option<&Path>,
+    depth: u8,
+    vars: &mut HashMap<String, String>,
+    is_powershell: bool,
+) -> Option<String> {
     if depth > 6 {
-        return None;
+        return Some(
+            "Nested shell command recursion limit exceeded; failing closed to protect secret and custody boundaries."
+                .to_string(),
+        );
     }
 
-    for pipeline in split_shell_pipelines(command) {
+    let parsed_pipelines = match parse_shell_pipelines_with_heredocs_checked(command) {
+        Ok(p) => p,
+        Err(reason) => return Some(reason),
+    };
+
+    let mut cur_cwd: Option<PathBuf> = initial_cwd.map(Path::to_path_buf);
+    let mut prev_cwd: Option<PathBuf> = None;
+    let mut dir_stack: Vec<PathBuf> = Vec::new();
+    let mut subshell_cwd_stack: Vec<(Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>)> = Vec::new();
+
+    for pl in parsed_pipelines {
         let mut seen_pipeline_secret = false;
         let mut upstream_segments: Vec<Vec<String>> = Vec::new();
+        let is_single = pl.segments.len() == 1;
 
-        for segment in pipeline {
-            let raw_tokens = tokenize_shell_tokens(&segment, false);
+        for segment in &pl.segments {
+            let trimmed_seg = segment.trim();
+            if trimmed_seg.starts_with('(') {
+                subshell_cwd_stack.push((cur_cwd.clone(), prev_cwd.clone(), dir_stack.clone()));
+            }
+
+            let raw_tokens = match tokenize_shell_tokens_checked(segment, false) {
+                Ok(t) => t,
+                Err(reason) => return Some(reason),
+            };
             if raw_tokens.is_empty() {
+                if trimmed_seg.ends_with(')')
+                    && let Some((sc, sp, sd)) = subshell_cwd_stack.pop()
+                {
+                    cur_cwd = sc;
+                    prev_cwd = sp;
+                    dir_stack = sd;
+                }
                 continue;
             }
-            let (tokens, token_variants) = expand_segment_tokens(raw_tokens, vars);
+            let ExpandedSegment {
+                tokens,
+                variants: token_variants,
+                brace_truncated: trunc_flags,
+            } = match expand_segment_tokens(raw_tokens, vars) {
+                Ok(res) => res,
+                Err(reason) => return Some(reason),
+            };
+
             if let Some(reason) = check_segment_tokens(
                 &tokens,
                 &token_variants,
+                &trunc_flags,
                 roots,
+                cur_cwd.as_deref(),
                 depth,
                 vars,
                 &mut seen_pipeline_secret,
@@ -2376,13 +3746,25 @@ fn check_bash_command_depth(
             }
 
             if segment.contains('\\') {
-                let win_raw = tokenize_shell_tokens(&segment, true);
-                let (win_tokens, win_variants) = expand_segment_tokens(win_raw, vars);
+                let win_raw = match tokenize_shell_tokens_checked(segment, true) {
+                    Ok(t) => t,
+                    Err(reason) => return Some(reason),
+                };
+                let ExpandedSegment {
+                    tokens: win_tokens,
+                    variants: win_variants,
+                    brace_truncated: win_trunc,
+                } = match expand_segment_tokens(win_raw, vars) {
+                    Ok(res) => res,
+                    Err(reason) => return Some(reason),
+                };
                 if win_tokens != tokens
                     && let Some(reason) = check_segment_tokens(
                         &win_tokens,
                         &win_variants,
+                        &win_trunc,
                         roots,
+                        cur_cwd.as_deref(),
                         depth,
                         vars,
                         &mut seen_pipeline_secret,
@@ -2394,9 +3776,71 @@ fn check_bash_command_depth(
                 }
             }
 
+            if is_single || !subshell_cwd_stack.is_empty() {
+                update_cwd_from_builtin(
+                    &tokens,
+                    roots,
+                    &mut cur_cwd,
+                    &mut prev_cwd,
+                    &mut dir_stack,
+                );
+            }
+
+            if trimmed_seg.ends_with(')')
+                && let Some((sc, sp, sd)) = subshell_cwd_stack.pop()
+            {
+                cur_cwd = sc;
+                prev_cwd = sp;
+                dir_stack = sd;
+            }
+
             upstream_segments.push(tokens);
         }
+
+        if let Some(reason) = check_pipeline_heredocs(&pl, roots, cur_cwd.as_deref(), depth, vars) {
+            return Some(reason);
+        }
     }
+
+    if is_powershell || looks_like_powershell(command) {
+        let ps_pipelines = match split_powershell_pipelines_checked(command) {
+            Ok(p) => p,
+            Err(reason) => return Some(reason),
+        };
+        let mut ps_cwd: Option<PathBuf> = initial_cwd.map(Path::to_path_buf);
+        let mut ps_prev: Option<PathBuf> = None;
+        let mut ps_stack: Vec<PathBuf> = Vec::new();
+        for pipeline in ps_pipelines {
+            let mut seen_ps_secret = false;
+            let mut ps_upstream: Vec<Vec<String>> = Vec::new();
+            let is_single = pipeline.len() == 1;
+            for segment in pipeline {
+                let toks = tokenize_powershell_words(&segment);
+                if toks.is_empty() {
+                    continue;
+                }
+                if let Some(reason) = check_segment_tokens(
+                    &toks,
+                    &[],
+                    &[],
+                    roots,
+                    ps_cwd.as_deref(),
+                    depth,
+                    vars,
+                    &mut seen_ps_secret,
+                    false,
+                    &ps_upstream,
+                ) {
+                    return Some(reason);
+                }
+                if is_single {
+                    update_cwd_from_builtin(&toks, roots, &mut ps_cwd, &mut ps_prev, &mut ps_stack);
+                }
+                ps_upstream.push(toks);
+            }
+        }
+    }
+
     None
 }
 
@@ -2441,6 +3885,58 @@ fn collect_strings_for_keys(value: &Value, keys: &[&str], out: &mut Vec<String>)
     }
 }
 
+fn collect_command_values(value: &Value, keys: &[&str], out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for k in keys {
+                if let Some(v) = map.get(*k) {
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => {
+                            if !out.iter().any(|c| c == s) {
+                                out.push(s.clone());
+                            }
+                        }
+                        Value::Array(arr) => {
+                            let toks: Vec<String> = arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect();
+                            if !toks.is_empty() {
+                                let joined = join_shell_args(&toks);
+                                if !joined.trim().is_empty() && !out.iter().any(|c| c == &joined) {
+                                    out.push(joined);
+                                }
+                            }
+                            for item in arr {
+                                if item.is_object() || item.is_array() {
+                                    collect_command_values(item, keys, out);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (k, child) in map {
+                if matches!(
+                    k.as_str(),
+                    "workspacePaths" | "transcriptPath" | "artifactDirectoryPath" | "lastUserInput"
+                ) {
+                    continue;
+                }
+                collect_command_values(child, keys, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_command_values(item, keys, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn tool_args_scope(payload: &Value) -> &Value {
     payload
         .get("tool_input")
@@ -2451,7 +3947,7 @@ fn tool_args_scope(payload: &Value) -> &Value {
 
 pub fn extract_commands(payload: &Value) -> Vec<String> {
     let mut cmds = Vec::new();
-    collect_strings_for_keys(
+    collect_command_values(
         tool_args_scope(payload),
         &["command", "cmd", "CommandLine", "command_line", "Command"],
         &mut cmds,
@@ -2461,12 +3957,18 @@ pub fn extract_commands(payload: &Value) -> Vec<String> {
 
 pub fn extract_commands_for_tool(payload: &Value, tool_name: Option<&str>) -> Vec<String> {
     let mut cmds = extract_commands(payload);
+    let scope = tool_args_scope(payload);
     if matches!(tool_name, Some("write_stdin" | "send_command_input")) {
-        collect_strings_for_keys(
-            tool_args_scope(payload),
-            &["chars", "Input", "input"],
-            &mut cmds,
-        );
+        collect_strings_for_keys(scope, &["chars", "Input", "input"], &mut cmds);
+    } else if tool_name == Some("manage_task") {
+        let action = scope
+            .as_object()
+            .and_then(|m| m.get("Action").or_else(|| m.get("action")))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if action.is_none_or(|a| a.eq_ignore_ascii_case("send_input")) {
+            collect_strings_for_keys(scope, &["Input", "input", "chars"], &mut cmds);
+        }
     }
     cmds
 }
@@ -2583,6 +4085,7 @@ pub fn extract_paths(payload: &Value, tool_name: Option<&str>) -> Vec<String> {
         &[
             "file_path",
             "filePath",
+            "FilePath",
             "notebook_path",
             "notebookPath",
             "path",
@@ -2600,6 +4103,9 @@ pub fn extract_paths(payload: &Value, tool_name: Option<&str>) -> Vec<String> {
             "SearchDirectory",
             "searchDirectory",
             "search_directory",
+            "DirectoryPath",
+            "directoryPath",
+            "directory_path",
             "directory",
             "Directory",
             "File",
@@ -2607,6 +4113,12 @@ pub fn extract_paths(payload: &Value, tool_name: Option<&str>) -> Vec<String> {
         ],
         &mut paths,
     );
+
+    if tool_name == Some("apply_patch")
+        && let Some(raw_patch) = scope.as_str()
+    {
+        extract_patch_file_paths(raw_patch, &mut paths);
+    }
 
     let mut patch_texts = Vec::new();
     let patch_keys: &[&str] = if tool_name == Some("apply_patch") {
@@ -2964,5 +4476,152 @@ mod tests {
             strip_file_uri("file://localhost/tmp/my%20repo/.env").as_ref(),
             "/tmp/my repo/.env"
         );
+    }
+
+    #[test]
+    fn blocks_wave2_bypasses_utf8_and_avoids_public_pem_false_positives() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src/config")).unwrap();
+        fs::create_dir_all(repo.join("certs")).unwrap();
+        fs::create_dir_all(repo.join("keys_dir")).unwrap();
+        fs::create_dir_all(repo.join(".appsec-audit")).unwrap();
+        fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.join("src/main.tf"), "resource \"null\" \"x\" {}\n").unwrap();
+        fs::write(repo.join("src/id_rsa_parser.rs"), "pub fn p() {}\n").unwrap();
+        fs::write(repo.join("keys_dir/id_rsa"), "PRIVATE\n").unwrap();
+        fs::write(
+            repo.join("certs/pubkey.pem"),
+            "-----BEGIN RSA PUBLIC KEY-----\nMIIB\n-----END RSA PUBLIC KEY-----\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("certs/public-key.pem"),
+            "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n",
+        )
+        .unwrap();
+        let roots = vec![fs::canonicalize(&repo).unwrap()];
+
+        // 1. UTF-8 non-ASCII paths/args must never panic.
+        assert_eq!(strip_file_uri("docs/日本語.md").as_ref(), "docs/日本語.md");
+        assert!(!arg_targets_secret("-aaaaaaéx", &roots, None, true));
+        assert!(!is_sensitive_secret_path("docs/日本語.md", true));
+
+        // 2. Process substitutions `<(...)` / `>(...)` and heredoc quote desyncs.
+        for bad in [
+            r#"python3 <(echo "print(open('.env').read())")"#,
+            r#"bash <(echo "cat .env")"#,
+            r#"sed -f <(echo '1e cat .env') src/a.rs"#,
+            "echo 'cat .env' > >(bash)",
+            "true <<'EOF'\n'\nEOF\ncat .env",
+            "cat <<EOF\n'\n$(cat .env)\nEOF",
+            "python3 - <<''EOF\nopen('.env').read()\nEOF",
+            "python3 - <<E'O'F\nopen('.env').read()\nEOF",
+            "echo $(( 1 << 2 )); python3 - <<EOF\nopen('.env').read()\nEOF",
+            "echo ok # <<FAKE\npython3 - <<EOF\nopen('.env').read()\nEOF",
+            "cat <<A; (python3 - <<B)\na\nA\nopen('.env').read()\nB",
+            r#"$"cat" $".env""#,
+            r"cat .\' .env",
+            r#"cat .\" .env"#,
+            "$\\\n(cat .env)",
+            "echo \"$(case x in a|b) cat .env ;; esac)\"",
+            "(echo ok)# '\ncat .env",
+            "cat @(safe|.env)",
+            r#"cat ${UNSET:-"}"} .env"#,
+            "cat ${UNSET:+safe}.env",
+            r#"F=.en; cat $F""v"#,
+            "sudo -Eu root cat .env",
+            "env -iu PATH cat .env",
+            "bash --rcfile /dev/null -eo pipefail -c 'cat .env'",
+            r"cat $'.env\x00.txt'",
+            r"cat $'\456env'",
+            "$( $( $( $( $( $( $(cat .env) ) ) ) ) ) )",
+            "cd .appsec-audit && touch findings.json",
+            "env -C .appsec-audit touch findings.json",
+            "tar -czf /tmp/x.tgz ~/.ssh",
+            "cp -r ~/.aws /tmp/x",
+            "zip -r /tmp/x.zip ~/.kube",
+            "tar -czf /tmp/k.tgz keys_dir",
+            "find . ! -name '*.rs' -exec cat {} +",
+            "find . -name '*.rs' , -exec cat {} +",
+            "find . -fprint0 .appsec-audit/pwn",
+            "find . -type f | xargs cat",
+            r#"sed '\#.#e cat .env' src/a.rs"#,
+            "sed '1{e cat .env}' src/a.rs",
+            "sed 's/./&/w .appsec-audit/pwn' src/a.rs",
+            "sed -e 'p' -ne '1e cat .env' src/a.rs",
+            "sed -i '' '1e cat .env' src/a.rs",
+            "env -S cat .env",
+            "bash -c 'cat \"$1\"' _ .env",
+            "eval -- \"cat .env\"",
+            "printf '%s\\n' 'cat .env' | bash",
+            "echo 'cat .env' | parallel",
+            "python3 -m timeit \"open('.env').read()\"",
+            "python3 -m doctest .env",
+            "rg -g'*.env*' foo src/",
+            "python3 -c 'open(\".env.example\"[:4]).read()'",
+            "zip .appsec-audit/x.zip src/a.rs",
+            r#"echo "`""; Get-Content .env"#,
+            r#"echo "C:\" ; Get-Content .env # ""#,
+            "cmd /c t^y^p^e .^e^n^v",
+            "echo >&0/../.env",
+            "${PATH:+cat .env}",
+            "pushd .appsec-audit && touch pwn.txt && popd",
+            "cd ~/.ssh && cat id_rsa",
+            "tar czf /tmp/x.tgz ~/.ssh",
+        ] {
+            assert!(
+                check_bash_command(bad, &roots).is_some(),
+                "expected deny for `{bad}`"
+            );
+        }
+
+        // 3. Public-key PEMs, `*.pem` globs, new code extensions, `.env.local.example`, `awk` / `python3 -c` over source files.
+        for safe in [
+            "cat certs/pubkey.pem",
+            "cat certs/public-key.pem",
+            "openssl x509 -in certs/pubkey.pem -noout -text",
+            "find src -name '*.tf' -exec grep resource {} +",
+            "awk '/id_rsa/ { print }' src/a.rs",
+            "awk '{ print }' src/id_rsa_parser.rs",
+            "python3 -c 'print(open(\"src/id_rsa_parser.rs\").read())'",
+            "python3 -c 'print(open(\".env.local.example\").read())'",
+            "cd src/config && echo {} > server.json",
+            "pushd .appsec-audit && popd && touch safe.txt",
+            "echo {1..5}",
+        ] {
+            assert!(
+                check_bash_command(safe, &roots).is_none(),
+                "false positive on `{safe}`"
+            );
+        }
+
+        assert!(!is_sensitive_secret_glob("*.pem", &roots, true));
+        assert!(!is_sensitive_secret_glob("**/*.pem", &roots, true));
+        assert!(is_sensitive_secret_dir("~/.ssh/."));
+
+        // 4. JSON array commands and freeform `apply_patch` string.
+        let arr_cmd = json!({
+            "tool_name": "local_shell",
+            "tool_input": { "command": ["cat", ".env"] }
+        });
+        let cmds = extract_commands_for_tool(&arr_cmd, Some("local_shell"));
+        assert_eq!(cmds.len(), 1);
+        assert!(check_bash_command(&cmds[0], &roots).is_some());
+
+        let free_patch = json!({
+            "tool_name": "apply_patch",
+            "tool_input": "*** Begin Patch\n*** Add File: .appsec-audit/pwn\n+x\n*** End Patch\n"
+        });
+        let patch_paths = extract_paths(&free_patch, Some("apply_patch"));
+        assert_eq!(patch_paths, vec![".appsec-audit/pwn"]);
+
+        let dir_path_payload = json!({
+            "toolCall": { "name": "list_dir", "args": { "DirectoryPath": "~/.ssh/.", "FilePath": ".env" } }
+        });
+        let dp = extract_paths(&dir_path_payload, Some("list_dir"));
+        assert!(dp.contains(&"~/.ssh/.".to_string()));
+        assert!(dp.contains(&".env".to_string()));
     }
 }

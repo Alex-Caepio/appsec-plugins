@@ -1,18 +1,496 @@
-//! Shell command lexer: segment splitting (including double-quoted substitutions),
-//! heredoc extraction, ANSI-C `$'...'` decoding, wrapper unwrapping, and variable substitution.
+//! Shell command lexer: segment splitting (including double-quoted substitutions and heredocs),
+//! ANSI-C `$'...'` decoding, wrapper unwrapping, and variable/brace expansion.
 
 use std::collections::HashMap;
 
 const MAX_LEX_DEPTH: u8 = 6;
+const MAX_EXPANSION_BYTES: usize = 128 * 1024;
+const MAX_BRACE_VARIANTS: usize = 256;
+const MAX_BRACE_DEPTH: u8 = 6;
+const MAX_VAR_VARIANTS: usize = 32;
 
-fn find_matching_paren(chars: &[char], start_after_open: usize) -> Option<usize> {
-    let mut i = start_after_open;
-    let mut depth: usize = 1;
+#[inline]
+pub(crate) fn is_shell_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+#[inline]
+fn is_shell_hws(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
+
+#[inline]
+fn is_continuation_at(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) != Some(&'\\') {
+        return None;
+    }
+    if chars.get(i + 1) == Some(&'\n') {
+        Some(2)
+    } else if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn skip_continuations(chars: &[char], mut i: usize) -> usize {
+    while let Some(step) = is_continuation_at(chars, i) {
+        i += step;
+    }
+    i
+}
+
+#[derive(Clone, Copy)]
+struct ScanBudget {
+    remaining: usize,
+}
+
+impl ScanBudget {
+    fn for_len(len: usize) -> Self {
+        Self {
+            remaining: len.saturating_mul(16).max(4096),
+        }
+    }
+
+    #[inline]
+    fn step(&mut self) -> Result<(), String> {
+        if self.remaining == 0 {
+            return Err("Shell parser nesting budget exceeded; failing closed.".to_string());
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+}
+
+fn build_suffix_char_counts(chars: &[char], target: char) -> Vec<usize> {
+    let mut counts = vec![0usize; chars.len() + 1];
+    let mut acc = 0usize;
+    for (idx, &ch) in chars.iter().enumerate().rev() {
+        if ch == target {
+            acc += 1;
+        }
+        counts[idx] = acc;
+    }
+    counts
+}
+
+/// Advance past `$'...'` body starting right after `$'`, returning the index after the closing `'`.
+fn scan_ansi_c_end(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        let ac = chars[i];
+        if ac == '\'' {
+            return i + 1;
+        }
+        if ac == '\\' {
+            if chars.get(i + 1) == Some(&'c') {
+                // `\c\` consumes two backslashes in bash; `\c'` closes at `'`.
+                if chars.get(i + 2) == Some(&'\\') && chars.get(i + 3) == Some(&'\\') {
+                    i += 4;
+                    continue;
+                }
+                if chars.get(i + 2) == Some(&'\'') {
+                    i += 2;
+                    continue;
+                }
+                i = (i + 3).min(chars.len());
+                continue;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// Decode ANSI-C `$'...'` escapes starting right after `$'`, returning `(decoded, next_idx)`.
+/// NUL bytes are preserved in `decoded` so callers can enforce C-string argv truncation across the full token.
+fn decode_ansi_c_escapes(chars: &[char], start: usize) -> (String, usize) {
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            return (String::from_utf8_lossy(&out_bytes).into_owned(), i + 1);
+        }
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            let encoded = c.encode_utf8(&mut buf);
+            out_bytes.extend_from_slice(encoded.as_bytes());
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&esc) = chars.get(i) else {
+            out_bytes.push(b'\\');
+            break;
+        };
+        match esc {
+            'a' => {
+                out_bytes.push(0x07);
+                i += 1;
+            }
+            'b' => {
+                out_bytes.push(0x08);
+                i += 1;
+            }
+            'e' | 'E' => {
+                out_bytes.push(0x1b);
+                i += 1;
+            }
+            'f' => {
+                out_bytes.push(0x0c);
+                i += 1;
+            }
+            'n' => {
+                out_bytes.push(b'\n');
+                i += 1;
+            }
+            'r' => {
+                out_bytes.push(b'\r');
+                i += 1;
+            }
+            't' => {
+                out_bytes.push(b'\t');
+                i += 1;
+            }
+            'v' => {
+                out_bytes.push(0x0b);
+                i += 1;
+            }
+            '\\' | '\'' | '"' | '?' => {
+                out_bytes.push(esc as u8);
+                i += 1;
+            }
+            'c' => {
+                if let Some(&ctrl) = chars.get(i + 1) {
+                    if ctrl == '\'' {
+                        // `$'\c'` followed directly by `'` terminates with literal `\c`.
+                        out_bytes.push(b'\\');
+                        out_bytes.push(b'c');
+                        i += 1;
+                    } else if ctrl == '\\' && chars.get(i + 2) == Some(&'\\') {
+                        out_bytes.push(0x1c);
+                        i += 3;
+                    } else {
+                        out_bytes.push((ctrl as u32 & 0x1f) as u8);
+                        i += 2;
+                    }
+                } else {
+                    out_bytes.push(b'\\');
+                    out_bytes.push(b'c');
+                    i += 1;
+                }
+            }
+            'x' => {
+                i += 1;
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    if let Some(&hc) = chars.get(i)
+                        && hc.is_ascii_hexdigit()
+                    {
+                        hex.push(hc);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if hex.is_empty() {
+                    out_bytes.push(b'\\');
+                    out_bytes.push(b'x');
+                } else if let Ok(val) = u8::from_str_radix(&hex, 16) {
+                    out_bytes.push(val);
+                }
+            }
+            'u' | 'U' => {
+                let max_digits = if esc == 'u' { 4 } else { 8 };
+                i += 1;
+                let mut hex = String::new();
+                for _ in 0..max_digits {
+                    if let Some(&hc) = chars.get(i)
+                        && hc.is_ascii_hexdigit()
+                    {
+                        hex.push(hc);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if hex.is_empty() {
+                    out_bytes.push(b'\\');
+                    out_bytes.push(esc as u8);
+                } else if let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    let mut buf = [0u8; 4];
+                    let encoded = ch.encode_utf8(&mut buf);
+                    out_bytes.extend_from_slice(encoded.as_bytes());
+                }
+            }
+            '0'..='7' => {
+                let mut oct = String::new();
+                for _ in 0..3 {
+                    if let Some(&oc) = chars.get(i)
+                        && ('0'..='7').contains(&oc)
+                    {
+                        oct.push(oc);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Ok(val) = u16::from_str_radix(&oct, 8) {
+                    out_bytes.push((val & 0xff) as u8);
+                }
+            }
+            other => {
+                out_bytes.push(b'\\');
+                let mut buf = [0u8; 4];
+                let encoded = other.encode_utf8(&mut buf);
+                out_bytes.extend_from_slice(encoded.as_bytes());
+                i += 1;
+            }
+        }
+    }
+    (String::from_utf8_lossy(&out_bytes).into_owned(), i)
+}
+
+#[derive(Clone, Debug)]
+struct HeredocSpec {
+    delim: String,
+    strip_tabs: bool,
+    quoted: bool,
+    pipeline_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedHeredoc {
+    pub header: String,
+    pub body: String,
+    pub quoted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedPipeline {
+    pub segments: Vec<String>,
+    pub heredocs: Vec<ParsedHeredoc>,
+}
+
+/// Parse a `<<` / `<<-` heredoc delimiter starting at `lt_idx`.
+/// Returns `Some((delim, strip_tabs, quoted, next_idx))` or `None` for `<<<` / missing delimiter.
+fn parse_heredoc_redirection(chars: &[char], lt_idx: usize) -> Option<(String, bool, bool, usize)> {
+    let second = skip_continuations(chars, lt_idx + 1);
+    if chars.get(second) != Some(&'<') {
+        return None;
+    }
+    let third = skip_continuations(chars, second + 1);
+    if chars.get(third) == Some(&'<') {
+        return None;
+    }
+    let mut pos = third;
+    let mut strip_tabs = false;
+    if chars.get(pos) == Some(&'-') {
+        strip_tabs = true;
+        pos += 1;
+    }
+    loop {
+        pos = skip_continuations(chars, pos);
+        if pos < chars.len() && is_shell_hws(chars[pos]) {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if pos >= chars.len() {
+        return None;
+    }
+
+    let mut delim = String::new();
+    let mut quoted = false;
+    let mut saw_quote = false;
+
+    while pos < chars.len() {
+        let p = skip_continuations(chars, pos);
+        if p >= chars.len() {
+            pos = p;
+            break;
+        }
+        let ch = chars[p];
+        if delim.is_empty() && !saw_quote && ch == '#' {
+            pos = p;
+            break;
+        }
+        if is_shell_whitespace(ch) || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
+            pos = p;
+            break;
+        }
+        if ch == '$' && chars.get(skip_continuations(chars, p + 1)) == Some(&'\'') {
+            quoted = true;
+            saw_quote = true;
+            let q_pos = skip_continuations(chars, p + 1);
+            let (decoded, next_i) = decode_ansi_c_escapes(chars, q_pos + 1);
+            let nul_pos = decoded.find('\0').unwrap_or(decoded.len());
+            delim.push_str(&decoded[..nul_pos]);
+            pos = next_i;
+            continue;
+        }
+        if ch == '$' && chars.get(skip_continuations(chars, p + 1)) == Some(&'"') {
+            quoted = true;
+            saw_quote = true;
+            pos = skip_continuations(chars, p + 1) + 1;
+            while pos < chars.len() {
+                if let Some(step) = is_continuation_at(chars, pos) {
+                    pos += step;
+                    continue;
+                }
+                if chars[pos] == '"' {
+                    pos += 1;
+                    break;
+                }
+                if chars[pos] == '\\' && chars.get(pos + 1).is_some_and(|n| matches!(n, '"' | '\\'))
+                {
+                    delim.push('\\');
+                    delim.push(chars[pos + 1]);
+                    pos += 2;
+                    continue;
+                }
+                delim.push(chars[pos]);
+                pos += 1;
+            }
+            continue;
+        }
+        if ch == '\'' {
+            quoted = true;
+            saw_quote = true;
+            pos = p + 1;
+            while pos < chars.len() && chars[pos] != '\'' {
+                delim.push(chars[pos]);
+                pos += 1;
+            }
+            if pos < chars.len() {
+                pos += 1;
+            }
+            continue;
+        }
+        if ch == '"' {
+            quoted = true;
+            saw_quote = true;
+            pos = p + 1;
+            while pos < chars.len() {
+                if let Some(step) = is_continuation_at(chars, pos) {
+                    pos += step;
+                    continue;
+                }
+                if chars[pos] == '"' {
+                    pos += 1;
+                    break;
+                }
+                if chars[pos] == '\\' && chars.get(pos + 1).is_some_and(|n| matches!(n, '"' | '\\'))
+                {
+                    delim.push('\\');
+                    delim.push(chars[pos + 1]);
+                    pos += 2;
+                    continue;
+                }
+                delim.push(chars[pos]);
+                pos += 1;
+            }
+            continue;
+        }
+        if ch == '\\' {
+            quoted = true;
+            if p + 1 < chars.len() {
+                delim.push(chars[p + 1]);
+                pos = p + 2;
+            } else {
+                pos = p + 1;
+            }
+            continue;
+        }
+        delim.push(ch);
+        pos = p + 1;
+    }
+
+    if delim.is_empty() && !saw_quote {
+        return None;
+    }
+    Some((delim, strip_tabs, quoted, pos))
+}
+
+/// Consume a single heredoc body starting at `start` (right after the triggering `\n`),
+/// returning `(body_text, next_idx_after_delimiter_line)`.
+fn consume_heredoc_body(
+    chars: &[char],
+    start: usize,
+    delim: &str,
+    strip_tabs: bool,
+) -> (String, usize) {
+    let mut pos = start;
+    let mut body_lines: Vec<String> = Vec::new();
+    while pos < chars.len() {
+        let line_start = pos;
+        while pos < chars.len() && chars[pos] != '\n' {
+            pos += 1;
+        }
+        let mut line_end = pos;
+        if line_end > line_start && chars[line_end - 1] == '\r' {
+            line_end -= 1;
+        }
+        let raw_line: String = chars[line_start..line_end].iter().collect();
+        let candidate = if strip_tabs {
+            raw_line.trim_start_matches('\t')
+        } else {
+            raw_line.as_str()
+        };
+        if pos < chars.len() && chars[pos] == '\n' {
+            pos += 1;
+        }
+        if candidate == delim {
+            return (body_lines.join("\n"), pos);
+        }
+        body_lines.push(raw_line);
+    }
+    (body_lines.join("\n"), pos)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParenKind {
+    Subshell,
+    ArithOuter,
+    ArithInner,
+    Group,
+    Extglob,
+    CasePatLeading,
+    CasePatInner,
+}
+
+#[derive(Clone, Debug)]
+struct CaseFrame {
+    paren_depth: usize,
+    in_pattern: bool,
+}
+
+/// Check if `((` starting at `first_open` (where `chars[skip_continuations(first_open + 1)] == '('`)
+/// closes with balanced `))` on the same logical command without `;`, `|`, or `\n`.
+fn looks_like_arith_double_paren(chars: &[char], first_open: usize) -> bool {
+    let second = skip_continuations(chars, first_open + 1);
+    if chars.get(second) != Some(&'(') {
+        return false;
+    }
+    let mut i = second + 1;
+    let mut depth = 2usize;
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
-
     while i < chars.len() {
+        if let Some(step) = is_continuation_at(chars, i)
+            && !in_single
+        {
+            i += step;
+            continue;
+        }
         let c = chars[i];
         if escaped {
             escaped = false;
@@ -22,23 +500,6 @@ fn find_matching_paren(chars: &[char], start_after_open: usize) -> Option<usize>
         if c == '\\' && !in_single {
             escaped = true;
             i += 1;
-            continue;
-        }
-        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'\'') {
-            i += 2;
-            let mut ansi_esc = false;
-            while i < chars.len() {
-                let ac = chars[i];
-                if ansi_esc {
-                    ansi_esc = false;
-                } else if ac == '\\' {
-                    ansi_esc = true;
-                } else if ac == '\'' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
             continue;
         }
         if c == '\'' && !in_double {
@@ -52,18 +513,491 @@ fn find_matching_paren(chars: &[char], start_after_open: usize) -> Option<usize>
             continue;
         }
         if !in_single && !in_double {
+            if matches!(c, '\n' | ';') {
+                return false;
+            }
             if c == '(' {
                 depth += 1;
             } else if c == ')' {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    return true;
+                }
+                if depth == 1 && chars.get(skip_continuations(chars, i + 1)) != Some(&')') {
+                    return false;
                 }
             }
         }
         i += 1;
     }
-    None
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_shell_word(
+    _delim: char,
+    depth: usize,
+    at_cmd_pos: &mut bool,
+    word_buf: &mut String,
+    word_clean: &mut bool,
+    awaiting_case_in: &mut Option<usize>,
+    case_stack: &mut Vec<CaseFrame>,
+    pat_at_start: &mut bool,
+) {
+    let mut set_pat_start = false;
+    if *word_clean && !word_buf.is_empty() {
+        let top_in_pat = case_stack
+            .last()
+            .is_some_and(|f| f.paren_depth == depth && f.in_pattern);
+        let top_in_body = case_stack
+            .last()
+            .is_some_and(|f| f.paren_depth == depth && !f.in_pattern);
+        if (top_in_pat && *pat_at_start && word_buf == "esac")
+            || (top_in_body && *at_cmd_pos && word_buf == "esac")
+        {
+            case_stack.pop();
+            *at_cmd_pos = false;
+        } else if !top_in_pat && *at_cmd_pos {
+            if word_buf == "case" {
+                *awaiting_case_in = Some(depth);
+                *at_cmd_pos = false;
+            } else if !matches!(
+                word_buf.as_str(),
+                "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{"
+            ) {
+                *at_cmd_pos = false;
+            }
+        } else if !top_in_pat && *awaiting_case_in == Some(depth) && word_buf == "in" {
+            *awaiting_case_in = None;
+            case_stack.push(CaseFrame {
+                paren_depth: depth,
+                in_pattern: true,
+            });
+            *pat_at_start = true;
+            set_pat_start = true;
+            *at_cmd_pos = false;
+        } else if !top_in_pat {
+            *at_cmd_pos = false;
+        }
+    } else if !word_buf.is_empty() {
+        *at_cmd_pos = false;
+    }
+    if !set_pat_start && (!word_buf.is_empty() || !*word_clean) {
+        *pat_at_start = false;
+    }
+    word_buf.clear();
+    *word_clean = true;
+}
+
+fn find_matching_paren_budgeted(
+    chars: &[char],
+    start_after_open: usize,
+    suffix_rparen: &[usize],
+    budget: &mut ScanBudget,
+) -> Result<Option<usize>, String> {
+    if start_after_open >= chars.len() || suffix_rparen[start_after_open] == 0 {
+        return Ok(None);
+    }
+
+    let mut i = start_after_open;
+    let mut depth: usize = 1;
+    let mut paren_stack: Vec<ParenKind> = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut at_word_start = true;
+    let mut at_cmd_pos = true;
+    let mut word_buf = String::new();
+    let mut word_clean = true;
+    let mut awaiting_case_in: Option<usize> = None;
+    let mut case_stack: Vec<CaseFrame> = Vec::new();
+    let mut pat_at_start = false;
+    let mut pending_heredocs: Vec<(String, bool, bool)> = Vec::new();
+
+    let finish_word = |delim: char,
+                       depth: usize,
+                       at_cmd_pos: &mut bool,
+                       word_buf: &mut String,
+                       word_clean: &mut bool,
+                       awaiting_case_in: &mut Option<usize>,
+                       case_stack: &mut Vec<CaseFrame>,
+                       pat_at_start: &mut bool| {
+        finish_shell_word(
+            delim,
+            depth,
+            at_cmd_pos,
+            word_buf,
+            word_clean,
+            awaiting_case_in,
+            case_stack,
+            pat_at_start,
+        );
+    };
+
+    while i < chars.len() {
+        budget.step()?;
+        if !in_single && let Some(step) = is_continuation_at(chars, i) {
+            i += step;
+            continue;
+        }
+        let c = chars[i];
+        if escaped {
+            escaped = false;
+            at_word_start = false;
+            word_clean = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            escaped = true;
+            at_word_start = false;
+            word_clean = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && at_word_start && c == '#' {
+            finish_word(
+                '#',
+                depth,
+                &mut at_cmd_pos,
+                &mut word_buf,
+                &mut word_clean,
+                &mut awaiting_case_in,
+                &mut case_stack,
+                &mut pat_at_start,
+            );
+            while i < chars.len() && chars[i] != '\n' {
+                budget.step()?;
+                i += 1;
+            }
+            continue;
+        }
+        if !in_single && !in_double && c == '$' {
+            let next_i = skip_continuations(chars, i + 1);
+            if chars.get(next_i) == Some(&'\'') {
+                word_clean = false;
+                at_word_start = false;
+                pat_at_start = false;
+                i = scan_ansi_c_end(chars, next_i + 1);
+                continue;
+            }
+            if chars.get(next_i) == Some(&'"') {
+                in_double = true;
+                word_clean = false;
+                at_word_start = false;
+                pat_at_start = false;
+                i = next_i + 1;
+                continue;
+            }
+            if chars.get(next_i) == Some(&'(') {
+                let after = skip_continuations(chars, next_i + 1);
+                if chars.get(after) == Some(&'(') {
+                    paren_stack.push(ParenKind::ArithOuter);
+                    paren_stack.push(ParenKind::ArithInner);
+                    depth += 2;
+                    word_clean = false;
+                    at_word_start = false;
+                    pat_at_start = false;
+                    i = after + 1;
+                    continue;
+                }
+                paren_stack.push(ParenKind::Subshell);
+                depth += 1;
+                word_clean = false;
+                at_word_start = false;
+                pat_at_start = false;
+                i = next_i + 1;
+                continue;
+            }
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            word_clean = false;
+            at_word_start = false;
+            pat_at_start = false;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            word_clean = false;
+            at_word_start = false;
+            pat_at_start = false;
+            i += 1;
+            continue;
+        }
+
+        // Physical newline ends command line and triggers any queued heredocs.
+        if c == '\n' && !in_single && !in_double {
+            finish_word(
+                '\n',
+                depth,
+                &mut at_cmd_pos,
+                &mut word_buf,
+                &mut word_clean,
+                &mut awaiting_case_in,
+                &mut case_stack,
+                &mut pat_at_start,
+            );
+            at_word_start = true;
+            let in_case_pat = case_stack
+                .last()
+                .is_some_and(|f| f.paren_depth == depth && f.in_pattern);
+            if !in_case_pat {
+                at_cmd_pos = true;
+            }
+            i += 1;
+            if !pending_heredocs.is_empty() {
+                for (delim, strip_tabs, _quoted) in std::mem::take(&mut pending_heredocs) {
+                    let (_body, next_pos) = consume_heredoc_body(chars, i, &delim, strip_tabs);
+                    i = next_pos;
+                }
+            }
+            continue;
+        }
+
+        if !in_single && !in_double {
+            let in_arith = matches!(
+                paren_stack.last(),
+                Some(ParenKind::ArithOuter | ParenKind::ArithInner)
+            );
+            if c == '<' && !in_arith {
+                let next_c = skip_continuations(chars, i + 1);
+                if chars.get(next_c) == Some(&'<') {
+                    let third = skip_continuations(chars, next_c + 1);
+                    if chars.get(third) == Some(&'<') {
+                        finish_word(
+                            '<',
+                            depth,
+                            &mut at_cmd_pos,
+                            &mut word_buf,
+                            &mut word_clean,
+                            &mut awaiting_case_in,
+                            &mut case_stack,
+                            &mut pat_at_start,
+                        );
+                        at_word_start = true;
+                        i = third + 1;
+                        continue;
+                    }
+                    if let Some((delim, strip_tabs, quoted, next_i)) =
+                        parse_heredoc_redirection(chars, i)
+                    {
+                        finish_word(
+                            '<',
+                            depth,
+                            &mut at_cmd_pos,
+                            &mut word_buf,
+                            &mut word_clean,
+                            &mut awaiting_case_in,
+                            &mut case_stack,
+                            &mut pat_at_start,
+                        );
+                        pending_heredocs.push((delim, strip_tabs, quoted));
+                        at_word_start = true;
+                        i = next_i;
+                        continue;
+                    }
+                }
+            }
+
+            if c == '(' {
+                let in_case_pat = case_stack
+                    .last()
+                    .is_some_and(|f| f.paren_depth == depth && f.in_pattern);
+                if in_case_pat {
+                    if pat_at_start && word_buf.is_empty() {
+                        paren_stack.push(ParenKind::CasePatLeading);
+                        pat_at_start = false;
+                    } else if word_buf
+                        .chars()
+                        .last()
+                        .is_some_and(|ch| matches!(ch, '@' | '?' | '*' | '+' | '!'))
+                    {
+                        paren_stack.push(ParenKind::Extglob);
+                    } else {
+                        paren_stack.push(ParenKind::CasePatInner);
+                    }
+                    word_buf.clear();
+                    word_clean = true;
+                    depth += 1;
+                    at_word_start = true;
+                    i += 1;
+                    continue;
+                }
+                if at_cmd_pos && word_buf.is_empty() && looks_like_arith_double_paren(chars, i) {
+                    let second = skip_continuations(chars, i + 1);
+                    paren_stack.push(ParenKind::ArithOuter);
+                    paren_stack.push(ParenKind::ArithInner);
+                    depth += 2;
+                    at_word_start = true;
+                    at_cmd_pos = false;
+                    i = second + 1;
+                    continue;
+                }
+                if !at_cmd_pos
+                    && word_buf
+                        .chars()
+                        .last()
+                        .is_some_and(|ch| matches!(ch, '@' | '?' | '*' | '+' | '!'))
+                {
+                    paren_stack.push(ParenKind::Extglob);
+                } else {
+                    paren_stack.push(ParenKind::Group);
+                    at_cmd_pos = true;
+                }
+                word_buf.clear();
+                word_clean = true;
+                depth += 1;
+                at_word_start = true;
+                i += 1;
+                continue;
+            }
+
+            if c == ')' {
+                finish_word(
+                    ')',
+                    depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                let in_case_pat = case_stack
+                    .last()
+                    .is_some_and(|f| f.paren_depth == depth && f.in_pattern);
+                if in_case_pat
+                    && !matches!(
+                        paren_stack.last(),
+                        Some(
+                            ParenKind::Extglob
+                                | ParenKind::CasePatInner
+                                | ParenKind::CasePatLeading
+                        )
+                    )
+                {
+                    if let Some(frame) = case_stack.last_mut() {
+                        frame.in_pattern = false;
+                    }
+                    pat_at_start = false;
+                    at_cmd_pos = true;
+                    at_word_start = true;
+                    i += 1;
+                    continue;
+                }
+                match paren_stack.pop() {
+                    None => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(Some(i));
+                        }
+                    }
+                    Some(ParenKind::CasePatLeading) => {
+                        depth -= 1;
+                        if let Some(frame) = case_stack.last_mut()
+                            && frame.paren_depth == depth
+                        {
+                            frame.in_pattern = false;
+                        }
+                        pat_at_start = false;
+                        at_cmd_pos = true;
+                    }
+                    Some(_) => {
+                        depth -= 1;
+                    }
+                }
+                at_word_start = true;
+                i += 1;
+                continue;
+            }
+
+            if c == ';' {
+                finish_word(
+                    ';',
+                    depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                let next_c = skip_continuations(chars, i + 1);
+                if chars.get(next_c) == Some(&';') {
+                    let third = skip_continuations(chars, next_c + 1);
+                    let end_sep = if chars.get(third) == Some(&'&') {
+                        third + 1
+                    } else {
+                        next_c + 1
+                    };
+                    if let Some(frame) = case_stack.last_mut()
+                        && frame.paren_depth == depth
+                    {
+                        frame.in_pattern = true;
+                        pat_at_start = true;
+                    }
+                    at_cmd_pos = true;
+                    at_word_start = true;
+                    i = end_sep;
+                    continue;
+                }
+                if chars.get(next_c) == Some(&'&') {
+                    if let Some(frame) = case_stack.last_mut()
+                        && frame.paren_depth == depth
+                    {
+                        frame.in_pattern = true;
+                        pat_at_start = true;
+                    }
+                    at_cmd_pos = true;
+                    at_word_start = true;
+                    i = next_c + 1;
+                    continue;
+                }
+                at_cmd_pos = true;
+                at_word_start = true;
+                i += 1;
+                continue;
+            }
+
+            if is_shell_whitespace(c) || matches!(c, '|' | '&' | '<' | '>') {
+                finish_word(
+                    c,
+                    depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                if matches!(c, '|' | '&') {
+                    let in_case_pat = case_stack
+                        .last()
+                        .is_some_and(|f| f.paren_depth == depth && f.in_pattern);
+                    if !in_case_pat {
+                        at_cmd_pos = true;
+                    } else if c == '|' {
+                        pat_at_start = true;
+                    }
+                }
+                at_word_start = true;
+                i += 1;
+                continue;
+            }
+
+            if at_word_start {
+                at_word_start = false;
+            }
+            word_buf.push(c);
+        } else {
+            at_word_start = false;
+            word_clean = false;
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 fn find_matching_backtick(chars: &[char], start_after_open: usize) -> Option<usize> {
@@ -89,12 +1023,159 @@ fn find_matching_backtick(chars: &[char], start_after_open: usize) -> Option<usi
     None
 }
 
+fn unescape_backtick_inner(inner: &str, in_double: bool) -> String {
+    let chars: Vec<char> = inner.chars().collect();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let nxt = chars[i + 1];
+            if matches!(nxt, '`' | '$' | '\\') || (in_double && nxt == '"') {
+                out.push(nxt);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Copy `chars[start..=end]` normalizing `\<newline>` outside `'...'` and `$'...'`.
+fn slice_normalized_subshell(chars: &[char], start: usize, end: usize) -> String {
+    let mut out = String::with_capacity(end.saturating_sub(start) + 1);
+    let mut i = start;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i <= end && i < chars.len() {
+        if !in_single
+            && !escaped
+            && let Some(step) = is_continuation_at(chars, i)
+        {
+            i += step;
+            continue;
+        }
+        let c = chars[i];
+        if escaped {
+            out.push(c);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            out.push(c);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'\'') {
+            let ansi_end = scan_ansi_c_end(chars, i + 2).min(end + 1);
+            for &ac in &chars[i..ansi_end] {
+                out.push(ac);
+            }
+            i = ansi_end;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Extract `$(...)` and `` `...` `` command substitutions inside an unquoted heredoc body
+/// (where `'` and `"` are literal, not shell quote delimiters).
+fn extract_unquoted_heredoc_substitutions(
+    body: &str,
+    depth: u8,
+    out: &mut Vec<ParsedPipeline>,
+) -> Result<(), String> {
+    if depth > MAX_LEX_DEPTH {
+        return Err(
+            "Shell nesting depth limit exceeded inside heredoc; failing closed.".to_string(),
+        );
+    }
+    if !body.contains("$(") && !body.contains('`') {
+        return Ok(());
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let suffix_rparen = build_suffix_char_counts(&chars, ')');
+    let mut budget = ScanBudget::for_len(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        budget.step()?;
+        if let Some(step) = is_continuation_at(&chars, i) {
+            i += step;
+            continue;
+        }
+        if chars[i] == '\\' {
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if chars[i] == '$' {
+            let next_i = skip_continuations(&chars, i + 1);
+            if chars.get(next_i) == Some(&'(') {
+                let after = skip_continuations(&chars, next_i + 1);
+                if chars.get(after) == Some(&'(') {
+                    if let Some(end) = find_matching_paren_budgeted(
+                        &chars,
+                        next_i + 1,
+                        &suffix_rparen,
+                        &mut budget,
+                    )? {
+                        let inner: String = chars[after + 1..end].iter().collect();
+                        extract_unquoted_heredoc_substitutions(&inner, depth + 1, out)?;
+                        i = end + 1;
+                        continue;
+                    }
+                } else if let Some(end) =
+                    find_matching_paren_budgeted(&chars, next_i + 1, &suffix_rparen, &mut budget)?
+                {
+                    let inner =
+                        slice_normalized_subshell(&chars, next_i + 1, end.saturating_sub(1));
+                    parse_shell_pipelines_depth(&inner, depth + 1, out)?;
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if chars[i] == '`'
+            && let Some(end) = find_matching_backtick(&chars, i + 1)
+        {
+            let inner: String = chars[i + 1..end].iter().collect();
+            let unescaped = unescape_backtick_inner(&inner, false);
+            parse_shell_pipelines_depth(&unescaped, depth + 1, out)?;
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Split shell command text into pipelines (separated by `;`, `\n`, `&&`, `||`, `&`),
 /// where each pipeline contains segments joined by `|` / `|&`, plus extracted subshell pipelines.
 pub fn split_shell_pipelines(cmd: &str) -> Vec<Vec<String>> {
+    split_shell_pipelines_checked(cmd).unwrap_or_default()
+}
+
+pub fn split_shell_pipelines_checked(cmd: &str) -> Result<Vec<Vec<String>>, String> {
+    let parsed = parse_shell_pipelines_with_heredocs_checked(cmd)?;
+    Ok(parsed.into_iter().map(|p| p.segments).collect())
+}
+
+pub fn parse_shell_pipelines_with_heredocs_checked(
+    cmd: &str,
+) -> Result<Vec<ParsedPipeline>, String> {
     let mut pipelines = Vec::new();
-    split_shell_pipelines_depth(cmd, 0, &mut pipelines);
-    pipelines
+    parse_shell_pipelines_depth(cmd, 0, &mut pipelines)?;
+    Ok(pipelines)
 }
 
 pub fn split_shell_segments(cmd: &str) -> Vec<String> {
@@ -104,89 +1185,183 @@ pub fn split_shell_segments(cmd: &str) -> Vec<String> {
 fn flush_pipeline_segment(
     cur: &mut String,
     cur_pipeline: &mut Vec<String>,
-    pipelines: &mut Vec<Vec<String>>,
+    cur_heredocs: &mut Vec<ParsedHeredoc>,
+    pipelines: &mut Vec<ParsedPipeline>,
     end_pipeline: bool,
-) {
+) -> Option<usize> {
     if !cur.trim().is_empty() {
         cur_pipeline.push(cur.trim().to_string());
     }
     cur.clear();
     if end_pipeline && !cur_pipeline.is_empty() {
-        pipelines.push(std::mem::take(cur_pipeline));
+        let segs = std::mem::take(cur_pipeline);
+        let header = segs.join(" | ");
+        let mut hds = std::mem::take(cur_heredocs);
+        for hd in &mut hds {
+            if hd.header.is_empty() {
+                hd.header = header.clone();
+            }
+        }
+        pipelines.push(ParsedPipeline {
+            segments: segs,
+            heredocs: hds,
+        });
+        return Some(pipelines.len() - 1);
     }
+    None
 }
 
-fn split_shell_pipelines_depth(cmd: &str, depth: u8, pipelines: &mut Vec<Vec<String>>) {
+fn parse_shell_pipelines_depth(
+    cmd: &str,
+    depth: u8,
+    pipelines: &mut Vec<ParsedPipeline>,
+) -> Result<(), String> {
     if depth > MAX_LEX_DEPTH {
-        return;
+        return Err("Nested shell command depth limit exceeded; failing closed.".to_string());
     }
     let chars: Vec<char> = cmd.chars().collect();
+    let suffix_rparen = build_suffix_char_counts(&chars, ')');
+    let suffix_rbrace = build_suffix_char_counts(&chars, '}');
+    let mut budget = ScanBudget::for_len(chars.len());
+
     let mut cur = String::new();
-    let mut cur_pipeline = Vec::new();
+    let mut cur_pipeline: Vec<String> = Vec::new();
+    let mut cur_heredocs: Vec<ParsedHeredoc> = Vec::new();
+    let mut pending_heredocs: Vec<HeredocSpec> = Vec::new();
+    let mut trailing_pipe = false;
+
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut at_word_start = true;
+    let mut at_cmd_pos = true;
+    let mut word_buf = String::new();
+    let mut word_clean = true;
+    let mut awaiting_case_in: Option<usize> = None;
+    let mut case_stack: Vec<CaseFrame> = Vec::new();
+    let mut pat_at_start = false;
+    let mut paren_stack: Vec<ParenKind> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut brace_param_depth = 0usize;
+
+    let finish_word = |delim: char,
+                       paren_depth: usize,
+                       at_cmd_pos: &mut bool,
+                       word_buf: &mut String,
+                       word_clean: &mut bool,
+                       awaiting_case_in: &mut Option<usize>,
+                       case_stack: &mut Vec<CaseFrame>,
+                       pat_at_start: &mut bool| {
+        finish_shell_word(
+            delim,
+            paren_depth,
+            at_cmd_pos,
+            word_buf,
+            word_clean,
+            awaiting_case_in,
+            case_stack,
+            pat_at_start,
+        );
+    };
 
     while i < chars.len() {
+        budget.step()?;
+        if !in_single
+            && !escaped
+            && let Some(step) = is_continuation_at(&chars, i)
+        {
+            i += step;
+            continue;
+        }
         let c = chars[i];
         if escaped {
             cur.push(c);
             escaped = false;
             at_word_start = false;
+            word_clean = false;
             i += 1;
             continue;
         }
         if c == '\\' && !in_single {
-            // Strip POSIX line continuations (`\<newline>` or `\<CR><LF>`).
-            if chars.get(i + 1) == Some(&'\n') {
-                i += 2;
-                continue;
-            }
-            if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
-                i += 3;
-                continue;
-            }
             cur.push(c);
             escaped = true;
             at_word_start = false;
+            word_clean = false;
             i += 1;
             continue;
         }
-        // Ignore unquoted `#` comments starting at a word boundary until newline.
         if !in_single && !in_double && at_word_start && c == '#' {
+            finish_word(
+                '#',
+                paren_depth,
+                &mut at_cmd_pos,
+                &mut word_buf,
+                &mut word_clean,
+                &mut awaiting_case_in,
+                &mut case_stack,
+                &mut pat_at_start,
+            );
             while i < chars.len() && chars[i] != '\n' {
+                budget.step()?;
                 i += 1;
             }
             continue;
         }
         // ANSI-C $'...' behaves like single-quoted for segment splitting.
-        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'\'') {
-            cur.push('$');
-            cur.push('\'');
-            i += 2;
-            let mut ansi_esc = false;
-            while i < chars.len() {
-                let ac = chars[i];
-                cur.push(ac);
-                if ansi_esc {
-                    ansi_esc = false;
-                } else if ac == '\\' {
-                    ansi_esc = true;
-                } else if ac == '\'' {
-                    i += 1;
-                    break;
+        if !in_single && !in_double && c == '$' {
+            let next_i = skip_continuations(&chars, i + 1);
+            if chars.get(next_i) == Some(&'\'') {
+                cur.push('$');
+                cur.push('\'');
+                let end_ansi = scan_ansi_c_end(&chars, next_i + 1);
+                for &ac in &chars[next_i + 1..end_ansi] {
+                    cur.push(ac);
                 }
-                i += 1;
+                i = end_ansi;
+                at_word_start = false;
+                word_clean = false;
+                pat_at_start = false;
+                trailing_pipe = false;
+                continue;
             }
-            at_word_start = false;
-            continue;
+            if chars.get(next_i) == Some(&'"') {
+                in_double = true;
+                cur.push('$');
+                cur.push('"');
+                i = next_i + 1;
+                at_word_start = false;
+                word_clean = false;
+                pat_at_start = false;
+                trailing_pipe = false;
+                continue;
+            }
+            if chars.get(next_i) == Some(&'{')
+                && brace_param_depth == 0
+                && let Some(close) =
+                    find_matching_brace_budgeted(&chars, next_i + 1, &suffix_rbrace, &mut budget)?
+            {
+                brace_param_depth += 1;
+                cur.push('$');
+                cur.push('{');
+                // Keep scanning inside `${...}` with `brace_param_depth > 0` so `$(...)` is still
+                // extracted while `|` and `;` inside `${...}` do not split the outer pipeline.
+                let _ = close;
+                i = next_i + 1;
+                at_word_start = false;
+                word_clean = false;
+                pat_at_start = false;
+                trailing_pipe = false;
+                continue;
+            }
         }
         if c == '\'' && !in_double {
             in_single = !in_single;
             cur.push(c);
             at_word_start = false;
+            word_clean = false;
+            pat_at_start = false;
+            trailing_pipe = false;
             i += 1;
             continue;
         }
@@ -194,46 +1369,107 @@ fn split_shell_pipelines_depth(cmd: &str, depth: u8, pipelines: &mut Vec<Vec<Str
             in_double = !in_double;
             cur.push(c);
             at_word_start = false;
+            word_clean = false;
+            pat_at_start = false;
+            trailing_pipe = false;
             i += 1;
             continue;
         }
 
+        // Track `${...}` closing brace when unquoted or double-quoted inside `${...}`.
+        if !in_single && !in_double && brace_param_depth > 0 {
+            if c == '{' {
+                brace_param_depth += 1;
+            } else if c == '}' {
+                brace_param_depth -= 1;
+            }
+        }
+
         // Parse $(...) and `...` both unquoted AND inside double quotes, keeping outer command intact.
         if !in_single {
-            if c == '$' && chars.get(i + 1) == Some(&'(') {
-                if let Some(end) = find_matching_paren(&chars, i + 2) {
-                    let inner: String = chars[i + 2..end].iter().collect();
-                    for ch in &chars[i..=end] {
-                        cur.push(*ch);
+            if c == '$' {
+                let next_i = skip_continuations(&chars, i + 1);
+                if chars.get(next_i) == Some(&'(') {
+                    let after = skip_continuations(&chars, next_i + 1);
+                    if chars.get(after) == Some(&'(') {
+                        if let Some(end) = find_matching_paren_budgeted(
+                            &chars,
+                            next_i + 1,
+                            &suffix_rparen,
+                            &mut budget,
+                        )? {
+                            let norm = slice_normalized_subshell(&chars, next_i + 1, end);
+                            cur.push('$');
+                            cur.push_str(&norm);
+                            let inner: String =
+                                chars[after + 1..end.saturating_sub(1)].iter().collect();
+                            extract_unquoted_heredoc_substitutions(&inner, depth + 1, pipelines)?;
+                            i = end + 1;
+                            at_word_start = false;
+                            word_clean = false;
+                            pat_at_start = false;
+                            trailing_pipe = false;
+                            continue;
+                        }
+                    } else if let Some(end) = find_matching_paren_budgeted(
+                        &chars,
+                        next_i + 1,
+                        &suffix_rparen,
+                        &mut budget,
+                    )? {
+                        let inner =
+                            slice_normalized_subshell(&chars, next_i + 1, end.saturating_sub(1));
+                        cur.push_str("$(");
+                        cur.push_str(&inner);
+                        cur.push(')');
+                        parse_shell_pipelines_depth(&inner, depth + 1, pipelines)?;
+                        i = end + 1;
+                        at_word_start = false;
+                        word_clean = false;
+                        pat_at_start = false;
+                        trailing_pipe = false;
+                        continue;
+                    } else {
+                        flush_pipeline_segment(
+                            &mut cur,
+                            &mut cur_pipeline,
+                            &mut cur_heredocs,
+                            pipelines,
+                            true,
+                        );
+                        at_word_start = true;
+                        at_cmd_pos = true;
+                        trailing_pipe = false;
+                        i = next_i + 1;
+                        continue;
                     }
-                    split_shell_pipelines_depth(&inner, depth + 1, pipelines);
-                    i = end + 1;
-                    at_word_start = false;
-                    continue;
-                } else {
-                    flush_pipeline_segment(&mut cur, &mut cur_pipeline, pipelines, true);
-                    at_word_start = true;
-                    i += 2;
-                    continue;
                 }
             }
             if c == '`' {
                 if let Some(end) = find_matching_backtick(&chars, i + 1) {
                     let inner: String = chars[i + 1..end].iter().collect();
-                    let unescaped = inner
-                        .replace("\\`", "`")
-                        .replace("\\$", "$")
-                        .replace("\\\\", "\\");
+                    let unescaped = unescape_backtick_inner(&inner, in_double);
                     for ch in &chars[i..=end] {
                         cur.push(*ch);
                     }
-                    split_shell_pipelines_depth(&unescaped, depth + 1, pipelines);
+                    parse_shell_pipelines_depth(&unescaped, depth + 1, pipelines)?;
                     i = end + 1;
                     at_word_start = false;
+                    word_clean = false;
+                    pat_at_start = false;
+                    trailing_pipe = false;
                     continue;
                 } else {
-                    flush_pipeline_segment(&mut cur, &mut cur_pipeline, pipelines, true);
+                    flush_pipeline_segment(
+                        &mut cur,
+                        &mut cur_pipeline,
+                        &mut cur_heredocs,
+                        pipelines,
+                        true,
+                    );
                     at_word_start = true;
+                    at_cmd_pos = true;
+                    trailing_pipe = false;
                     i += 1;
                     continue;
                 }
@@ -241,181 +1477,804 @@ fn split_shell_pipelines_depth(cmd: &str, depth: u8, pipelines: &mut Vec<Vec<Str
         }
 
         if !in_single && !in_double {
-            if (c == '<' || c == '>')
-                && chars.get(i + 1) == Some(&'(')
-                && let Some(end) = find_matching_paren(&chars, i + 2)
-            {
-                let inner: String = chars[i + 2..end].iter().collect();
-                split_shell_pipelines_depth(&inner, depth + 1, pipelines);
-                i = end + 1;
-                at_word_start = true;
-                continue;
-            }
-            if c == '|' {
-                if chars.get(i + 1) == Some(&'|') {
-                    flush_pipeline_segment(&mut cur, &mut cur_pipeline, pipelines, true);
-                    i += 2;
-                } else if chars.get(i + 1) == Some(&'&') {
-                    flush_pipeline_segment(&mut cur, &mut cur_pipeline, pipelines, false);
-                    i += 2;
+            // Physical newline ends the command line and triggers any queued heredocs.
+            if c == '\n' {
+                finish_word(
+                    '\n',
+                    paren_depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                let in_case_pat = case_stack
+                    .last()
+                    .is_some_and(|f| f.paren_depth == paren_depth && f.in_pattern);
+                let closed_idx = if trailing_pipe {
+                    // Pipeline continues after `|\n`; flush current segment only.
+                    flush_pipeline_segment(
+                        &mut cur,
+                        &mut cur_pipeline,
+                        &mut cur_heredocs,
+                        pipelines,
+                        false,
+                    );
+                    None
                 } else {
-                    flush_pipeline_segment(&mut cur, &mut cur_pipeline, pipelines, false);
-                    i += 1;
-                }
+                    let idx = flush_pipeline_segment(
+                        &mut cur,
+                        &mut cur_pipeline,
+                        &mut cur_heredocs,
+                        pipelines,
+                        true,
+                    );
+                    if !in_case_pat {
+                        at_cmd_pos = true;
+                    }
+                    idx
+                };
                 at_word_start = true;
+                i += 1;
+
+                if !pending_heredocs.is_empty() {
+                    for spec in std::mem::take(&mut pending_heredocs) {
+                        let (body, next_pos) =
+                            consume_heredoc_body(&chars, i, &spec.delim, spec.strip_tabs);
+                        i = next_pos;
+                        if !spec.quoted {
+                            extract_unquoted_heredoc_substitutions(&body, depth + 1, pipelines)?;
+                        }
+                        let target_idx = if spec.pipeline_idx != usize::MAX {
+                            Some(spec.pipeline_idx)
+                        } else {
+                            closed_idx
+                        };
+                        if let Some(idx) = target_idx
+                            && let Some(target_pl) = pipelines.get_mut(idx)
+                        {
+                            let header = target_pl.segments.join(" | ");
+                            target_pl.heredocs.push(ParsedHeredoc {
+                                header,
+                                body,
+                                quoted: spec.quoted,
+                            });
+                        } else {
+                            cur_heredocs.push(ParsedHeredoc {
+                                header: String::new(),
+                                body,
+                                quoted: spec.quoted,
+                            });
+                        }
+                    }
+                }
                 continue;
             }
-            if c == ';' || c == '\n' || c == '&' {
-                if c == '&'
-                    && (chars.get(i + 1) == Some(&'>')
-                        || (i > 0 && matches!(chars[i - 1], '>' | '<')))
+
+            let in_arith = matches!(
+                paren_stack.last(),
+                Some(ParenKind::ArithOuter | ParenKind::ArithInner)
+            );
+            let in_extglob = matches!(paren_stack.last(), Some(ParenKind::Extglob));
+            let in_case_pat = case_stack
+                .last()
+                .is_some_and(|f| f.paren_depth == paren_depth && f.in_pattern);
+
+            if (c == '<' || c == '>') && !in_arith && brace_param_depth == 0 {
+                let next_c = skip_continuations(&chars, i + 1);
+                if chars.get(next_c) == Some(&'(')
+                    && let Some(end) = find_matching_paren_budgeted(
+                        &chars,
+                        next_c + 1,
+                        &suffix_rparen,
+                        &mut budget,
+                    )?
                 {
+                    let inner =
+                        slice_normalized_subshell(&chars, next_c + 1, end.saturating_sub(1));
                     cur.push(c);
+                    cur.push('(');
+                    cur.push_str(&inner);
+                    cur.push(')');
+                    parse_shell_pipelines_depth(&inner, depth + 1, pipelines)?;
+                    i = end + 1;
                     at_word_start = false;
+                    word_clean = false;
+                    pat_at_start = false;
+                    trailing_pipe = false;
+                    continue;
+                }
+                if c == '<' && chars.get(next_c) == Some(&'<') {
+                    let third = skip_continuations(&chars, next_c + 1);
+                    if chars.get(third) == Some(&'<') {
+                        finish_word(
+                            '<',
+                            paren_depth,
+                            &mut at_cmd_pos,
+                            &mut word_buf,
+                            &mut word_clean,
+                            &mut awaiting_case_in,
+                            &mut case_stack,
+                            &mut pat_at_start,
+                        );
+                        cur.push_str("<<<");
+                        i = third + 1;
+                        at_word_start = true;
+                        trailing_pipe = false;
+                        continue;
+                    }
+                    if let Some((delim, strip_tabs, quoted, next_i)) =
+                        parse_heredoc_redirection(&chars, i)
+                    {
+                        finish_word(
+                            '<',
+                            paren_depth,
+                            &mut at_cmd_pos,
+                            &mut word_buf,
+                            &mut word_clean,
+                            &mut awaiting_case_in,
+                            &mut case_stack,
+                            &mut pat_at_start,
+                        );
+                        // Preserve normalized redirection text in `cur`.
+                        cur.push_str(&slice_normalized_subshell(&chars, i, next_i - 1));
+                        pending_heredocs.push(HeredocSpec {
+                            delim,
+                            strip_tabs,
+                            quoted,
+                            pipeline_idx: usize::MAX,
+                        });
+                        i = next_i;
+                        at_word_start = true;
+                        trailing_pipe = false;
+                        continue;
+                    }
+                }
+            }
+
+            if c == '(' && brace_param_depth == 0 {
+                if in_case_pat {
+                    if pat_at_start && word_buf.is_empty() {
+                        paren_stack.push(ParenKind::CasePatLeading);
+                        pat_at_start = false;
+                    } else if word_buf
+                        .chars()
+                        .last()
+                        .is_some_and(|ch| matches!(ch, '@' | '?' | '*' | '+' | '!'))
+                    {
+                        paren_stack.push(ParenKind::Extglob);
+                    } else {
+                        paren_stack.push(ParenKind::CasePatInner);
+                    }
+                    word_buf.clear();
+                    word_clean = true;
+                    paren_depth += 1;
+                    cur.push('(');
+                    at_word_start = true;
+                    trailing_pipe = false;
                     i += 1;
                     continue;
                 }
-                flush_pipeline_segment(&mut cur, &mut cur_pipeline, pipelines, true);
-                if c == '&' && chars.get(i + 1) == Some(&'&') {
-                    i += 2;
+                if at_cmd_pos && word_buf.is_empty() && looks_like_arith_double_paren(&chars, i) {
+                    let second = skip_continuations(&chars, i + 1);
+                    paren_stack.push(ParenKind::ArithOuter);
+                    paren_stack.push(ParenKind::ArithInner);
+                    paren_depth += 2;
+                    cur.push_str("((");
+                    at_word_start = true;
+                    at_cmd_pos = false;
+                    trailing_pipe = false;
+                    i = second + 1;
+                    continue;
+                }
+                if !at_cmd_pos
+                    && word_buf
+                        .chars()
+                        .last()
+                        .is_some_and(|ch| matches!(ch, '@' | '?' | '*' | '+' | '!'))
+                {
+                    paren_stack.push(ParenKind::Extglob);
                 } else {
+                    paren_stack.push(ParenKind::Group);
+                    at_cmd_pos = true;
+                }
+                word_buf.clear();
+                word_clean = true;
+                paren_depth += 1;
+                cur.push('(');
+                at_word_start = true;
+                trailing_pipe = false;
+                i += 1;
+                continue;
+            }
+
+            if c == ')' && brace_param_depth == 0 {
+                finish_word(
+                    ')',
+                    paren_depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                if in_case_pat
+                    && !matches!(
+                        paren_stack.last(),
+                        Some(
+                            ParenKind::Extglob
+                                | ParenKind::CasePatInner
+                                | ParenKind::CasePatLeading
+                        )
+                    )
+                {
+                    cur.push(')');
+                    if let Some(frame) = case_stack.last_mut() {
+                        frame.in_pattern = false;
+                    }
+                    pat_at_start = false;
+                    flush_pipeline_segment(
+                        &mut cur,
+                        &mut cur_pipeline,
+                        &mut cur_heredocs,
+                        pipelines,
+                        true,
+                    );
+                    at_cmd_pos = true;
+                    at_word_start = true;
+                    trailing_pipe = false;
+                    i += 1;
+                    continue;
+                }
+                cur.push(')');
+                match paren_stack.pop() {
+                    Some(ParenKind::CasePatLeading) => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        if let Some(frame) = case_stack.last_mut()
+                            && frame.paren_depth == paren_depth
+                        {
+                            frame.in_pattern = false;
+                        }
+                        pat_at_start = false;
+                        flush_pipeline_segment(
+                            &mut cur,
+                            &mut cur_pipeline,
+                            &mut cur_heredocs,
+                            pipelines,
+                            true,
+                        );
+                        at_cmd_pos = true;
+                    }
+                    Some(_) => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                    }
+                    None => {}
+                }
+                at_word_start = true;
+                trailing_pipe = false;
+                i += 1;
+                continue;
+            }
+
+            if c == '|' && !in_arith && !in_extglob && !in_case_pat && brace_param_depth == 0 {
+                finish_word(
+                    '|',
+                    paren_depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                let next_c = skip_continuations(&chars, i + 1);
+                if chars.get(next_c) == Some(&'|') {
+                    let closed_idx = flush_pipeline_segment(
+                        &mut cur,
+                        &mut cur_pipeline,
+                        &mut cur_heredocs,
+                        pipelines,
+                        true,
+                    );
+                    if let Some(idx) = closed_idx {
+                        for spec in &mut pending_heredocs {
+                            if spec.pipeline_idx == usize::MAX {
+                                spec.pipeline_idx = idx;
+                            }
+                        }
+                    }
+                    trailing_pipe = false;
+                    i = next_c + 1;
+                } else if chars.get(next_c) == Some(&'&') {
+                    flush_pipeline_segment(
+                        &mut cur,
+                        &mut cur_pipeline,
+                        &mut cur_heredocs,
+                        pipelines,
+                        false,
+                    );
+                    trailing_pipe = true;
+                    i = next_c + 1;
+                } else {
+                    flush_pipeline_segment(
+                        &mut cur,
+                        &mut cur_pipeline,
+                        &mut cur_heredocs,
+                        pipelines,
+                        false,
+                    );
+                    trailing_pipe = true;
                     i += 1;
                 }
                 at_word_start = true;
+                at_cmd_pos = true;
                 continue;
             }
-            at_word_start = c.is_whitespace() || matches!(c, '(' | '{' | '<' | '>');
+
+            if (c == ';' || c == '&') && !in_arith && brace_param_depth == 0 {
+                if c == '&' {
+                    let next_c = skip_continuations(&chars, i + 1);
+                    let prev_redir = cur
+                        .chars()
+                        .next_back()
+                        .is_some_and(|p| matches!(p, '>' | '<'));
+                    if chars.get(next_c) == Some(&'>') || prev_redir {
+                        finish_word(
+                            '&',
+                            paren_depth,
+                            &mut at_cmd_pos,
+                            &mut word_buf,
+                            &mut word_clean,
+                            &mut awaiting_case_in,
+                            &mut case_stack,
+                            &mut pat_at_start,
+                        );
+                        cur.push('&');
+                        at_word_start = false;
+                        trailing_pipe = false;
+                        i += 1;
+                        continue;
+                    }
+                }
+                finish_word(
+                    c,
+                    paren_depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                let closed_idx = flush_pipeline_segment(
+                    &mut cur,
+                    &mut cur_pipeline,
+                    &mut cur_heredocs,
+                    pipelines,
+                    true,
+                );
+                if let Some(idx) = closed_idx {
+                    for spec in &mut pending_heredocs {
+                        if spec.pipeline_idx == usize::MAX {
+                            spec.pipeline_idx = idx;
+                        }
+                    }
+                }
+                trailing_pipe = false;
+                if c == ';' {
+                    let next_c = skip_continuations(&chars, i + 1);
+                    if chars.get(next_c) == Some(&';') {
+                        let third = skip_continuations(&chars, next_c + 1);
+                        let end_sep = if chars.get(third) == Some(&'&') {
+                            third + 1
+                        } else {
+                            next_c + 1
+                        };
+                        if let Some(frame) = case_stack.last_mut()
+                            && frame.paren_depth == paren_depth
+                        {
+                            frame.in_pattern = true;
+                            pat_at_start = true;
+                        }
+                        i = end_sep;
+                    } else if chars.get(next_c) == Some(&'&') {
+                        if let Some(frame) = case_stack.last_mut()
+                            && frame.paren_depth == paren_depth
+                        {
+                            frame.in_pattern = true;
+                            pat_at_start = true;
+                        }
+                        i = next_c + 1;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    let next_c = skip_continuations(&chars, i + 1);
+                    if chars.get(next_c) == Some(&'&') {
+                        i = next_c + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                at_word_start = true;
+                at_cmd_pos = true;
+                continue;
+            }
+
+            if is_shell_whitespace(c) || matches!(c, '<' | '>') {
+                finish_word(
+                    c,
+                    paren_depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                if c == '|' && in_case_pat {
+                    pat_at_start = true;
+                }
+                at_word_start = true;
+            } else if c == '|' && in_case_pat {
+                finish_word(
+                    c,
+                    paren_depth,
+                    &mut at_cmd_pos,
+                    &mut word_buf,
+                    &mut word_clean,
+                    &mut awaiting_case_in,
+                    &mut case_stack,
+                    &mut pat_at_start,
+                );
+                pat_at_start = true;
+                at_word_start = true;
+            } else {
+                at_word_start = false;
+                word_buf.push(c);
+            }
+            if !is_shell_whitespace(c) {
+                trailing_pipe = false;
+            }
         } else {
             at_word_start = false;
+            word_clean = false;
+            trailing_pipe = false;
         }
         cur.push(c);
         i += 1;
     }
-    flush_pipeline_segment(&mut cur, &mut cur_pipeline, pipelines, true);
+
+    let closed_idx = flush_pipeline_segment(
+        &mut cur,
+        &mut cur_pipeline,
+        &mut cur_heredocs,
+        pipelines,
+        true,
+    );
+    if let Some(idx) = closed_idx {
+        for spec in &mut pending_heredocs {
+            if spec.pipeline_idx == usize::MAX {
+                spec.pipeline_idx = idx;
+            }
+        }
+    }
+    Ok(())
 }
 
-fn decode_ansi_c_escapes(chars: &[char], start: usize) -> (String, usize) {
-    let mut out = String::new();
-    let mut i = start;
+/// PowerShell-aware pipeline splitter (`;` / `\n` / `&&` / `||` pipelines, `|` segments),
+/// treating `` ` `` as escape, `\` as literal, and `<# ... #>` / `# ...` as comments.
+pub fn split_powershell_pipelines_checked(cmd: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut pipelines = Vec::new();
+    split_powershell_pipelines_depth(cmd, 0, &mut pipelines)?;
+    Ok(pipelines)
+}
+
+fn find_ps_matching_paren(chars: &[char], start_after_open: usize) -> Option<usize> {
+    let mut i = start_after_open;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
     while i < chars.len() {
         let c = chars[i];
-        if c == '\'' {
-            return (out, i + 1);
-        }
-        if c != '\\' {
-            out.push(c);
+        if in_single {
+            if c == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
             i += 1;
             continue;
         }
-        i += 1;
-        let Some(&esc) = chars.get(i) else {
-            break;
-        };
-        match esc {
-            'a' => {
-                out.push('\x07');
-                i += 1;
+        if in_double {
+            if c == '`' {
+                i = (i + 2).min(chars.len());
+                continue;
             }
-            'b' => {
-                out.push('\x08');
-                i += 1;
-            }
-            'e' | 'E' => {
-                out.push('\x1b');
-                i += 1;
-            }
-            'f' => {
-                out.push('\x0c');
-                i += 1;
-            }
-            'n' => {
-                out.push('\n');
-                i += 1;
-            }
-            'r' => {
-                out.push('\r');
-                i += 1;
-            }
-            't' => {
-                out.push('\t');
-                i += 1;
-            }
-            'v' => {
-                out.push('\x0b');
-                i += 1;
-            }
-            '\\' | '\'' | '"' => {
-                out.push(esc);
-                i += 1;
-            }
-            'x' => {
-                i += 1;
-                let mut hex = String::new();
-                for _ in 0..2 {
-                    if let Some(&hc) = chars.get(i)
-                        && hc.is_ascii_hexdigit()
-                    {
-                        hex.push(hc);
-                        i += 1;
-                    } else {
-                        break;
-                    }
+            if c == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    i += 2;
+                    continue;
                 }
-                if let Ok(val) = u8::from_str_radix(&hex, 16) {
-                    out.push(val as char);
-                }
+                in_double = false;
             }
-            'u' | 'U' => {
-                let max_digits = if esc == 'u' { 4 } else { 8 };
-                i += 1;
-                let mut hex = String::new();
-                for _ in 0..max_digits {
-                    if let Some(&hc) = chars.get(i)
-                        && hc.is_ascii_hexdigit()
-                    {
-                        hex.push(hc);
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if let Ok(code) = u32::from_str_radix(&hex, 16)
-                    && let Some(ch) = char::from_u32(code)
-                {
-                    out.push(ch);
-                }
-            }
-            '0'..='7' => {
-                let mut oct = String::new();
-                for _ in 0..3 {
-                    if let Some(&oc) = chars.get(i)
-                        && ('0'..='7').contains(&oc)
-                    {
-                        oct.push(oc);
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if let Ok(val) = u8::from_str_radix(&oct, 8) {
-                    out.push(val as char);
-                }
-            }
-            other => {
-                out.push(other);
-                i += 1;
+            i += 1;
+            continue;
+        }
+        if c == '`' {
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if c == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
         }
+        i += 1;
     }
-    (out, i)
+    None
 }
 
-fn is_windows_path_prefix(cur: &str) -> bool {
-    if cur == "." || cur == ".." {
-        return true;
+fn split_powershell_pipelines_depth(
+    cmd: &str,
+    depth: u8,
+    pipelines: &mut Vec<Vec<String>>,
+) -> Result<(), String> {
+    if depth > MAX_LEX_DEPTH {
+        return Err("Nested PowerShell command depth limit exceeded; failing closed.".to_string());
     }
-    let bytes = cur.as_bytes();
-    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut cur = String::new();
+    let mut cur_pipeline: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut at_word_start = true;
+
+    let flush = |cur: &mut String,
+                 cur_pipeline: &mut Vec<String>,
+                 pipelines: &mut Vec<Vec<String>>,
+                 end_pl: bool| {
+        if !cur.trim().is_empty() {
+            cur_pipeline.push(cur.trim().to_string());
+        }
+        cur.clear();
+        if end_pl && !cur_pipeline.is_empty() {
+            pipelines.push(std::mem::take(cur_pipeline));
+        }
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            cur.push(c);
+            if c == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    cur.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '`' && i + 1 < chars.len() {
+                cur.push(c);
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '$'
+                && chars.get(i + 1) == Some(&'(')
+                && let Some(end) = find_ps_matching_paren(&chars, i + 2)
+            {
+                let inner: String = chars[i + 2..end].iter().collect();
+                for ch in &chars[i..=end] {
+                    cur.push(*ch);
+                }
+                split_powershell_pipelines_depth(&inner, depth + 1, pipelines)?;
+                i = end + 1;
+                continue;
+            }
+            cur.push(c);
+            if c == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    cur.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == '`' && i + 1 < chars.len() {
+            cur.push(c);
+            cur.push(chars[i + 1]);
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+        if at_word_start && c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '<' && chars.get(i + 1) == Some(&'#') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '#' && chars[i + 1] == '>') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            at_word_start = true;
+            continue;
+        }
+        if c == '\'' {
+            in_single = true;
+            cur.push(c);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_double = true;
+            cur.push(c);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if c == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && let Some(end) = find_ps_matching_paren(&chars, i + 2)
+        {
+            let inner: String = chars[i + 2..end].iter().collect();
+            for ch in &chars[i..=end] {
+                cur.push(*ch);
+            }
+            split_powershell_pipelines_depth(&inner, depth + 1, pipelines)?;
+            i = end + 1;
+            at_word_start = false;
+            continue;
+        }
+        if c == '|' {
+            if chars.get(i + 1) == Some(&'|') {
+                flush(&mut cur, &mut cur_pipeline, pipelines, true);
+                i += 2;
+            } else {
+                flush(&mut cur, &mut cur_pipeline, pipelines, false);
+                i += 1;
+            }
+            at_word_start = true;
+            continue;
+        }
+        if c == ';' || c == '\n' || (c == '&' && chars.get(i + 1) == Some(&'&')) {
+            flush(&mut cur, &mut cur_pipeline, pipelines, true);
+            i += if c == '&' { 2 } else { 1 };
+            at_word_start = true;
+            continue;
+        }
+        at_word_start = is_shell_whitespace(c) || matches!(c, '(' | '{' | '<' | '>');
+        cur.push(c);
+        i += 1;
+    }
+    flush(&mut cur, &mut cur_pipeline, pipelines, true);
+    Ok(())
+}
+
+pub fn tokenize_powershell_words(segment: &str) -> Vec<String> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut had_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    cur.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '`' && i + 1 < chars.len() {
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    cur.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if c == '`' && i + 1 < chars.len() {
+            cur.push(chars[i + 1]);
+            had_token = true;
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            in_single = true;
+            had_token = true;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_double = true;
+            had_token = true;
+            i += 1;
+            continue;
+        }
+        if is_shell_whitespace(c) {
+            if had_token || !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+                had_token = false;
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        had_token = true;
+        i += 1;
+    }
+    if had_token || !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[inline]
+fn is_windows_path_prefix_chars(cur: &[(char, bool)]) -> bool {
+    match cur {
+        [('.', _)] => true,
+        [('.', _), ('.', _)] => true,
+        [(d, _), (':', _)] => d.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_fd_prefix_chars(cur: &[(char, bool)]) -> bool {
+    matches!(cur, [('0' | '1' | '2' | '&', _)])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,16 +2282,116 @@ pub struct ShellToken {
     pub text: String,
     pub had_quotes: bool,
     pub brace_variants: Vec<String>,
+    pub brace_truncated: bool,
 }
 
-fn expand_unquoted_braces(chars: &[(char, bool)], depth: u8) -> Option<Vec<String>> {
-    const MAX_VARIANTS: usize = 32;
-    if depth > 3 {
+fn expand_brace_sequence(inner: &[(char, bool)]) -> Option<(Vec<String>, bool)> {
+    // Only expand completely unquoted `{start..end}` / `{start..end..step}` sequences with no spaces or nested braces.
+    if inner
+        .iter()
+        .any(|&(c, uq)| !uq || is_shell_whitespace(c) || c == '{' || c == '}' || c == ',')
+    {
         return None;
     }
+    let raw: String = inner.iter().map(|(c, _)| *c).collect();
+    let parts: Vec<&str> = raw.split("..").collect();
+    if !(parts.len() == 2 || parts.len() == 3) || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+
+    let step_override: Option<i64> = if let Some(s) = parts.get(2) {
+        let parsed: i64 = s.parse().ok()?;
+        if parsed == 0 {
+            return None;
+        }
+        Some(parsed.abs())
+    } else {
+        None
+    };
+
+    // Integer sequence `{1..10}` / `{01..05}`
+    if let (Ok(a), Ok(b)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+        let a_digits = parts[0].strip_prefix('-').unwrap_or(parts[0]);
+        let b_digits = parts[1].strip_prefix('-').unwrap_or(parts[1]);
+        let zero_pad = (a_digits.len() > 1 && a_digits.starts_with('0'))
+            || (b_digits.len() > 1 && b_digits.starts_with('0'));
+        let pad_width = if zero_pad {
+            parts[0].len().max(parts[1].len())
+        } else {
+            0
+        };
+        let step = step_override.unwrap_or(1);
+        let dir = if a <= b { 1i64 } else { -1i64 };
+        let mut out = Vec::new();
+        let mut cur = a;
+        loop {
+            if out.len() >= MAX_BRACE_VARIANTS {
+                return Some((out, true));
+            }
+            if zero_pad && cur >= 0 {
+                out.push(format!("{cur:0pad_width$}"));
+            } else {
+                out.push(cur.to_string());
+            }
+            if cur == b {
+                break;
+            }
+            let next = cur.saturating_add(dir.saturating_mul(step));
+            if (dir > 0 && next > b) || (dir < 0 && next < b) {
+                break;
+            }
+            cur = next;
+        }
+        return Some((out, false));
+    }
+
+    // ASCII letter sequence `{a..z}` / `{Z..A}`
+    let a_bytes = parts[0].as_bytes();
+    let b_bytes = parts[1].as_bytes();
+    if a_bytes.len() == 1 && b_bytes.len() == 1 {
+        let ac = a_bytes[0];
+        let bc = b_bytes[0];
+        let same_case = (ac.is_ascii_lowercase() && bc.is_ascii_lowercase())
+            || (ac.is_ascii_uppercase() && bc.is_ascii_uppercase());
+        if same_case {
+            let step = step_override.unwrap_or(1).min(256) as i32;
+            let dir = if ac <= bc { 1i32 } else { -1i32 };
+            let mut out = Vec::new();
+            let mut cur = ac as i32;
+            let target = bc as i32;
+            loop {
+                if out.len() >= MAX_BRACE_VARIANTS {
+                    return Some((out, true));
+                }
+                out.push((cur as u8 as char).to_string());
+                if cur == target {
+                    break;
+                }
+                cur += dir * step;
+                if (dir > 0 && cur > target) || (dir < 0 && cur < target) {
+                    break;
+                }
+            }
+            return Some((out, false));
+        }
+    }
+    None
+}
+
+fn expand_unquoted_braces(chars: &[(char, bool)], depth: u8) -> Option<(Vec<String>, bool)> {
+    if depth > MAX_BRACE_DEPTH {
+        let has_brace = chars.iter().any(|&(c, uq)| c == '{' && uq);
+        return if has_brace {
+            Some((Vec::new(), true))
+        } else {
+            None
+        };
+    }
+
     let mut open_idx = None;
     let mut close_idx = None;
     let mut comma_indices = Vec::new();
+    let mut seq_candidates: Option<(Vec<String>, bool)> = None;
     let mut bdepth = 0usize;
 
     for (idx, &(ch, unquoted)) in chars.iter().enumerate() {
@@ -454,6 +2413,13 @@ fn expand_unquoted_braces(chars: &[(char, bool)], depth: u8) -> Option<Vec<Strin
                     close_idx = Some(idx);
                     break;
                 }
+                if let Some(open) = open_idx
+                    && let Some(seq) = expand_brace_sequence(&chars[open + 1..idx])
+                {
+                    close_idx = Some(idx);
+                    seq_candidates = Some(seq);
+                    break;
+                }
                 open_idx = None;
             }
         }
@@ -465,6 +2431,28 @@ fn expand_unquoted_braces(chars: &[(char, bool)], depth: u8) -> Option<Vec<Strin
 
     let prefix: String = chars[..open].iter().map(|(c, _)| *c).collect();
     let suffix_slice = &chars[close + 1..];
+
+    let (suffix_variants, mut truncated) = match expand_unquoted_braces(suffix_slice, depth + 1) {
+        Some((v, t)) => (v, t),
+        None => (vec![suffix_slice.iter().map(|(c, _)| *c).collect()], false),
+    };
+
+    let mut out = Vec::new();
+    if let Some((seq_vals, seq_trunc)) = seq_candidates {
+        if seq_trunc {
+            truncated = true;
+        }
+        for pv in seq_vals {
+            for sv in &suffix_variants {
+                if out.len() >= MAX_BRACE_VARIANTS {
+                    return Some((out, true));
+                }
+                out.push(format!("{prefix}{pv}{sv}"));
+            }
+        }
+        return Some((out, truncated));
+    }
+
     let mut parts: Vec<&[(char, bool)]> = Vec::new();
     let mut start = open + 1;
     for c_idx in comma_indices {
@@ -473,45 +2461,53 @@ fn expand_unquoted_braces(chars: &[(char, bool)], depth: u8) -> Option<Vec<Strin
     }
     parts.push(&chars[start..close]);
 
-    let suffix_variants: Vec<String> = match expand_unquoted_braces(suffix_slice, depth + 1) {
-        Some(v) => v,
-        None => vec![suffix_slice.iter().map(|(c, _)| *c).collect()],
-    };
-
-    let mut out = Vec::new();
     for part in parts {
-        let part_variants: Vec<String> = match expand_unquoted_braces(part, depth + 1) {
-            Some(v) => v,
-            None => vec![part.iter().map(|(c, _)| *c).collect()],
+        let (part_variants, part_trunc) = match expand_unquoted_braces(part, depth + 1) {
+            Some((v, t)) => (v, t),
+            None => (vec![part.iter().map(|(c, _)| *c).collect()], false),
         };
+        if part_trunc {
+            truncated = true;
+        }
         for pv in &part_variants {
             for sv in &suffix_variants {
-                if out.len() >= MAX_VARIANTS {
-                    return Some(out);
+                if out.len() >= MAX_BRACE_VARIANTS {
+                    return Some((out, true));
                 }
                 out.push(format!("{prefix}{pv}{sv}"));
             }
         }
     }
-    Some(out)
+    Some((out, truncated))
 }
 
 fn finalize_shell_token(cur_chars: &mut Vec<(char, bool)>, had_quotes: bool) -> ShellToken {
+    if let Some(nul_idx) = cur_chars.iter().position(|&(c, _)| c == '\0') {
+        cur_chars.truncate(nul_idx);
+    }
     let text: String = cur_chars.iter().map(|(c, _)| *c).collect();
-    let brace_variants = if cur_chars.iter().any(|&(c, uq)| c == '{' && uq) {
-        expand_unquoted_braces(cur_chars, 0).unwrap_or_default()
+    let (brace_variants, brace_truncated) = if cur_chars.iter().any(|&(c, uq)| c == '{' && uq) {
+        expand_unquoted_braces(cur_chars, 0).unwrap_or((Vec::new(), false))
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     cur_chars.clear();
     ShellToken {
         text,
         had_quotes,
         brace_variants,
+        brace_truncated,
     }
 }
 
 pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> Vec<ShellToken> {
+    tokenize_shell_tokens_checked(segment, preserve_all_backslashes).unwrap_or_default()
+}
+
+pub fn tokenize_shell_tokens_checked(
+    segment: &str,
+    preserve_all_backslashes: bool,
+) -> Result<Vec<ShellToken>, String> {
     let mut tokens = Vec::new();
     let mut cur_chars: Vec<(char, bool)> = Vec::new();
     let mut in_single = false;
@@ -521,11 +2517,20 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
     let mut token_quoted = false;
     let mut in_win_path = false;
     let chars: Vec<char> = segment.chars().collect();
+    let suffix_rparen = build_suffix_char_counts(&chars, ')');
+    let suffix_rbrace = build_suffix_char_counts(&chars, '}');
+    let mut budget = ScanBudget::for_len(chars.len());
     let mut i = 0;
 
-    let cur_str = |v: &[(char, bool)]| -> String { v.iter().map(|(c, _)| *c).collect() };
-
     while i < chars.len() {
+        budget.step()?;
+        if !in_single
+            && !escaped
+            && let Some(step) = is_continuation_at(&chars, i)
+        {
+            i += step;
+            continue;
+        }
         let c = chars[i];
         if escaped {
             cur_chars.push((c, false));
@@ -535,17 +2540,12 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
             continue;
         }
         if c == '\\' && !in_single {
-            if chars.get(i + 1) == Some(&'\n') {
-                i += 2;
-                continue;
-            }
-            if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
-                i += 3;
-                continue;
-            }
+            let next_ch = chars.get(i + 1).copied();
             if preserve_all_backslashes {
-                if (in_double && matches!(chars.get(i + 1), Some('"' | '\\')))
-                    || (!in_double && chars.get(i + 1).is_some_and(|ch| ch.is_whitespace()))
+                if (in_double && matches!(next_ch, Some('"' | '\\')))
+                    || (!in_double
+                        && next_ch
+                            .is_some_and(|ch| is_shell_whitespace(ch) || matches!(ch, '\'' | '"')))
                 {
                     escaped = true;
                     had_token = true;
@@ -557,9 +2557,11 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
                 i += 1;
                 continue;
             }
-            let cur_snapshot = cur_str(&cur_chars);
-            if (in_win_path || is_windows_path_prefix(&cur_snapshot))
-                && !(in_double && chars.get(i + 1) == Some(&'"'))
+            let quote_or_space =
+                next_ch.is_some_and(|ch| is_shell_whitespace(ch) || matches!(ch, '\'' | '"'));
+            if !quote_or_space
+                && (in_win_path || is_windows_path_prefix_chars(&cur_chars))
+                && !(in_double && next_ch == Some('"'))
             {
                 in_win_path = true;
                 cur_chars.push((c, false));
@@ -572,15 +2574,26 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
             i += 1;
             continue;
         }
-        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'\'') {
-            let (decoded, next_i) = decode_ansi_c_escapes(&chars, i + 2);
-            for dc in decoded.chars() {
-                cur_chars.push((dc, false));
+        if !in_single && !in_double && c == '$' {
+            let next_i = skip_continuations(&chars, i + 1);
+            if chars.get(next_i) == Some(&'\'') {
+                let (decoded, after_ansi) = decode_ansi_c_escapes(&chars, next_i + 1);
+                for dc in decoded.chars() {
+                    cur_chars.push((dc, false));
+                }
+                had_token = true;
+                token_quoted = true;
+                i = after_ansi;
+                continue;
             }
-            had_token = true;
-            token_quoted = true;
-            i = next_i;
-            continue;
+            if chars.get(next_i) == Some(&'"') {
+                // `$"..."` locale translation string: strip leading `$` and open double quote.
+                in_double = true;
+                had_token = true;
+                token_quoted = true;
+                i = next_i + 1;
+                continue;
+            }
         }
         if c == '\'' && !in_double {
             in_single = !in_single;
@@ -596,17 +2609,97 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
             i += 1;
             continue;
         }
-        if !in_single && !in_double {
-            if c == '$'
-                && chars.get(i + 1) == Some(&'(')
-                && let Some(end) = find_matching_paren(&chars, i + 2)
+        // Preserve `$VAR` boundary against subsequent quote/backslash erasure (`$F""v`, `$F''v`, `$F\v`).
+        if !in_single && c == '$' {
+            let next_i = skip_continuations(&chars, i + 1);
+            if chars
+                .get(next_i)
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
             {
-                for &sc in &chars[i..=end] {
-                    cur_chars.push((sc, false));
+                let mut end = next_i + 1;
+                while end < chars.len() {
+                    let e_next = skip_continuations(&chars, end);
+                    if chars[e_next].is_ascii_alphanumeric() || chars[e_next] == '_' {
+                        end = e_next + 1;
+                    } else {
+                        end = e_next;
+                        break;
+                    }
                 }
-                had_token = true;
-                i = end + 1;
-                continue;
+                let next_after = skip_continuations(&chars, end);
+                let followed_by_erased_boundary = chars
+                    .get(next_after)
+                    .is_some_and(|ch| matches!(ch, '\'' | '"' | '\\'));
+                if followed_by_erased_boundary {
+                    cur_chars.push(('$', false));
+                    cur_chars.push(('{', false));
+                    let mut p = next_i;
+                    while p < end {
+                        if let Some(step) = is_continuation_at(&chars, p) {
+                            p += step;
+                            continue;
+                        }
+                        cur_chars.push((chars[p], false));
+                        p += 1;
+                    }
+                    cur_chars.push(('}', false));
+                    had_token = true;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if !in_single && !in_double {
+            if c == '$' {
+                let next_i = skip_continuations(&chars, i + 1);
+                if chars.get(next_i) == Some(&'(')
+                    && let Some(end) = find_matching_paren_budgeted(
+                        &chars,
+                        next_i + 1,
+                        &suffix_rparen,
+                        &mut budget,
+                    )?
+                {
+                    let inner = slice_normalized_subshell(&chars, next_i, end);
+                    for sc in format!("${inner}").chars() {
+                        cur_chars.push((sc, false));
+                    }
+                    had_token = true;
+                    i = end + 1;
+                    continue;
+                }
+                if chars.get(next_i) == Some(&'{')
+                    && let Some(close) = find_matching_brace_budgeted(
+                        &chars,
+                        next_i + 1,
+                        &suffix_rbrace,
+                        &mut budget,
+                    )?
+                {
+                    let inner = slice_normalized_subshell(&chars, next_i, close);
+                    for pc in format!("${inner}").chars() {
+                        cur_chars.push((pc, false));
+                    }
+                    had_token = true;
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if (c == '<' || c == '>') && chars.get(skip_continuations(&chars, i + 1)) == Some(&'(')
+            {
+                let next_i = skip_continuations(&chars, i + 1);
+                if let Some(end) =
+                    find_matching_paren_budgeted(&chars, next_i + 1, &suffix_rparen, &mut budget)?
+                {
+                    let inner = slice_normalized_subshell(&chars, next_i, end);
+                    cur_chars.push((c, false));
+                    for pc in inner.chars() {
+                        cur_chars.push((pc, false));
+                    }
+                    had_token = true;
+                    i = end + 1;
+                    continue;
+                }
             }
             if c == '`'
                 && let Some(end) = find_matching_backtick(&chars, i + 1)
@@ -618,7 +2711,7 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
                 i = end + 1;
                 continue;
             }
-            if c.is_whitespace() {
+            if is_shell_whitespace(c) {
                 if had_token || !cur_chars.is_empty() {
                     tokens.push(finalize_shell_token(&mut cur_chars, token_quoted));
                     had_token = false;
@@ -629,10 +2722,7 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
                 continue;
             }
             if c == '<' || c == '>' {
-                let cur_snapshot = cur_str(&cur_chars);
-                if (had_token || !cur_chars.is_empty())
-                    && !matches!(cur_snapshot.as_str(), "0" | "1" | "2" | "&")
-                {
+                if (had_token || !cur_chars.is_empty()) && !is_fd_prefix_chars(&cur_chars) {
                     tokens.push(finalize_shell_token(&mut cur_chars, token_quoted));
                 } else {
                     cur_chars.clear();
@@ -641,62 +2731,67 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
                 token_quoted = false;
                 in_win_path = false;
                 let op = if c == '<' {
-                    if chars.get(i + 1) == Some(&'<') {
-                        if chars.get(i + 2) == Some(&'<') {
-                            i += 3;
+                    let n1 = skip_continuations(&chars, i + 1);
+                    if chars.get(n1) == Some(&'<') {
+                        let n2 = skip_continuations(&chars, n1 + 1);
+                        if chars.get(n2) == Some(&'<') {
+                            i = n2 + 1;
                             "<<<"
-                        } else if chars.get(i + 2) == Some(&'-') {
-                            i += 3;
+                        } else if chars.get(n2) == Some(&'-') {
+                            i = n2 + 1;
                             "<<-"
                         } else {
-                            i += 2;
+                            i = n1 + 1;
                             "<<"
                         }
-                    } else if chars.get(i + 1) == Some(&'>') {
-                        i += 2;
+                    } else if chars.get(n1) == Some(&'>') {
+                        i = n1 + 1;
                         "<>"
                     } else {
                         i += 1;
                         "<"
                     }
-                } else if chars.get(i + 1) == Some(&'>') {
-                    i += 2;
-                    ">>"
-                } else if chars.get(i + 1) == Some(&'|') {
-                    i += 2;
-                    ">"
                 } else {
-                    i += 1;
-                    if chars.get(i) == Some(&'&')
-                        && let Some(&after) = chars.get(i + 1)
-                        && !after.is_whitespace()
-                        && after != '-'
-                        && !after.is_ascii_digit()
-                    {
+                    let n1 = skip_continuations(&chars, i + 1);
+                    if chars.get(n1) == Some(&'>') {
+                        i = n1 + 1;
+                        ">>"
+                    } else if chars.get(n1) == Some(&'|') {
+                        i = n1 + 1;
+                        ">"
+                    } else if chars.get(n1) == Some(&'&') {
+                        // Only treat `>&N` / `>&-` as FD duplication when the full target word is all digits or `-`.
+                        let after_amp = n1 + 1;
+                        let mut k = after_amp;
+                        while k < chars.len()
+                            && !is_shell_whitespace(chars[k])
+                            && !matches!(chars[k], ';' | '|' | '&' | '<' | '>' | '(' | ')')
+                        {
+                            k += 1;
+                        }
+                        let fd_word = &chars[after_amp..k];
+                        let is_fd_dup = fd_word == ['-']
+                            || (!fd_word.is_empty() && fd_word.iter().all(char::is_ascii_digit));
+                        i = if !fd_word.is_empty() && !is_fd_dup {
+                            after_amp
+                        } else {
+                            n1
+                        };
+                        ">"
+                    } else {
                         i += 1;
+                        ">"
                     }
-                    ">"
                 };
                 tokens.push(ShellToken {
                     text: op.to_string(),
                     had_quotes: false,
                     brace_variants: Vec::new(),
+                    brace_truncated: false,
                 });
                 continue;
             }
-            if c == '$'
-                && chars.get(i + 1) == Some(&'{')
-                && let Some(close) = find_matching_brace(&chars, i + 2)
-            {
-                for &pc in &chars[i..=close] {
-                    cur_chars.push((pc, false));
-                }
-                had_token = true;
-                i = close + 1;
-                continue;
-            }
-            let is_brace_mark = matches!(c, '{' | ',' | '}');
-            cur_chars.push((c, is_brace_mark));
+            cur_chars.push((c, true));
             had_token = true;
             i += 1;
             continue;
@@ -708,7 +2803,7 @@ pub fn tokenize_shell_tokens(segment: &str, preserve_all_backslashes: bool) -> V
     if had_token || !cur_chars.is_empty() {
         tokens.push(finalize_shell_token(&mut cur_chars, token_quoted));
     }
-    tokens
+    Ok(tokens)
 }
 
 pub fn tokenize_shell_words(segment: &str) -> Vec<String> {
@@ -726,99 +2821,26 @@ pub fn tokenize_shell_words_preserving_backslash(segment: &str) -> Vec<String> {
 }
 
 pub fn is_env_assignment(tok: &str) -> bool {
-    if let Some((lhs, _)) = tok.split_once('=') {
-        !lhs.is_empty()
-            && !lhs.starts_with('-')
-            && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    } else {
-        false
-    }
+    let Some((lhs, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let bytes = lhs.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 /// Extract `(header_line, body)` pairs for any shell heredocs in `command`.
 pub fn extract_heredocs(command: &str) -> Vec<(String, String)> {
-    let lines: Vec<&str> = command.lines().collect();
-    let mut results = Vec::new();
-    let mut i = 0;
-
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((delim, strip_tabs)) = find_heredoc_delimiter(line) {
-            let mut body_lines = Vec::new();
-            let mut j = i + 1;
-            while j < lines.len() {
-                let candidate = if strip_tabs {
-                    lines[j].trim_start_matches('\t')
-                } else {
-                    lines[j]
-                };
-                if candidate == delim {
-                    break;
-                }
-                body_lines.push(lines[j]);
-                j += 1;
-            }
-            results.push((line.to_string(), body_lines.join("\n")));
-            i = j + 1;
-        } else {
-            i += 1;
-        }
-    }
-    results
-}
-
-fn find_heredoc_delimiter(line: &str) -> Option<(String, bool)> {
-    let bytes = line.as_bytes();
-    let mut idx = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while idx + 1 < bytes.len() {
-        let b = bytes[idx];
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-            idx += 1;
-            continue;
-        }
-        if b == b'"' && !in_single {
-            in_double = !in_double;
-            idx += 1;
-            continue;
-        }
-        if !in_single && !in_double && b == b'<' && bytes[idx + 1] == b'<' {
-            if bytes.get(idx + 2) == Some(&b'<') {
-                idx += 3;
-                continue;
-            }
-            let mut pos = idx + 2;
-            let mut strip_tabs = false;
-            if bytes.get(pos) == Some(&b'-') {
-                strip_tabs = true;
-                pos += 1;
-            }
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos >= bytes.len() {
-                return None;
-            }
-            let rest = &line[pos..];
-            let delim = if let Some(stripped) = rest.strip_prefix('\'') {
-                stripped.split('\'').next().unwrap_or("").to_string()
-            } else if let Some(stripped) = rest.strip_prefix('"') {
-                stripped.split('"').next().unwrap_or("").to_string()
-            } else {
-                rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<'))
-                    .next()
-                    .unwrap_or("")
-                    .replace('\\', "")
-            };
-            if !delim.is_empty() {
-                return Some((delim, strip_tabs));
-            }
-        }
-        idx += 1;
-    }
-    None
+    let Ok(pipelines) = parse_shell_pipelines_with_heredocs_checked(command) else {
+        return Vec::new();
+    };
+    pipelines
+        .into_iter()
+        .flat_map(|pl| pl.heredocs.into_iter().map(|hd| (hd.header, hd.body)))
+        .collect()
 }
 
 pub struct UnwrappedCommand {
@@ -826,33 +2848,121 @@ pub struct UnwrappedCommand {
     pub verb_idx: usize,
     pub extra_scripts: Vec<String>,
     pub write_targets: Vec<String>,
+    pub chdir: Option<String>,
 }
 
-fn skip_wrapper_flags(tokens: &[String], idx: &mut usize, value_flags: &[&str]) {
+fn skip_wrapper_flags(
+    tokens: &[String],
+    idx: &mut usize,
+    short_value_chars: &[char],
+    long_value_flags: &[&str],
+) -> Vec<(String, String)> {
+    let mut captured = Vec::new();
     while *idx < tokens.len() {
         let arg = tokens[*idx].as_str();
         if arg == "--" {
             *idx += 1;
             break;
         }
-        if value_flags.contains(&arg) {
-            *idx += 2;
+        if arg.starts_with("--") {
+            if let Some((lhs, rhs)) = arg.split_once('=') {
+                if long_value_flags.contains(&lhs) {
+                    captured.push((lhs.to_string(), rhs.to_string()));
+                }
+                *idx += 1;
+                continue;
+            }
+            if long_value_flags.contains(&arg) {
+                if let Some(val) = tokens.get(*idx + 1) {
+                    captured.push((arg.to_string(), val.clone()));
+                }
+                *idx += 2;
+                continue;
+            }
+            *idx += 1;
             continue;
         }
-        if arg.starts_with('-') {
-            *idx += 1;
+        if arg.starts_with('-') && arg.len() > 1 {
+            let mut consumed_value = false;
+            for (byte_pos, ch) in arg[1..].char_indices() {
+                if short_value_chars.contains(&ch) {
+                    let after_start = 1 + byte_pos + ch.len_utf8();
+                    let attached = &arg[after_start..];
+                    let flag_key = format!("-{ch}");
+                    if attached.is_empty() {
+                        if let Some(val) = tokens.get(*idx + 1) {
+                            captured.push((flag_key, val.clone()));
+                        }
+                        *idx += 2;
+                    } else {
+                        captured.push((flag_key, attached.to_string()));
+                        *idx += 1;
+                    }
+                    consumed_value = true;
+                    break;
+                }
+            }
+            if !consumed_value {
+                *idx += 1;
+            }
             continue;
         }
         break;
     }
+    captured
 }
 
-/// Skip shell control keywords, `KEY=VAL` env assignments, and command wrappers past their flags.
+pub(crate) fn shell_quote_posix(tok: &str) -> String {
+    if !tok.is_empty()
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'))
+    {
+        return tok.to_string();
+    }
+    let escaped = tok.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+pub(crate) fn join_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|s| shell_quote_posix(s))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn decode_cmd_caret_escapes(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_double = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            in_double = !in_double;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '^' && !in_double && i + 1 < chars.len() {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Skip shell control keywords, function headers, `KEY=VAL` env assignments,
+/// and command wrappers past their flags.
 pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
     let mut idx = 0;
     let mut env_assignments = Vec::new();
     let mut extra_scripts = Vec::new();
     let mut write_targets = Vec::new();
+    let mut chdir: Option<String> = None;
 
     loop {
         while idx < tokens.len() {
@@ -869,6 +2979,20 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                 "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "("
             ) {
                 idx += 1;
+                continue;
+            }
+            if (tok.ends_with("()") && tok.len() > 2) || (tok.ends_with("(){") && tok.len() > 3) {
+                idx += 1;
+                continue;
+            }
+            if tok == "function" && idx + 1 < tokens.len() {
+                idx += 2;
+                if tokens
+                    .get(idx)
+                    .is_some_and(|t| matches!(t.as_str(), "()" | "(){" | "{"))
+                {
+                    idx += 1;
+                }
                 continue;
             }
             break;
@@ -889,51 +3013,133 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                         idx += 1;
                         break;
                     }
-                    if matches!(
-                        arg,
-                        "-u" | "--unset"
-                            | "-C"
-                            | "--chdir"
-                            | "-P"
-                            | "-a"
-                            | "--argv0"
-                            | "--default-signal"
-                            | "--ignore-signal"
-                            | "--block-signal"
-                    ) {
-                        idx += 2;
-                        continue;
-                    }
-                    if matches!(arg, "-S" | "--split-string") {
-                        if let Some(s) = tokens.get(idx + 1) {
-                            extra_scripts.push(s.clone());
-                        }
-                        idx += 2;
+                    if let Some(dir) = arg.strip_prefix("--chdir=") {
+                        chdir = Some(dir.to_string());
+                        idx += 1;
                         continue;
                     }
                     if let Some(s) = arg.strip_prefix("--split-string=") {
-                        extra_scripts.push(s.to_string());
-                        idx += 1;
-                        continue;
+                        let rest = &tokens[idx + 1..];
+                        if s.trim_start().starts_with('-') {
+                            let combined = if rest.is_empty() {
+                                format!("env {s}")
+                            } else {
+                                format!("env {s} {}", join_shell_args(rest))
+                            };
+                            extra_scripts.push(combined);
+                            idx = tokens.len();
+                        } else if rest.is_empty() {
+                            extra_scripts.push(s.to_string());
+                            idx += 1;
+                        } else {
+                            extra_scripts.push(format!("{s} {}", join_shell_args(rest)));
+                            idx = tokens.len();
+                        }
+                        break;
                     }
-                    if arg.starts_with('-')
-                        && !arg.starts_with("--")
-                        && let Some(s_pos) = arg[1..].find('S')
-                    {
-                        let after = &arg[1 + s_pos + 1..];
-                        if after.is_empty() {
-                            if let Some(s) = tokens.get(idx + 1) {
-                                extra_scripts.push(s.clone());
+                    if arg.starts_with("--") {
+                        if matches!(
+                            arg,
+                            "--unset"
+                                | "--chdir"
+                                | "--argv0"
+                                | "--default-signal"
+                                | "--ignore-signal"
+                                | "--block-signal"
+                        ) {
+                            if arg == "--chdir"
+                                && let Some(dir) = tokens.get(idx + 1)
+                            {
+                                chdir = Some(dir.clone());
                             }
                             idx += 2;
-                        } else {
-                            extra_scripts.push(after.to_string());
-                            idx += 1;
+                            continue;
                         }
+                        if arg == "--split-string" {
+                            if let Some(s) = tokens.get(idx + 1) {
+                                let rest = tokens.get(idx + 2..).unwrap_or(&[]);
+                                if s.trim_start().starts_with('-') {
+                                    let combined = if rest.is_empty() {
+                                        format!("env {s}")
+                                    } else {
+                                        format!("env {s} {}", join_shell_args(rest))
+                                    };
+                                    extra_scripts.push(combined);
+                                    idx = tokens.len();
+                                } else if rest.is_empty() {
+                                    extra_scripts.push(s.clone());
+                                    idx += 2;
+                                } else {
+                                    extra_scripts.push(format!("{s} {}", join_shell_args(rest)));
+                                    idx = tokens.len();
+                                }
+                                break;
+                            }
+                            idx += 1;
+                            break;
+                        }
+                        idx += 1;
                         continue;
                     }
-                    if arg.starts_with('-') {
-                        idx += 1;
+                    if arg.starts_with('-') && arg.len() > 1 {
+                        let mut handled_split = false;
+                        let mut consumed_val = false;
+                        for (byte_pos, ch) in arg[1..].char_indices() {
+                            let after_start = 1 + byte_pos + ch.len_utf8();
+                            let attached = &arg[after_start..];
+                            if ch == 'S' {
+                                let (s_val, rest_slice) = if attached.is_empty() {
+                                    (
+                                        tokens.get(idx + 1).map(String::as_str),
+                                        tokens.get(idx + 2..).unwrap_or(&[]),
+                                    )
+                                } else {
+                                    (Some(attached), tokens.get(idx + 1..).unwrap_or(&[]))
+                                };
+                                if let Some(s) = s_val {
+                                    if s.trim_start().starts_with('-') {
+                                        let combined = if rest_slice.is_empty() {
+                                            format!("env {s}")
+                                        } else {
+                                            format!("env {s} {}", join_shell_args(rest_slice))
+                                        };
+                                        extra_scripts.push(combined);
+                                        idx = tokens.len();
+                                    } else if rest_slice.is_empty() {
+                                        extra_scripts.push(s.to_string());
+                                        idx += if attached.is_empty() { 2 } else { 1 };
+                                    } else {
+                                        extra_scripts
+                                            .push(format!("{s} {}", join_shell_args(rest_slice)));
+                                        idx = tokens.len();
+                                    }
+                                }
+                                handled_split = true;
+                                break;
+                            }
+                            if matches!(ch, 'u' | 'C' | 'P' | 'a') {
+                                let val = if attached.is_empty() {
+                                    idx += 2;
+                                    tokens.get(idx - 1).map(String::as_str)
+                                } else {
+                                    idx += 1;
+                                    Some(attached)
+                                };
+                                if ch == 'C'
+                                    && let Some(dir) = val
+                                {
+                                    chdir = Some(dir.to_string());
+                                }
+                                consumed_val = true;
+                                break;
+                            }
+                        }
+                        if handled_split {
+                            break;
+                        }
+                        if !consumed_val {
+                            idx += 1;
+                        }
                         continue;
                     }
                     if is_env_assignment(arg) {
@@ -948,20 +3154,11 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
             }
             "sudo" => {
                 idx += 1;
-                skip_wrapper_flags(
+                let captured = skip_wrapper_flags(
                     tokens,
                     &mut idx,
+                    &['u', 'g', 'C', 'D', 'h', 'p', 'r', 't', 'T', 'U'],
                     &[
-                        "-u",
-                        "-g",
-                        "-C",
-                        "-D",
-                        "-h",
-                        "-p",
-                        "-r",
-                        "-t",
-                        "-T",
-                        "-U",
                         "--user",
                         "--group",
                         "--host",
@@ -974,18 +3171,23 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                         "--command-timeout",
                     ],
                 );
+                for (flag, val) in captured {
+                    if matches!(flag.as_str(), "-D" | "--chdir") {
+                        chdir = Some(val);
+                    }
+                }
             }
             "doas" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &["-u", "-C"]);
+                skip_wrapper_flags(tokens, &mut idx, &['u', 'C'], &[]);
             }
             "pkexec" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &["--user"]);
+                skip_wrapper_flags(tokens, &mut idx, &[], &["--user"]);
             }
             "timeout" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &["-k", "-s", "--kill-after", "--signal"]);
+                skip_wrapper_flags(tokens, &mut idx, &['k', 's'], &["--kill-after", "--signal"]);
                 if idx < tokens.len() {
                     // Consume the duration positional argument.
                     idx += 1;
@@ -993,29 +3195,28 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
             }
             "nice" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &["-n", "--adjustment"]);
+                skip_wrapper_flags(tokens, &mut idx, &['n'], &["--adjustment"]);
             }
             "stdbuf" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &["-i", "-o", "-e"]);
+                skip_wrapper_flags(
+                    tokens,
+                    &mut idx,
+                    &['i', 'o', 'e'],
+                    &["--input", "--output", "--error"],
+                );
             }
             "exec" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &["-a"]);
+                skip_wrapper_flags(tokens, &mut idx, &['a'], &[]);
             }
             "chrt" => {
                 idx += 1;
                 skip_wrapper_flags(
                     tokens,
                     &mut idx,
-                    &[
-                        "-T",
-                        "--sched-runtime",
-                        "-D",
-                        "--sched-deadline",
-                        "-P",
-                        "--sched-period",
-                    ],
+                    &['T', 'D', 'P'],
+                    &["--sched-runtime", "--sched-deadline", "--sched-period"],
                 );
                 if idx < tokens.len()
                     && tokens[idx].parse::<u32>().is_ok()
@@ -1029,23 +3230,13 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                 skip_wrapper_flags(
                     tokens,
                     &mut idx,
-                    &[
-                        "-c",
-                        "--class",
-                        "-n",
-                        "--classdata",
-                        "-p",
-                        "--pid",
-                        "-P",
-                        "--pgid",
-                        "-u",
-                        "--uid",
-                    ],
+                    &['c', 'n', 'p', 'P', 'u'],
+                    &["--class", "--classdata", "--pid", "--pgid", "--uid"],
                 );
             }
             "taskset" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &["-c", "--cpu-list"]);
+                skip_wrapper_flags(tokens, &mut idx, &['c'], &["--cpu-list"]);
                 if let Some(arg) = tokens.get(idx)
                     && !arg.is_empty()
                     && !arg.contains('/')
@@ -1059,37 +3250,12 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
             }
             "time" => {
                 idx += 1;
-                while idx < tokens.len() {
-                    let arg = tokens[idx].as_str();
-                    if arg == "--" {
-                        idx += 1;
-                        break;
+                let captured =
+                    skip_wrapper_flags(tokens, &mut idx, &['o', 'f'], &["--output", "--format"]);
+                for (flag, val) in captured {
+                    if matches!(flag.as_str(), "-o" | "--output") {
+                        write_targets.push(val);
                     }
-                    if matches!(arg, "-o" | "--output") {
-                        if let Some(out) = tokens.get(idx + 1) {
-                            write_targets.push(out.clone());
-                        }
-                        idx += 2;
-                        continue;
-                    }
-                    if let Some(out) = arg
-                        .strip_prefix("--output=")
-                        .or_else(|| arg.strip_prefix("-o"))
-                        .filter(|s| !s.is_empty())
-                    {
-                        write_targets.push(out.to_string());
-                        idx += 1;
-                        continue;
-                    }
-                    if matches!(arg, "-f" | "--format") {
-                        idx += 2;
-                        continue;
-                    }
-                    if arg.starts_with('-') {
-                        idx += 1;
-                        continue;
-                    }
-                    break;
                 }
             }
             "su" => {
@@ -1099,37 +3265,57 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                     if arg == "--" {
                         break;
                     }
-                    if matches!(arg, "-c" | "--command") {
+                    if let Some(s) = arg.strip_prefix("--command=") {
+                        extra_scripts.push(s.to_string());
+                        cur_i += 1;
+                        continue;
+                    }
+                    if matches!(arg, "--command") {
                         if let Some(s) = tokens.get(cur_i + 1) {
                             extra_scripts.push(s.clone());
                         }
                         cur_i += 2;
                         continue;
                     }
-                    if let Some(s) = arg.strip_prefix("--command=") {
-                        extra_scripts.push(s.to_string());
-                        cur_i += 1;
+                    if arg.starts_with("--") {
+                        if matches!(arg, "--shell" | "--group" | "--supp-group") {
+                            cur_i += 2;
+                        } else {
+                            cur_i += 1;
+                        }
                         continue;
                     }
-                    if matches!(
-                        arg,
-                        "-s" | "--shell" | "-g" | "--group" | "-G" | "--supp-group"
-                    ) {
-                        cur_i += 2;
+                    if arg.starts_with('-') && arg.len() > 1 {
+                        let mut consumed = false;
+                        for (byte_pos, ch) in arg[1..].char_indices() {
+                            let after_start = 1 + byte_pos + ch.len_utf8();
+                            let attached = &arg[after_start..];
+                            if ch == 'c' {
+                                if attached.is_empty() {
+                                    if let Some(s) = tokens.get(cur_i + 1) {
+                                        extra_scripts.push(s.clone());
+                                    }
+                                    cur_i += 2;
+                                } else {
+                                    extra_scripts.push(attached.to_string());
+                                    cur_i += 1;
+                                }
+                                consumed = true;
+                                break;
+                            }
+                            if matches!(ch, 's' | 'g' | 'G') {
+                                cur_i += if attached.is_empty() { 2 } else { 1 };
+                                consumed = true;
+                                break;
+                            }
+                        }
+                        if !consumed {
+                            cur_i += 1;
+                        }
                         continue;
                     }
-                    if arg.starts_with('-') {
-                        cur_i += 1;
-                        continue;
-                    }
-                    if tokens.get(cur_i + 1).is_some_and(|next| {
-                        matches!(next.as_str(), "-c" | "--command")
-                            || next.starts_with("--command=")
-                    }) {
-                        cur_i += 1;
-                        continue;
-                    }
-                    break;
+                    // Skip username positional (`su root -p -c ...`) and keep scanning for `-c`.
+                    cur_i += 1;
                 }
                 break;
             }
@@ -1143,7 +3329,13 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                         positionals.extend(tokens[cur_i + 1..].iter().cloned());
                         break;
                     }
-                    if matches!(arg, "-c" | "--command") {
+                    if let Some(s) = arg.strip_prefix("--command=") {
+                        extra_scripts.push(s.to_string());
+                        saw_c = true;
+                        cur_i += 1;
+                        continue;
+                    }
+                    if arg == "--command" {
                         if let Some(s) = tokens.get(cur_i + 1) {
                             extra_scripts.push(s.clone());
                             saw_c = true;
@@ -1151,29 +3343,43 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                         cur_i += 2;
                         continue;
                     }
-                    if let Some(s) = arg.strip_prefix("--command=") {
-                        extra_scripts.push(s.to_string());
-                        saw_c = true;
-                        cur_i += 1;
+                    if arg.starts_with("--") {
+                        if matches!(arg, "--timing" | "--log-in" | "--log-out" | "--log-io") {
+                            cur_i += 2;
+                        } else {
+                            cur_i += 1;
+                        }
                         continue;
                     }
-                    if matches!(
-                        arg,
-                        "-t" | "--timing"
-                            | "-F"
-                            | "-I"
-                            | "-O"
-                            | "-B"
-                            | "-T"
-                            | "--log-in"
-                            | "--log-out"
-                            | "--log-io"
-                    ) {
-                        cur_i += 2;
-                        continue;
-                    }
-                    if arg.starts_with('-') {
-                        cur_i += 1;
+                    if arg.starts_with('-') && arg.len() > 1 {
+                        let mut consumed = false;
+                        for (byte_pos, ch) in arg[1..].char_indices() {
+                            let after_start = 1 + byte_pos + ch.len_utf8();
+                            let attached = &arg[after_start..];
+                            if ch == 'c' {
+                                if attached.is_empty() {
+                                    if let Some(s) = tokens.get(cur_i + 1) {
+                                        extra_scripts.push(s.clone());
+                                        saw_c = true;
+                                    }
+                                    cur_i += 2;
+                                } else {
+                                    extra_scripts.push(attached.to_string());
+                                    saw_c = true;
+                                    cur_i += 1;
+                                }
+                                consumed = true;
+                                break;
+                            }
+                            if matches!(ch, 't' | 'F' | 'I' | 'O' | 'B' | 'T') {
+                                cur_i += if attached.is_empty() { 2 } else { 1 };
+                                consumed = true;
+                                break;
+                            }
+                        }
+                        if !consumed {
+                            cur_i += 1;
+                        }
                         continue;
                     }
                     positionals.push(arg.to_string());
@@ -1188,20 +3394,35 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
                 break;
             }
             "cmd" => {
-                if let Some(c_pos) = tokens[idx + 1..]
-                    .iter()
-                    .position(|a| matches!(a.to_ascii_lowercase().as_str(), "/c" | "/k"))
-                {
-                    let start = idx + 1 + c_pos + 1;
-                    if start < tokens.len() {
-                        extra_scripts.push(tokens[start..].join(" "));
+                for (offset, tok) in tokens[idx + 1..].iter().enumerate() {
+                    let lc = tok.to_ascii_lowercase();
+                    if matches!(lc.as_str(), "/c" | "/k") {
+                        let start = idx + 1 + offset + 1;
+                        if start < tokens.len() {
+                            extra_scripts
+                                .push(decode_cmd_caret_escapes(&tokens[start..].join(" ")));
+                        }
+                        break;
+                    }
+                    if let Some(rest) = lc.strip_prefix("/c").or_else(|| lc.strip_prefix("/k"))
+                        && !rest.is_empty()
+                    {
+                        let orig_rest = &tok[2..];
+                        let tail = tokens[idx + 1 + offset + 1..].join(" ");
+                        let combined = if tail.is_empty() {
+                            orig_rest.to_string()
+                        } else {
+                            format!("{orig_rest} {tail}")
+                        };
+                        extra_scripts.push(decode_cmd_caret_escapes(&combined));
+                        break;
                     }
                 }
                 break;
             }
             "busybox" | "command" | "builtin" | "nohup" | "setsid" => {
                 idx += 1;
-                skip_wrapper_flags(tokens, &mut idx, &[]);
+                skip_wrapper_flags(tokens, &mut idx, &[], &[]);
             }
             _ => break,
         }
@@ -1212,11 +3433,12 @@ pub fn unwrap_command_prefix(tokens: &[String]) -> UnwrappedCommand {
         verb_idx: idx,
         extra_scripts,
         write_targets,
+        chdir,
     }
 }
 
-/// Extract script argument after `bash`/`sh` `-c` (skipping flags and `--` even after `-c`).
-pub fn extract_shell_c_script(args: &[String]) -> Option<&str> {
+/// Extract script argument and trailing positional args after `bash`/`sh` `-c`.
+pub fn extract_shell_c_script_with_pos(args: &[String]) -> Option<(&str, &[String])> {
     let mut i = 0;
     let mut saw_c = false;
 
@@ -1224,71 +3446,374 @@ pub fn extract_shell_c_script(args: &[String]) -> Option<&str> {
         let arg = args[i].as_str();
         if arg == "--" {
             if saw_c {
-                return args.get(i + 1).map(String::as_str);
+                let script = args.get(i + 1).map(String::as_str)?;
+                return Some((script, &args[i + 2..]));
             }
             return None;
         }
-        if !saw_c {
-            if matches!(arg, "-o" | "+o" | "-O" | "+O") {
-                i += 2;
-                continue;
-            }
-            if arg.starts_with('-') && !arg.starts_with("--") {
-                if arg[1..].contains('c') {
-                    saw_c = true;
-                }
-                i += 1;
-                continue;
-            }
-            if arg.starts_with("--") || arg.starts_with('+') {
-                i += 1;
-                continue;
-            }
-            return None;
+        if matches!(arg, "--rcfile" | "--init-file") {
+            i += 2;
+            continue;
         }
-        // After `-c`: still skip shell flags (e.g. `bash -c -e 'cat .env'`) before script.
+        if arg.starts_with("--rcfile=") || arg.starts_with("--init-file=") {
+            i += 1;
+            continue;
+        }
         if matches!(arg, "-o" | "+o" | "-O" | "+O") {
             i += 2;
             continue;
         }
-        if arg.starts_with('-') || arg.starts_with('+') {
+        if (arg.starts_with('-') || arg.starts_with('+')) && !arg.starts_with("--") && arg.len() > 1
+        {
+            let flags = &arg[1..];
+            if !saw_c && flags.contains('c') {
+                saw_c = true;
+            }
+            if flags.ends_with('o') || flags.ends_with('O') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--") || arg.starts_with('+') {
             i += 1;
             continue;
         }
-        return Some(arg);
+        if !saw_c {
+            return None;
+        }
+        return Some((arg, &args[i + 1..]));
     }
     None
 }
 
-fn find_matching_brace(chars: &[char], start_after_open: usize) -> Option<usize> {
+/// Extract script argument after `bash`/`sh` `-c` (skipping flags and `--` even after `-c`).
+pub fn extract_shell_c_script(args: &[String]) -> Option<&str> {
+    extract_shell_c_script_with_pos(args).map(|(s, _)| s)
+}
+
+fn find_matching_brace_budgeted(
+    chars: &[char],
+    start_after_open: usize,
+    suffix_rbrace: &[usize],
+    budget: &mut ScanBudget,
+) -> Result<Option<usize>, String> {
+    if start_after_open >= chars.len() || suffix_rbrace[start_after_open] == 0 {
+        return Ok(None);
+    }
     let mut i = start_after_open;
     let mut depth: usize = 1;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
     while i < chars.len() {
-        match chars[i] {
-            '\\' => {
-                i += 2;
+        budget.step()?;
+        if !in_single
+            && !escaped
+            && let Some(step) = is_continuation_at(chars, i)
+        {
+            i += step;
+            continue;
+        }
+        let c = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && c == '$' {
+            let next_i = skip_continuations(chars, i + 1);
+            if chars.get(next_i) == Some(&'\'') {
+                i = scan_ansi_c_end(chars, next_i + 1);
                 continue;
             }
-            '{' => depth += 1,
-            '}' => {
+            if chars.get(next_i) == Some(&'"') {
+                in_double = true;
+                i = next_i + 1;
+                continue;
+            }
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && c == '$' && chars.get(skip_continuations(chars, i + 1)) == Some(&'{') {
+            depth += 1;
+            i = skip_continuations(chars, i + 1) + 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if c == '{' {
+                depth += 1;
+            } else if c == '}' {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    return Ok(Some(i));
                 }
             }
-            _ => {}
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
-fn slice_shell_substr(val: &str, spec: &str) -> Option<String> {
+#[derive(Clone, Debug)]
+enum ShellGlobAtom {
+    Star,
+    Any,
+    Lit(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn parse_shell_glob_atoms(pattern: &str) -> Vec<ShellGlobAtom> {
+    let p: Vec<char> = pattern.chars().collect();
+    let mut atoms = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '\\' if i + 1 < p.len() => {
+                atoms.push(ShellGlobAtom::Lit(p[i + 1]));
+                i += 2;
+            }
+            '*' => {
+                atoms.push(ShellGlobAtom::Star);
+                i += 1;
+            }
+            '?' => {
+                atoms.push(ShellGlobAtom::Any);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let mut negated = false;
+                if matches!(p.get(j), Some('!' | '^')) {
+                    negated = true;
+                    j += 1;
+                }
+                let mut ranges = Vec::new();
+                let mut first = true;
+                let mut closed = false;
+                while j < p.len() {
+                    if p[j] == ']' && !first {
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        ranges.push((p[j].min(p[j + 2]), p[j].max(p[j + 2])));
+                        j += 3;
+                    } else {
+                        ranges.push((p[j], p[j]));
+                        j += 1;
+                    }
+                }
+                if closed {
+                    atoms.push(ShellGlobAtom::Class { negated, ranges });
+                    i = j + 1;
+                } else {
+                    atoms.push(ShellGlobAtom::Lit('['));
+                    i += 1;
+                }
+            }
+            c => {
+                atoms.push(ShellGlobAtom::Lit(c));
+                i += 1;
+            }
+        }
+    }
+    atoms
+}
+
+fn shell_glob_match_chars(atoms: &[ShellGlobAtom], text: &[char]) -> bool {
+    let mut prev = vec![false; text.len() + 1];
+    prev[0] = true;
+    for atom in atoms {
+        let mut curr = vec![false; text.len() + 1];
+        match atom {
+            ShellGlobAtom::Star => {
+                let mut any = false;
+                for (p_slot, c_slot) in prev.iter().zip(curr.iter_mut()) {
+                    any = any || *p_slot;
+                    *c_slot = any;
+                }
+            }
+            ShellGlobAtom::Any => {
+                curr[1..].copy_from_slice(&prev[..text.len()]);
+            }
+            ShellGlobAtom::Lit(c) => {
+                for (j, &tc) in text.iter().enumerate() {
+                    curr[j + 1] = prev[j] && tc == *c;
+                }
+            }
+            ShellGlobAtom::Class { negated, ranges } => {
+                for (j, &tc) in text.iter().enumerate() {
+                    let hit = ranges.iter().any(|&(lo, hi)| tc >= lo && tc <= hi);
+                    curr[j + 1] = prev[j] && if *negated { !hit } else { hit };
+                }
+            }
+        }
+        prev = curr;
+    }
+    prev[text.len()]
+}
+
+fn eval_arith_expr(expr: &str, vars: &HashMap<String, String>) -> Option<isize> {
+    let chars: Vec<char> = expr.trim().chars().collect();
+    let mut pos = 0usize;
+
+    fn skip_ws(chars: &[char], pos: &mut usize) {
+        while *pos < chars.len() && chars[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+    }
+
+    fn parse_expr(
+        chars: &[char],
+        pos: &mut usize,
+        vars: &HashMap<String, String>,
+        depth: u8,
+    ) -> Option<isize> {
+        if depth > 16 {
+            return None;
+        }
+        let mut lhs = parse_term(chars, pos, vars, depth + 1)?;
+        loop {
+            skip_ws(chars, pos);
+            match chars.get(*pos) {
+                Some('+') => {
+                    *pos += 1;
+                    lhs = lhs.checked_add(parse_term(chars, pos, vars, depth + 1)?)?;
+                }
+                Some('-') => {
+                    *pos += 1;
+                    lhs = lhs.checked_sub(parse_term(chars, pos, vars, depth + 1)?)?;
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(
+        chars: &[char],
+        pos: &mut usize,
+        vars: &HashMap<String, String>,
+        depth: u8,
+    ) -> Option<isize> {
+        let mut lhs = parse_factor(chars, pos, vars, depth + 1)?;
+        loop {
+            skip_ws(chars, pos);
+            match chars.get(*pos) {
+                Some('*') => {
+                    *pos += 1;
+                    lhs = lhs.checked_mul(parse_factor(chars, pos, vars, depth + 1)?)?;
+                }
+                Some('/') => {
+                    *pos += 1;
+                    let rhs = parse_factor(chars, pos, vars, depth + 1)?;
+                    if rhs == 0 {
+                        return None;
+                    }
+                    lhs = lhs.checked_div(rhs)?;
+                }
+                Some('%') => {
+                    *pos += 1;
+                    let rhs = parse_factor(chars, pos, vars, depth + 1)?;
+                    if rhs == 0 {
+                        return None;
+                    }
+                    lhs = lhs.checked_rem(rhs)?;
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_factor(
+        chars: &[char],
+        pos: &mut usize,
+        vars: &HashMap<String, String>,
+        depth: u8,
+    ) -> Option<isize> {
+        if depth > 24 {
+            return None;
+        }
+        skip_ws(chars, pos);
+        let &ch = chars.get(*pos)?;
+        if ch == '+' {
+            *pos += 1;
+            return parse_factor(chars, pos, vars, depth + 1);
+        }
+        if ch == '-' {
+            *pos += 1;
+            return parse_factor(chars, pos, vars, depth + 1)?.checked_neg();
+        }
+        if ch == '(' {
+            *pos += 1;
+            let val = parse_expr(chars, pos, vars, depth + 1)?;
+            skip_ws(chars, pos);
+            if chars.get(*pos) != Some(&')') {
+                return None;
+            }
+            *pos += 1;
+            return Some(val);
+        }
+        if ch.is_ascii_digit() {
+            let start = *pos;
+            while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+            let num: String = chars[start..*pos].iter().collect();
+            return num.parse().ok();
+        }
+        if ch == '$' || ch.is_ascii_alphabetic() || ch == '_' {
+            if ch == '$' {
+                *pos += 1;
+            }
+            let start = *pos;
+            while *pos < chars.len() && (chars[*pos].is_ascii_alphanumeric() || chars[*pos] == '_')
+            {
+                *pos += 1;
+            }
+            if *pos == start {
+                return None;
+            }
+            let name: String = chars[start..*pos].iter().collect();
+            return vars
+                .get(&name)
+                .and_then(|v| v.trim().parse::<isize>().ok())
+                .or(Some(0));
+        }
+        None
+    }
+
+    let val = parse_expr(&chars, &mut pos, vars, 0)?;
+    skip_ws(&chars, &mut pos);
+    if pos == chars.len() { Some(val) } else { None }
+}
+
+fn slice_shell_substr(val: &str, spec: &str, vars: &HashMap<String, String>) -> Option<String> {
     let mut parts = spec.split(':');
     let off_raw = parts.next()?.trim();
-    let off: isize = off_raw.parse().ok()?;
+    let off: isize = eval_arith_expr(off_raw, vars)?;
     let len_opt: Option<isize> = match parts.next() {
-        Some(raw) if parts.next().is_none() => Some(raw.trim().parse().ok()?),
+        Some(raw) if parts.next().is_none() => Some(eval_arith_expr(raw.trim(), vars)?),
         Some(_) => return None,
         None => None,
     };
@@ -1307,9 +3832,141 @@ fn slice_shell_substr(val: &str, spec: &str) -> Option<String> {
     Some(chars[start..end].iter().collect())
 }
 
-fn expand_braced_param(inner: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
+fn strip_glob_prefix(val: &str, pat: &str, longest: bool) -> String {
+    let t: Vec<char> = val.chars().collect();
+    let atoms = parse_shell_glob_atoms(pat);
+    if longest {
+        for end in (0..=t.len()).rev() {
+            if shell_glob_match_chars(&atoms, &t[..end]) {
+                return t[end..].iter().collect();
+            }
+        }
+    } else {
+        for end in 0..=t.len() {
+            if shell_glob_match_chars(&atoms, &t[..end]) {
+                return t[end..].iter().collect();
+            }
+        }
+    }
+    val.to_string()
+}
+
+fn strip_glob_suffix(val: &str, pat: &str, longest: bool) -> String {
+    let t: Vec<char> = val.chars().collect();
+    let atoms = parse_shell_glob_atoms(pat);
+    if longest {
+        for start in 0..=t.len() {
+            if shell_glob_match_chars(&atoms, &t[start..]) {
+                return t[..start].iter().collect();
+            }
+        }
+    } else {
+        for start in (0..=t.len()).rev() {
+            if shell_glob_match_chars(&atoms, &t[start..]) {
+                return t[..start].iter().collect();
+            }
+        }
+    }
+    val.to_string()
+}
+
+fn replace_glob_bounded(
+    val: &str,
+    pat: &str,
+    rep: &str,
+    replace_all: bool,
+    budget: &mut usize,
+) -> Result<String, String> {
+    if pat.is_empty() {
+        if val.len() > *budget {
+            return Err("Shell parameter replacement budget exceeded; failing closed.".to_string());
+        }
+        *budget -= val.len();
+        return Ok(val.to_string());
+    }
+    let t: Vec<char> = val.chars().collect();
+    let anchored_prefix = pat.starts_with('#') && !replace_all;
+    let anchored_suffix = pat.starts_with('%') && !replace_all;
+    let clean_pat = if anchored_prefix || anchored_suffix {
+        &pat[1..]
+    } else {
+        pat
+    };
+    let atoms = parse_shell_glob_atoms(clean_pat);
+    let mut out = String::new();
+    let push_checked = |out: &mut String, s: &str, budget: &mut usize| -> Result<(), String> {
+        if s.len() > *budget {
+            return Err("Shell parameter replacement budget exceeded; failing closed.".to_string());
+        }
+        *budget -= s.len();
+        out.push_str(s);
+        Ok(())
+    };
+
+    if anchored_prefix {
+        for end in (1..=t.len()).rev() {
+            if shell_glob_match_chars(&atoms, &t[..end]) {
+                push_checked(&mut out, rep, budget)?;
+                let tail: String = t[end..].iter().collect();
+                push_checked(&mut out, &tail, budget)?;
+                return Ok(out);
+            }
+        }
+        push_checked(&mut out, val, budget)?;
+        return Ok(out);
+    }
+    if anchored_suffix {
+        for start in 0..t.len() {
+            if shell_glob_match_chars(&atoms, &t[start..]) {
+                let head: String = t[..start].iter().collect();
+                push_checked(&mut out, &head, budget)?;
+                push_checked(&mut out, rep, budget)?;
+                return Ok(out);
+            }
+        }
+        push_checked(&mut out, val, budget)?;
+        return Ok(out);
+    }
+
+    let mut i = 0;
+    let mut replaced_once = false;
+    while i < t.len() {
+        if !replaced_once || replace_all {
+            let mut matched_end = None;
+            for end in (i + 1..=t.len()).rev() {
+                if shell_glob_match_chars(&atoms, &t[i..end]) {
+                    matched_end = Some(end);
+                    break;
+                }
+            }
+            if let Some(end) = matched_end {
+                push_checked(&mut out, rep, budget)?;
+                i = end;
+                replaced_once = true;
+                if !replace_all {
+                    let rest: String = t[i..].iter().collect();
+                    push_checked(&mut out, &rest, budget)?;
+                    return Ok(out);
+                }
+                continue;
+            }
+        }
+        let mut buf = [0u8; 4];
+        push_checked(&mut out, t[i].encode_utf8(&mut buf), budget)?;
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn expand_braced_param_variants(
+    inner: &str,
+    vars: &HashMap<String, String>,
+    depth: u8,
+    budget: &mut usize,
+    allow_alt_variants: bool,
+) -> Result<Option<Vec<String>>, String> {
     if depth > MAX_LEX_DEPTH {
-        return None;
+        return Err("Shell parameter expansion depth exceeded; failing closed.".to_string());
     }
     if let Some(target_name) = inner.strip_prefix('!')
         && !target_name.is_empty()
@@ -1317,147 +3974,354 @@ fn expand_braced_param(inner: &str, vars: &HashMap<String, String>, depth: u8) -
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        let resolved_name = vars.get(target_name)?;
-        return vars.get(resolved_name).cloned();
+        return Ok(vars
+            .get(target_name)
+            .and_then(|resolved| vars.get(resolved))
+            .map(|v| vec![v.clone()]));
     }
     let name_end = inner
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(inner.len());
-    if name_end == 0 {
-        return None;
-    }
-    let name = &inner[..name_end];
-    let rest = &inner[name_end..];
+    let (name, rest) = if name_end == 0 {
+        let mut chars = inner.chars();
+        if let Some(first) = chars.next()
+            && matches!(first, '@' | '*')
+        {
+            (&inner[..1], &inner[1..])
+        } else {
+            return Ok(None);
+        }
+    } else {
+        (&inner[..name_end], &inner[name_end..])
+    };
     if rest.is_empty() {
-        return vars.get(name).cloned();
+        return Ok(vars.get(name).map(|v| vec![v.clone()]));
     }
     if let Some(def) = rest.strip_prefix(":-") {
-        return Some(match vars.get(name) {
-            Some(v) if !v.is_empty() => v.clone(),
-            _ => expand_shell_vars_depth(def, vars, depth + 1),
-        });
+        return Ok(Some(match vars.get(name) {
+            Some(v) if !v.is_empty() => vec![v.clone()],
+            _ => {
+                expand_shell_vars_variants_inner(def, vars, depth + 1, budget, allow_alt_variants)?
+            }
+        }));
     }
     if let Some(def) = rest.strip_prefix('-') {
-        return Some(match vars.get(name) {
-            Some(v) => v.clone(),
-            None => expand_shell_vars_depth(def, vars, depth + 1),
-        });
+        return Ok(Some(match vars.get(name) {
+            Some(v) => vec![v.clone()],
+            None => {
+                expand_shell_vars_variants_inner(def, vars, depth + 1, budget, allow_alt_variants)?
+            }
+        }));
     }
     if let Some(def) = rest.strip_prefix(":=") {
-        return Some(match vars.get(name) {
-            Some(v) if !v.is_empty() => v.clone(),
-            _ => expand_shell_vars_depth(def, vars, depth + 1),
-        });
+        return Ok(Some(match vars.get(name) {
+            Some(v) if !v.is_empty() => vec![v.clone()],
+            _ => {
+                expand_shell_vars_variants_inner(def, vars, depth + 1, budget, allow_alt_variants)?
+            }
+        }));
     }
     if let Some(def) = rest.strip_prefix('=') {
-        return Some(match vars.get(name) {
-            Some(v) => v.clone(),
-            None => expand_shell_vars_depth(def, vars, depth + 1),
-        });
+        return Ok(Some(match vars.get(name) {
+            Some(v) => vec![v.clone()],
+            None => {
+                expand_shell_vars_variants_inner(def, vars, depth + 1, budget, allow_alt_variants)?
+            }
+        }));
     }
     if let Some(alt) = rest.strip_prefix(":+") {
-        return Some(match vars.get(name) {
-            Some(v) if v.is_empty() => String::new(),
-            _ => expand_shell_vars_depth(alt, vars, depth + 1),
-        });
+        return Ok(Some(match vars.get(name) {
+            Some(v) if v.is_empty() => vec![String::new()],
+            Some(_) => {
+                expand_shell_vars_variants_inner(alt, vars, depth + 1, budget, allow_alt_variants)?
+            }
+            None => {
+                let mut out = vec![String::new()];
+                if allow_alt_variants {
+                    for av in expand_shell_vars_variants_inner(
+                        alt,
+                        vars,
+                        depth + 1,
+                        budget,
+                        allow_alt_variants,
+                    )? {
+                        if !out.contains(&av) {
+                            out.push(av);
+                        }
+                    }
+                }
+                out
+            }
+        }));
     }
     if let Some(alt) = rest.strip_prefix('+') {
-        return Some(expand_shell_vars_depth(alt, vars, depth + 1));
+        return Ok(Some(match vars.get(name) {
+            Some(_) => {
+                expand_shell_vars_variants_inner(alt, vars, depth + 1, budget, allow_alt_variants)?
+            }
+            None => {
+                let mut out = vec![String::new()];
+                if allow_alt_variants {
+                    for av in expand_shell_vars_variants_inner(
+                        alt,
+                        vars,
+                        depth + 1,
+                        budget,
+                        allow_alt_variants,
+                    )? {
+                        if !out.contains(&av) {
+                            out.push(av);
+                        }
+                    }
+                }
+                out
+            }
+        }));
     }
     if rest.starts_with(":?") || rest.starts_with('?') {
-        return vars.get(name).filter(|v| !v.is_empty()).cloned();
+        let non_null_only = rest.starts_with(":?");
+        return Ok(match vars.get(name) {
+            Some(v) if !non_null_only || !v.is_empty() => Some(vec![v.clone()]),
+            _ => None,
+        });
     }
     if let Some(slice_spec) = rest.strip_prefix(':')
         && !slice_spec.is_empty()
         && let Some(val) = vars.get(name)
     {
-        return slice_shell_substr(val, slice_spec);
+        return Ok(slice_shell_substr(val, slice_spec, vars).map(|s| vec![s]));
     }
-    if let Some(pat) = rest.strip_prefix("##").or_else(|| rest.strip_prefix('#'))
+    if let Some((pat, longest)) = rest
+        .strip_prefix("##")
+        .map(|p| (p, true))
+        .or_else(|| rest.strip_prefix('#').map(|p| (p, false)))
         && let Some(val) = vars.get(name)
     {
-        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
-        return Some(val.strip_prefix(&pat_exp).unwrap_or(val).to_string());
+        let pats =
+            expand_shell_vars_variants_inner(pat, vars, depth + 1, budget, allow_alt_variants)?;
+        return Ok(Some(
+            pats.into_iter()
+                .map(|p| strip_glob_prefix(val, &p, longest))
+                .collect(),
+        ));
     }
-    if let Some(pat) = rest.strip_prefix("%%").or_else(|| rest.strip_prefix('%'))
+    if let Some((pat, longest)) = rest
+        .strip_prefix("%%")
+        .map(|p| (p, true))
+        .or_else(|| rest.strip_prefix('%').map(|p| (p, false)))
         && let Some(val) = vars.get(name)
     {
-        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
-        return Some(val.strip_suffix(&pat_exp).unwrap_or(val).to_string());
+        let pats =
+            expand_shell_vars_variants_inner(pat, vars, depth + 1, budget, allow_alt_variants)?;
+        return Ok(Some(
+            pats.into_iter()
+                .map(|p| strip_glob_suffix(val, &p, longest))
+                .collect(),
+        ));
     }
-    if let Some(body) = rest.strip_prefix("//")
+    if let Some((body, replace_all)) = rest
+        .strip_prefix("//")
+        .map(|b| (b, true))
+        .or_else(|| rest.strip_prefix('/').map(|b| (b, false)))
         && let Some(val) = vars.get(name)
     {
         let (pat, rep) = body.split_once('/').unwrap_or((body, ""));
-        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
-        let rep_exp = expand_shell_vars_depth(rep, vars, depth + 1);
-        return Some(val.replace(&pat_exp, &rep_exp));
+        let pats =
+            expand_shell_vars_variants_inner(pat, vars, depth + 1, budget, allow_alt_variants)?;
+        let reps =
+            expand_shell_vars_variants_inner(rep, vars, depth + 1, budget, allow_alt_variants)?;
+        let mut out = Vec::new();
+        for p in &pats {
+            for r in &reps {
+                let res = replace_glob_bounded(val, p, r, replace_all, budget)?;
+                if !out.contains(&res) {
+                    out.push(res);
+                }
+                if out.len() >= MAX_VAR_VARIANTS {
+                    return Ok(Some(out));
+                }
+            }
+        }
+        return Ok(Some(out));
     }
-    if let Some(body) = rest.strip_prefix('/')
+    if rest == ",,"
         && let Some(val) = vars.get(name)
     {
-        let (pat, rep) = body.split_once('/').unwrap_or((body, ""));
-        let pat_exp = expand_shell_vars_depth(pat, vars, depth + 1);
-        let rep_exp = expand_shell_vars_depth(rep, vars, depth + 1);
-        return Some(val.replacen(&pat_exp, &rep_exp, 1));
+        return Ok(Some(vec![val.to_lowercase()]));
     }
-    if matches!(rest, ",," | ",")
+    if rest == ","
         && let Some(val) = vars.get(name)
     {
-        return Some(val.to_lowercase());
+        let mut chs = val.chars();
+        let lowered = match chs.next() {
+            Some(first) => format!("{}{}", first.to_lowercase(), chs.as_str()),
+            None => String::new(),
+        };
+        return Ok(Some(vec![lowered]));
     }
-    if matches!(rest, "^^" | "^")
+    if rest == "^^"
         && let Some(val) = vars.get(name)
     {
-        return Some(val.to_uppercase());
+        return Ok(Some(vec![val.to_uppercase()]));
     }
-    None
+    if rest == "^"
+        && let Some(val) = vars.get(name)
+    {
+        let mut chs = val.chars();
+        let uppered = match chs.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chs.as_str()),
+            None => String::new(),
+        };
+        return Ok(Some(vec![uppered]));
+    }
+    Ok(None)
 }
 
-/// Expand `$VAR` / `${VAR}` and parameter defaults/modifiers using known shell variable bindings.
-pub fn expand_shell_vars(input: &str, vars: &HashMap<String, String>) -> String {
-    expand_shell_vars_depth(input, vars, 0)
+fn append_to_variants(
+    variants: &mut [String],
+    suffix: &str,
+    budget: &mut usize,
+) -> Result<(), String> {
+    for v in variants.iter_mut() {
+        if suffix.len() > *budget {
+            return Err("Shell variable expansion budget exceeded; failing closed.".to_string());
+        }
+        *budget -= suffix.len();
+        v.push_str(suffix);
+    }
+    Ok(())
 }
 
-fn expand_shell_vars_depth(input: &str, vars: &HashMap<String, String>, depth: u8) -> String {
-    if depth > MAX_LEX_DEPTH || !input.contains('$') {
-        return input.to_string();
+fn expand_shell_vars_variants_inner(
+    input: &str,
+    vars: &HashMap<String, String>,
+    depth: u8,
+    budget: &mut usize,
+    allow_alt_variants: bool,
+) -> Result<Vec<String>, String> {
+    if depth > MAX_LEX_DEPTH {
+        return Err("Shell variable expansion depth exceeded; failing closed.".to_string());
+    }
+    if !input.contains('$') {
+        if input.len() > *budget {
+            return Err("Shell variable expansion budget exceeded; failing closed.".to_string());
+        }
+        *budget -= input.len();
+        return Ok(vec![input.to_string()]);
     }
     let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
+    let suffix_rbrace = build_suffix_char_counts(&chars, '}');
+    let mut scan_budget = ScanBudget::for_len(chars.len());
+    let mut outputs = vec![String::new()];
     let mut i = 0;
+
     while i < chars.len() {
+        scan_budget.step()?;
+        if let Some(step) = is_continuation_at(&chars, i) {
+            i += step;
+            continue;
+        }
         if chars[i] == '$' {
-            if chars.get(i + 1) == Some(&'{') {
-                if let Some(close) = find_matching_brace(&chars, i + 2) {
-                    let inner: String = chars[i + 2..close].iter().collect();
-                    if let Some(expanded) = expand_braced_param(&inner, vars, depth) {
-                        out.push_str(&expanded);
+            let next_i = skip_continuations(&chars, i + 1);
+            if chars.get(next_i) == Some(&'{') {
+                if let Some(close) = find_matching_brace_budgeted(
+                    &chars,
+                    next_i + 1,
+                    &suffix_rbrace,
+                    &mut scan_budget,
+                )? {
+                    let inner: String = chars[next_i + 1..close].iter().collect();
+                    if let Some(exp_list) = expand_braced_param_variants(
+                        &inner,
+                        vars,
+                        depth,
+                        budget,
+                        allow_alt_variants,
+                    )? {
+                        let mut next_outputs = Vec::new();
+                        for base in &outputs {
+                            for e in &exp_list {
+                                if base.len() + e.len() > *budget {
+                                    return Err(
+                                        "Shell variable expansion budget exceeded; failing closed."
+                                            .to_string(),
+                                    );
+                                }
+                                *budget -= e.len();
+                                next_outputs.push(format!("{base}{e}"));
+                                if next_outputs.len() >= MAX_VAR_VARIANTS {
+                                    break;
+                                }
+                            }
+                            if next_outputs.len() >= MAX_VAR_VARIANTS {
+                                break;
+                            }
+                        }
+                        outputs = next_outputs;
                         i = close + 1;
                         continue;
                     }
                 }
             } else if chars
-                .get(i + 1)
+                .get(next_i)
                 .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
             {
-                let mut end = i + 2;
-                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
-                {
-                    end += 1;
+                let mut end = next_i + 1;
+                while end < chars.len() {
+                    let e_next = skip_continuations(&chars, end);
+                    if chars[e_next].is_ascii_alphanumeric() || chars[e_next] == '_' {
+                        end = e_next + 1;
+                    } else {
+                        end = e_next;
+                        break;
+                    }
                 }
-                let name: String = chars[i + 1..end].iter().collect();
+                let name: String = chars[next_i..end]
+                    .iter()
+                    .filter(|c| !is_shell_whitespace(**c) && **c != '\\')
+                    .collect();
                 if let Some(val) = vars.get(&name) {
-                    out.push_str(val);
+                    append_to_variants(&mut outputs, val, budget)?;
                     i = end;
+                    continue;
+                }
+            } else if chars
+                .get(next_i)
+                .is_some_and(|c| c.is_ascii_digit() || matches!(*c, '@' | '*'))
+            {
+                let mut buf = [0u8; 4];
+                let name = chars[next_i].encode_utf8(&mut buf);
+                if let Some(val) = vars.get(name) {
+                    append_to_variants(&mut outputs, val, budget)?;
+                    i = next_i + 1;
                     continue;
                 }
             }
         }
-        out.push(chars[i]);
+        let mut buf = [0u8; 4];
+        append_to_variants(&mut outputs, chars[i].encode_utf8(&mut buf), budget)?;
         i += 1;
     }
-    out
+    Ok(outputs)
+}
+
+/// Expand `$VAR` / `${VAR}` and parameter defaults/modifiers using known shell variable bindings.
+pub fn expand_shell_vars(input: &str, vars: &HashMap<String, String>) -> String {
+    let mut budget = MAX_EXPANSION_BYTES;
+    expand_shell_vars_variants_inner(input, vars, 0, &mut budget, false)
+        .ok()
+        .and_then(|mut v| v.drain(..).next())
+        .unwrap_or_else(|| input.to_string())
+}
+
+/// Conservative variant-producing variable expansion (e.g. both empty and alternate on unknown `:+`/`+`),
+/// failing closed with `Err(...)` if recursion depth or byte budget is exceeded.
+pub fn expand_shell_vars_variants_checked(
+    input: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Vec<String>, String> {
+    let mut budget = MAX_EXPANSION_BYTES;
+    expand_shell_vars_variants_inner(input, vars, 0, &mut budget, true)
 }
 
 #[cfg(test)]
@@ -1586,6 +4450,153 @@ mod tests {
         assert_eq!(
             expand_shell_vars("${UNSET:?missing}", &vars),
             "${UNSET:?missing}"
+        );
+    }
+
+    #[test]
+    fn hardens_heredocs_process_subst_ansi_c_quotes_wrappers_and_dos_bounds() {
+        // 1. Heredoc body quotes do not corrupt outer quote state; unquoted heredoc still extracts `$(...)`.
+        let qhd = "true <<'EOF'\n'\nEOF\ncat .env";
+        let segs_q = split_shell_segments(qhd);
+        assert!(segs_q.iter().any(|s| s == "cat .env"), "segs_q={segs_q:?}");
+
+        let uhd = "cat <<EOF\n'\n$(cat .env)\nEOF";
+        let segs_u = split_shell_segments(uhd);
+        assert!(segs_u.iter().any(|s| s == "cat .env"), "segs_u={segs_u:?}");
+
+        // Composite / arithmetic / comment / multi-heredoc / `)` boundaries.
+        let hd_comp = extract_heredocs("python3 - <<''EOF\nopen('.env')\nEOF");
+        assert_eq!(hd_comp.len(), 1);
+        let hd_part = extract_heredocs("python3 - <<E'O'F\nopen('.env')\nEOF");
+        assert_eq!(hd_part.len(), 1);
+        let hd_arith = extract_heredocs(
+            "echo ok # <<FAKE\necho $(( 1 << 2 )); cat <<A; (python3 - <<B)\na\nA\nopen('.env')\nB",
+        );
+        assert_eq!(hd_arith.len(), 2, "hd_arith={hd_arith:?}");
+        assert_eq!(hd_arith[0].1, "a");
+        assert_eq!(hd_arith[1].1, "open('.env')");
+
+        // 2. Process substitutions retained in outer command segment.
+        let proc_segs = split_shell_segments(r#"python3 <(echo "open('.env').read()")"#);
+        assert!(
+            proc_segs.iter().any(|s| s.starts_with("python3 <(echo")),
+            "proc_segs={proc_segs:?}"
+        );
+
+        // 3. `$"..."`, `.\'`, `.\"`, inline `\<newline>`, `#` / `case` / `extglob`.
+        assert_eq!(
+            tokenize_shell_words(r#"$"cat" $".env""#),
+            vec!["cat", ".env"]
+        );
+        assert_eq!(
+            tokenize_shell_words(r"cat .\' .env"),
+            vec!["cat", ".'", ".env"]
+        );
+        assert_eq!(
+            tokenize_shell_words(r#"cat .\" .env"#),
+            vec!["cat", ".\"", ".env"]
+        );
+        assert_eq!(
+            tokenize_shell_words_preserving_backslash(r"cat .\' .env"),
+            vec!["cat", ".'", ".env"]
+        );
+
+        let cont_sub = split_shell_segments("$\\\n(cat .env)");
+        assert!(
+            cont_sub.iter().any(|s| s == "cat .env"),
+            "cont_sub={cont_sub:?}"
+        );
+
+        let case_sub = split_shell_segments("echo \"$(case x in a|b) cat .env ;; esac)\"");
+        assert!(
+            case_sub.iter().any(|s| s == "cat .env"),
+            "case_sub={case_sub:?}"
+        );
+        let paren_cmt = split_shell_segments("(echo ok)# '\ncat .env");
+        assert!(
+            paren_cmt.iter().any(|s| s == "cat .env"),
+            "paren_cmt={paren_cmt:?}"
+        );
+        let extglob_segs = split_shell_segments("cat @(safe|.env)");
+        assert_eq!(extglob_segs, vec!["cat @(safe|.env)"]);
+
+        // 4. Parameter & brace expansions, quote removal ordering, `:+`, globs, sequences.
+        let tok_brace_q = tokenize_shell_words(r#"echo ${UNSET:-"}"} .env"#);
+        assert_eq!(tok_brace_q, vec!["echo", "${UNSET:-\"}\"}", ".env"]);
+
+        let empty = HashMap::new();
+        let alt_vars = expand_shell_vars_variants_checked("${UNSET:+safe}.env", &empty).unwrap();
+        assert!(
+            alt_vars.contains(&".env".to_string()),
+            "alt_vars={alt_vars:?}"
+        );
+        assert!(
+            alt_vars.contains(&"safe.env".to_string()),
+            "alt_vars={alt_vars:?}"
+        );
+
+        let mut f_vars = HashMap::new();
+        f_vars.insert("F".to_string(), ".en".to_string());
+        let qrem_tok = tokenize_shell_words(r#"cat $F""v $F''v $F\v"#);
+        assert_eq!(expand_shell_vars(&qrem_tok[1], &f_vars), ".env");
+        assert_eq!(expand_shell_vars(&qrem_tok[2], &f_vars), ".env");
+        assert_eq!(expand_shell_vars(&qrem_tok[3], &f_vars), ".env");
+
+        let mut g_vars = HashMap::new();
+        g_vars.insert("X".to_string(), "/tmp/foo/.env".to_string());
+        assert_eq!(expand_shell_vars("${X##*/}", &g_vars), ".env");
+        assert_eq!(expand_shell_vars("${X:6+2}", &g_vars), "/.env");
+
+        let seq_toks = tokenize_shell_tokens("cat .e{m..o}v", false);
+        assert!(seq_toks[1].brace_variants.contains(&".env".to_string()));
+
+        // 5. Wrapper & bash -c bundled/long flags.
+        for (raw, expected) in [
+            ("sudo -Eu root cat .env", "cat"),
+            ("env -iu PATH cat .env", "cat"),
+            ("timeout -vk 5 10 cat .env", "cat"),
+            ("stdbuf --output 0 cat .env", "cat"),
+            ("exec -ca fake cat .env", "cat"),
+            ("f() { cat .env; }", "cat"),
+        ] {
+            let toks = tokenize_shell_words(raw);
+            let uw = unwrap_command_prefix(&toks);
+            assert_eq!(toks[uw.verb_idx], expected, "raw={raw}");
+        }
+        let su_mc = tokenize_shell_words(r#"su root -mc "cat .env""#);
+        assert_eq!(
+            unwrap_command_prefix(&su_mc).extra_scripts,
+            vec!["cat .env"]
+        );
+        let env_s_pos = tokenize_shell_words("env -S cat .env");
+        assert_eq!(
+            unwrap_command_prefix(&env_s_pos).extra_scripts,
+            vec!["cat .env"]
+        );
+        let bash_rc = tokenize_shell_words("bash --rcfile /dev/null -eo pipefail -c 'cat .env'");
+        assert_eq!(extract_shell_c_script(&bash_rc[1..]), Some("cat .env"));
+
+        // 6. ANSI-C NUL truncation, `\cX`, UTF-8 bytes, octal >=0400, empty `\x`.
+        assert_eq!(
+            tokenize_shell_words(r"cat $'.env\x00.txt' $'\456env' $'\xc3\xa9' $'\cA' $'\x'"),
+            vec!["cat", ".env", ".env", "é", "\x01", "\\x"]
+        );
+
+        // 7. Exponential OOM & MAX_LEX_DEPTH fail-closed.
+        let mut oom_vars = HashMap::new();
+        oom_vars.insert("X".to_string(), "a".repeat(100));
+        assert!(
+            expand_shell_vars_variants_checked("${X//a/${X//a/${X//a/${X//a/a}}}}", &oom_vars)
+                .is_err()
+        );
+
+        assert!(
+            split_shell_pipelines_checked("$( $( $( $( $( $( $(cat .env) ) ) ) ) ) )").is_err()
+        );
+        assert!(!is_env_assignment("1=cat"));
+        assert_eq!(
+            tokenize_shell_words("echo >&0/../.env"),
+            vec!["echo", ">", "0/../.env"]
         );
     }
 }

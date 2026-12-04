@@ -4,17 +4,17 @@
       {
         "type": "command",
         "command": "./scripts/run-appsec-cockpit hook antigravity session-start",
-        "timeout": 12
+        "timeout": 150
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "^(run_command|send_command_input)$",
+        "matcher": "^(run_command|send_command_input|manage_task)$",
         "hooks": [
           {
             "type": "command",
             "command": "./scripts/run-appsec-cockpit hook antigravity pre-bash",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       },
@@ -24,7 +24,7 @@
           {
             "type": "command",
             "command": "./scripts/run-appsec-cockpit hook antigravity pre-read-edit",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       },
@@ -34,7 +34,7 @@
           {
             "type": "command",
             "command": "./scripts/run-appsec-cockpit hook antigravity pre-write-edit",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       }

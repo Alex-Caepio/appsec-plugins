@@ -9,14 +9,16 @@ use crate::engine::env::{Env, SystemEnv};
 pub use codec::{HookEvent, HookResponse, Host, detect_host};
 use codec::{
     MAX_STDIN_BYTES, allow_output, build_boundary_context, context_output, deny_output,
-    detect_host_from_raw_bytes, detect_host_with_env, empty_object_output, extract_tool_name,
-    infer_roots_with_env, is_read_tool, is_search_tool, is_shell_tool, is_subagent_tool,
-    is_write_tool, parse_stdin_lenient, parse_stdin_strict, stop_output,
+    detect_host_from_raw_bytes, detect_host_with_env, empty_object_output,
+    extract_tool_cwd_with_env, extract_tool_name, infer_roots_with_env, is_read_tool,
+    is_search_tool, is_shell_tool, is_subagent_tool, is_write_tool, parse_stdin_lenient,
+    parse_stdin_strict, stop_output,
 };
 use policy::{
-    check_bash_command, check_write_inside_repo_audit_state, extract_commands,
-    extract_commands_for_tool, extract_paths, extract_search_globs, is_sensitive_secret_dir,
-    is_sensitive_secret_glob, is_sensitive_secret_path_with_roots,
+    check_bash_command_with_cwd, check_write_inside_repo_audit_state_with_cwd, extract_commands,
+    extract_commands_for_tool, extract_paths, extract_search_globs,
+    is_sensitive_secret_dir_with_cwd, is_sensitive_secret_glob_with_cwd,
+    is_sensitive_secret_path_with_cwd,
 };
 use std::io::{self, Read, Write};
 
@@ -44,6 +46,7 @@ pub fn evaluate_hook_with_env(
 
     let host = detect_host_with_env(explicit_host, &payload, env)?;
     let roots = infer_roots_with_env(extra_args, &payload, env);
+    let tool_cwd = extract_tool_cwd_with_env(&payload, &roots, env);
     let tool_name = extract_tool_name(&payload);
 
     match event {
@@ -60,7 +63,8 @@ pub fn evaluate_hook_with_env(
                 return Ok(allow_output(host));
             }
             for cmd in extract_commands_for_tool(&payload, tool_name.as_deref()) {
-                if let Some(reason) = check_bash_command(&cmd, &roots) {
+                if let Some(reason) = check_bash_command_with_cwd(&cmd, &roots, tool_cwd.as_deref())
+                {
                     return Ok(deny_output(host, &reason));
                 }
             }
@@ -78,8 +82,9 @@ pub fn evaluate_hook_with_env(
             }
             let search_mode = tool_name.as_deref().is_some_and(is_search_tool);
             for p in extract_paths(&payload, tool_name.as_deref()) {
-                if is_sensitive_secret_path_with_roots(&p, &roots, true)
-                    || (search_mode && is_sensitive_secret_dir(&p))
+                if is_sensitive_secret_path_with_cwd(&p, &roots, tool_cwd.as_deref(), true)
+                    || (search_mode
+                        && is_sensitive_secret_dir_with_cwd(&p, &roots, tool_cwd.as_deref()))
                 {
                     return Ok(deny_output(
                         host,
@@ -91,7 +96,7 @@ pub fn evaluate_hook_with_env(
             }
             if search_mode {
                 for g in extract_search_globs(&payload) {
-                    if is_sensitive_secret_glob(&g, &roots, true) {
+                    if is_sensitive_secret_glob_with_cwd(&g, &roots, tool_cwd.as_deref(), true) {
                         return Ok(deny_output(
                             host,
                             &format!(
@@ -113,10 +118,12 @@ pub fn evaluate_hook_with_env(
                 return Ok(allow_output(host));
             }
             for p in extract_paths(&payload, tool_name.as_deref()) {
-                if let Some(reason) = check_write_inside_repo_audit_state(&p, &roots) {
+                if let Some(reason) =
+                    check_write_inside_repo_audit_state_with_cwd(&p, &roots, tool_cwd.as_deref())
+                {
                     return Ok(deny_output(host, &reason));
                 }
-                if is_sensitive_secret_path_with_roots(&p, &roots, true) {
+                if is_sensitive_secret_path_with_cwd(&p, &roots, tool_cwd.as_deref(), true) {
                     return Ok(deny_output(
                         host,
                         &format!(
@@ -128,11 +135,7 @@ pub fn evaluate_hook_with_env(
             Ok(allow_output(host))
         }
         HookEvent::PreSubagent => {
-            if let Some(ref name) = tool_name
-                && !is_subagent_tool(name)
-            {
-                return Ok(allow_output(host));
-            }
+            let _ = tool_name.as_deref().is_some_and(is_subagent_tool);
             Ok(allow_output(host))
         }
         HookEvent::PostWriteEdit | HookEvent::PostSubagent => Ok(empty_object_output(host)),
@@ -608,5 +611,188 @@ mod tests {
         assert!(parse_hook_cli_args(&mk(&["claude", "pre-bash", "extra"])).is_err());
         assert!(parse_hook_cli_args(&mk(&["--host", "claude", "pre-bash", "extra"])).is_err());
         assert!(parse_hook_cli_args(&mk(&["claude"])).is_err());
+    }
+
+    #[test]
+    fn enforces_tool_cwd_manage_task_json_array_apply_patch_and_secret_dir_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let home_dir_path = tmp.path().join("home");
+        let aws_dir = home_dir_path.join(".aws");
+        let ssh_dir = home_dir_path.join(".ssh");
+        let repo = tmp.path().join("repo");
+        let repo2 = tmp.path().join("repo2");
+        fs::create_dir_all(&aws_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::create_dir_all(repo.join(".appsec-audit")).unwrap();
+        fs::create_dir_all(&repo2).unwrap();
+        fs::write(aws_dir.join("credentials"), "KEY=1\n").unwrap();
+        let mut env = MockEnv::new(&repo, &tmp.path().join("bin/appsec-cockpit"));
+        env.set("HOME", &home_dir_path);
+
+        // 1. Tool-scoped `Cwd` and `workdir` relative secret/custody checks.
+        let agy_cwd = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "Cwd": "~/.aws", "CommandLine": "cat credentials" }
+            }
+        })
+        .to_string();
+        let resp_cwd = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-bash",
+            &[],
+            agy_cwd.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_cwd.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        let codex_workdir = json!({
+            "cwd": repo,
+            "tool_name": "exec_command",
+            "tool_input": { "workdir": repo.join(".appsec-audit"), "command": "touch findings.json" }
+        })
+        .to_string();
+        let resp_wd = evaluate_hook_with_env(
+            Some("codex"),
+            "pre-bash",
+            &[],
+            codex_workdir.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_wd.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // 2. `manage_task` `send_input` is denied on secret commands, while `status` is allowed.
+        let mt_bad = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "manage_task",
+                "args": { "Action": "send_input", "TaskId": "t1", "Input": "cat .env\n" }
+            }
+        })
+        .to_string();
+        let resp_mt_bad = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-bash",
+            &[],
+            mt_bad.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_mt_bad.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        let mt_ok = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "manage_task",
+                "args": { "Action": "status", "TaskId": "t1" }
+            }
+        })
+        .to_string();
+        let resp_mt_ok =
+            evaluate_hook_with_env(Some("antigravity"), "pre-bash", &[], mt_ok.as_bytes(), &env)
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_mt_ok.stdout).unwrap()["decision"],
+            "allow"
+        );
+
+        // 3. Codex `local_shell` JSON array command and freeform `apply_patch` string.
+        let local_arr = json!({
+            "cwd": repo,
+            "tool_name": "local_shell",
+            "tool_input": { "command": ["cat", ".env"] }
+        })
+        .to_string();
+        let resp_arr =
+            evaluate_hook_with_env(Some("codex"), "pre-bash", &[], local_arr.as_bytes(), &env)
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_arr.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        let free_patch = json!({
+            "cwd": repo,
+            "tool_name": "apply_patch",
+            "tool_input": "*** Begin Patch\n*** Add File: .appsec-audit/pwn\n+1\n*** End Patch\n"
+        })
+        .to_string();
+        let resp_patch = evaluate_hook_with_env(
+            Some("codex"),
+            "pre-write-edit",
+            &[],
+            free_patch.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_patch.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // 4. `DirectoryPath` and symlinked secret directory blocked on `list_dir`.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ssh_dir, repo.join("docs/keys")).unwrap();
+            let sym_dir = json!({
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [&repo],
+                "toolCall": { "name": "list_dir", "args": { "DirectoryPath": "docs/keys" } }
+            })
+            .to_string();
+            let resp_sym = evaluate_hook_with_env(
+                Some("antigravity"),
+                "pre-read-edit",
+                &[],
+                sym_dir.as_bytes(),
+                &env,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&resp_sym.stdout).unwrap()["decision"],
+                "deny"
+            );
+        }
+
+        // 5. Multiple `--root` flags both enforced.
+        let extra = vec![
+            "--root".to_string(),
+            repo.display().to_string(),
+            "--root".to_string(),
+            repo2.display().to_string(),
+        ];
+        let write_r2 = json!({
+            "tool_name": "Write",
+            "tool_input": { "file_path": repo2.join(".appsec-state/cockpit.pid"), "content": "1" }
+        })
+        .to_string();
+        let resp_r2 = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-write-edit",
+            &extra,
+            write_r2.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_r2.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
     }
 }

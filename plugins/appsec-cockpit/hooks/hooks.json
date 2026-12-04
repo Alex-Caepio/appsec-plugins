@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook claude session-start",
-            "timeout": 12
+            "timeout": 150
           }
         ]
       }
@@ -18,7 +18,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook claude user-prompt",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       }
@@ -30,7 +30,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook claude pre-bash",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       },
@@ -40,7 +40,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook claude pre-read-edit",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       },
@@ -50,7 +50,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-appsec-cockpit\" hook claude pre-write-edit",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       }

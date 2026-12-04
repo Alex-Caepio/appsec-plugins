@@ -136,7 +136,7 @@ pub fn detect_host_with_env(
     if env.var_os("CLAUDE_PROJECT_DIR").is_some() || env.var_os("CLAUDE_PLUGIN_ROOT").is_some() {
         return Ok(Host::Claude);
     }
-    if env.var_os("CODEX_THREAD_ID").is_some() {
+    if env.var_os("CODEX_THREAD_ID").is_some() || env.var_os("CODEX_PLUGIN_ROOT").is_some() {
         return Ok(Host::Codex);
     }
     Ok(Host::Claude)
@@ -169,19 +169,27 @@ pub fn detect_host(explicit: Option<&str>, payload: &Value) -> Result<Host, Stri
     detect_host_with_env(explicit, payload, &SystemEnv)
 }
 
-pub fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
+pub fn extract_flag_values(args: &[String], flag: &str) -> Vec<String> {
     let prefix = format!("{flag}=");
+    let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == flag {
-            return args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
-        }
-        if let Some(rest) = args[i].strip_prefix(&prefix) {
-            return Some(rest.to_string());
+            if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
+                out.push(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = args[i].strip_prefix(&prefix) {
+            out.push(rest.to_string());
         }
         i += 1;
     }
-    None
+    out
+}
+
+pub fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
+    extract_flag_values(args, flag).into_iter().next()
 }
 
 fn push_unique_root(roots: &mut Vec<PathBuf>, raw: &str, env: &dyn Env) {
@@ -198,8 +206,9 @@ fn push_unique_root(roots: &mut Vec<PathBuf>, raw: &str, env: &dyn Env) {
 
 pub fn infer_roots_with_env(extra_args: &[String], payload: &Value, env: &dyn Env) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(raw) = extract_flag_value(extra_args, "--root")
-        .or_else(|| extract_flag_value(extra_args, "--project"))
+    for raw in extract_flag_values(extra_args, "--root")
+        .into_iter()
+        .chain(extract_flag_values(extra_args, "--project"))
     {
         push_unique_root(&mut roots, &raw, env);
     }
@@ -223,6 +232,66 @@ pub fn infer_roots_with_env(extra_args: &[String], payload: &Value, env: &dyn En
         }
     }
     roots
+}
+
+fn expand_tilde_with_env(raw: &str, env: &dyn Env) -> String {
+    let home_opt = env
+        .non_empty("HOME")
+        .or_else(|| env.non_empty("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(engine::home_dir);
+    if raw == "~"
+        && let Some(home) = home_opt
+    {
+        return home.to_string_lossy().into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = home_opt
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_string()
+}
+
+/// Extract tool-scoped working directory (`toolCall.args.Cwd`, `tool_input.workdir`, etc.).
+pub fn extract_tool_cwd_with_env(
+    payload: &Value,
+    roots: &[PathBuf],
+    env: &dyn Env,
+) -> Option<PathBuf> {
+    let scope = payload
+        .get("tool_input")
+        .or_else(|| payload.pointer("/toolCall/args"))
+        .or_else(|| payload.pointer("/toolCall/arguments"))?;
+    let map = scope.as_object()?;
+    let raw = [
+        "Cwd",
+        "cwd",
+        "workdir",
+        "working_dir",
+        "workingDirectory",
+        "working_directory",
+    ]
+    .iter()
+    .find_map(|k| map.get(*k).and_then(Value::as_str))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+    let uri_norm = super::paths::strip_file_uri(raw);
+    let expanded = expand_tilde_with_env(uri_norm.as_ref(), env);
+    let pb = PathBuf::from(&expanded);
+    let abs = if pb.is_absolute() {
+        pb
+    } else if let Some(base) = roots.first() {
+        base.join(pb)
+    } else if let Ok(cur) = env.current_dir() {
+        cur.join(pb)
+    } else {
+        pb
+    };
+    Some(
+        canonical_or_missing_with_env(&abs, env)
+            .unwrap_or_else(|_| engine::normalize_lexical(&abs)),
+    )
 }
 
 pub fn extract_tool_name(payload: &Value) -> Option<String> {
@@ -253,6 +322,7 @@ pub fn is_shell_tool(name: &str) -> bool {
             | "terminal"
             | "run_command"
             | "send_command_input"
+            | "manage_task"
             | "exec_command"
             | "command"
             | "shell_command"
