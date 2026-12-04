@@ -362,7 +362,7 @@
       : ((src.gate_policy && typeof src.gate_policy === "object") ? src.gate_policy : null);
     if (gp && !state.tabData.gate && !state._gatePolicyUserModified && !dirty.gatePolicy) {
       const next = createDefaultGatePolicy();
-      if (typeof gp.fail_on === "string" && gp.fail_on.trim()) next.fail_on = gp.fail_on.trim();
+      if (typeof gp.fail_on === "string") next.fail_on = gp.fail_on.trim();
       if (typeof gp.fail_on_kev === "boolean") next.fail_on_kev = gp.fail_on_kev;
       if (gp.fail_on_epss != null) next.fail_on_epss = String(gp.fail_on_epss).trim();
       if (typeof gp.fail_on_sla_breach === "boolean") next.fail_on_sla_breach = gp.fail_on_sla_breach;
