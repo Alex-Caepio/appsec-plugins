@@ -1,7 +1,7 @@
 //! Antigravity MCP App UI resource (`ui://appsec-cockpit/cockpit.html`) and strict CSP metadata.
 
 use crate::engine::{
-    self, VERSION,
+    VERSION,
     env::{Env, SystemEnv},
 };
 use crate::hooks::policy::{is_sensitive_secret_dir, is_sensitive_secret_path_with_roots};
@@ -252,7 +252,7 @@ fn try_load_override_html(raw_path: &str, env: &dyn Env) -> Result<String, Strin
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let nofollow = engine::state::unix_o_nofollow();
+        let nofollow = crate::engine::state::unix_o_nofollow();
         if nofollow != 0 {
             opts.custom_flags(nofollow);
         }

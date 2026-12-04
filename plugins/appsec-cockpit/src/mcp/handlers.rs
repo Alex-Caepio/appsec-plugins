@@ -562,7 +562,7 @@ fn run_appsec_json_with_progress(
     Ok((exit_code, val, warnings))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_appsec_json_with_control(
     engine: &ResolvedEngine,
     cli_args: &[String],
@@ -710,7 +710,7 @@ fn handle_status_with_env_and_progress(
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn handle_status_with_env(
     args: &Value,
     active_root: Option<&Path>,
@@ -3634,10 +3634,12 @@ mod tests {
         assert!(serde_json::to_vec(&capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
 
         let tmp = TempDir::new().unwrap();
-        let proj = tmp.path().join("cached-repo");
-        let sd = tmp.path().join("cached-state");
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&sd).unwrap();
+        let proj_raw = tmp.path().join("cached-repo");
+        let sd_raw = tmp.path().join("cached-state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&sd_raw).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+        let sd = fs::canonicalize(&sd_raw).unwrap();
         let scan_payload = json!({
             "ok": true,
             "project": proj,
@@ -3718,10 +3720,12 @@ mod tests {
     #[test]
     fn ui_page_and_crosswalk_finalize_preserve_severity_counts_and_nested_controls() {
         let tmp = TempDir::new().unwrap();
-        let proj = tmp.path().join("repo");
-        let sd = tmp.path().join("state");
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&sd).unwrap();
+        let proj_raw = tmp.path().join("repo");
+        let sd_raw = tmp.path().join("state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&sd_raw).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+        let sd = fs::canonicalize(&sd_raw).unwrap();
 
         cache_payload(
             &sd,

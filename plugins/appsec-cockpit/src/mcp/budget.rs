@@ -3,10 +3,18 @@
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
+    fs,
     path::Path,
     sync::{LazyLock, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+fn cache_path_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
 
 pub(super) const MAX_STRUCTURED_BYTES: usize = 768 * 1024;
 pub(super) const MAX_CACHE_ENTRIES: usize = 16;
@@ -228,8 +236,8 @@ impl SessionCache {
         kind: CacheKind<'_>,
         payload: &Value,
     ) {
-        let key = state_dir.display().to_string();
-        let proj_str = project.map(|p| p.display().to_string());
+        let key = cache_path_key(state_dir);
+        let proj_str = project.map(cache_path_key);
         let now_iso = current_utc_iso_timestamp();
         if !self.entries.contains_key(&key) {
             self.evict_lru_if_full();
@@ -315,7 +323,7 @@ impl SessionCache {
         state_dir: &Path,
         finding_id: &str,
     ) -> Option<(String, String)> {
-        let key = state_dir.display().to_string();
+        let key = cache_path_key(state_dir);
         if self.entries.contains_key(&key) {
             self.touch(&key);
         }
@@ -411,9 +419,9 @@ impl SessionCache {
         crosswalk_std: Option<&str>,
         allow_latest_fallback: bool,
     ) -> Option<String> {
-        let proj_str = project.map(|p| p.display().to_string());
+        let proj_str = project.map(cache_path_key);
         resolved_state
-            .map(|sd| sd.display().to_string())
+            .map(cache_path_key)
             .filter(|k| {
                 self.entries.get(k).is_some_and(|e| {
                     Self::entry_has_kind(e, kind, crosswalk_std)
