@@ -1,7 +1,8 @@
 //! CI workflow template generation and verified `infra-engine` provisioning handlers.
 
 use super::handlers::{
-    check_cancelled, find_git_repo_ancestor, format_engine_status_error, opt_bool, opt_str,
+    check_cancelled, find_git_repo_ancestor, format_engine_status_error,
+    is_cockpit_internal_out_path_with_env, is_sensitive_system_dir_path, opt_bool, opt_str,
     opt_string_list, path_has_git_component, path_inside_sensitive_dir,
     validate_external_out_path_with_env,
 };
@@ -13,9 +14,11 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
-    sync::atomic::AtomicBool,
-    time::Duration,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static CI_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CiGatePolicy<'a> {
@@ -30,6 +33,7 @@ pub(super) struct CiGatePolicy<'a> {
 fn validate_ci_deny_license_item(raw: &str) -> Result<String, String> {
     let clean = reject_flag_injection("deny_license", raw)?;
     if clean.contains(": ")
+        || clean.ends_with(':')
         || !clean.chars().all(|c| {
             c.is_ascii_alphanumeric()
                 || matches!(c, '.' | '-' | '_' | '+' | '/' | ':' | ',' | '(' | ')' | ' ')
@@ -46,12 +50,16 @@ fn format_deny_license_arg(licenses: &[String]) -> String {
     let joined = licenses.join(",");
     if joined
         .chars()
-        .any(|c| c.is_ascii_whitespace() || matches!(c, '(' | ')'))
+        .any(|c| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ':'))
     {
         format!("'{joined}'")
     } else {
         joined
     }
+}
+
+fn normalize_nonneg_zero(val: f64) -> f64 {
+    if val == 0.0 { 0.0 } else { val }
 }
 
 impl CiGatePolicy<'_> {
@@ -89,7 +97,7 @@ impl CiGatePolicy<'_> {
         }
         if let Some(epss) = self.fail_on_epss {
             flags.push("--fail-on-epss".to_string());
-            flags.push(epss.to_string());
+            flags.push(normalize_nonneg_zero(epss).to_string());
         }
         if !self.deny_license.is_empty() {
             flags.push("--deny-license".to_string());
@@ -110,7 +118,10 @@ impl CiGatePolicy<'_> {
         });
         if let Some(map) = obj.as_object_mut() {
             if let Some(epss) = self.fail_on_epss {
-                map.insert("fail_on_epss".to_string(), json!(epss));
+                map.insert(
+                    "fail_on_epss".to_string(),
+                    json!(normalize_nonneg_zero(epss)),
+                );
             }
             if !self.deny_license.is_empty() {
                 map.insert("deny_license".to_string(), json!(self.deny_license));
@@ -136,7 +147,6 @@ pub(super) fn builtin_ci_template(platform: &str) -> Result<&'static str, String
             "    runs-on: ubuntu-latest\n",
             "    permissions:\n",
             "      contents: read\n",
-            "      security-events: write\n",
             "    steps:\n",
             "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2\n",
             "      - name: Run AppSec Cockpit Gate\n",
@@ -256,6 +266,168 @@ fn strip_gate_policy_flags_from_line(line: &str, policy: &CiGatePolicy<'_>) -> S
     format!("{leading_ws}{}", kept.join(" "))
 }
 
+fn find_gate_cmd_offset(cmd: &str) -> Option<usize> {
+    let bytes = cmd.as_bytes();
+    let needle = b"infra-engine appsec gate";
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                if b == b'#' {
+                    return None;
+                }
+                if bytes[i..].starts_with(needle) {
+                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                    let next_idx = i + needle.len();
+                    let next_ok = next_idx == bytes.len() || bytes[next_idx].is_ascii_whitespace();
+                    if prev_ok && next_ok {
+                        return Some(i);
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn find_command_segment_end(cmd: &str) -> usize {
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if b == b'\\' {
+                    if i + 1 >= bytes.len() {
+                        return i;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                if matches!(b, b'|' | b';' | b'&' | b'>' | b'<' | b'#') {
+                    return i;
+                }
+                i += 1;
+            }
+        }
+    }
+    bytes.len()
+}
+
+fn split_outer_yaml_quote(scalar: &str) -> Option<(char, &str, &str)> {
+    let mut chars = scalar.char_indices();
+    let (_, first) = chars.next()?;
+    if first != '"' && first != '\'' {
+        return None;
+    }
+    let bytes = scalar.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if first == '"' && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if first == '\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            continue;
+        }
+        if b == first as u8 {
+            let tail = &scalar[i + 1..];
+            let tail_trim = tail.trim_start();
+            if tail_trim.is_empty() || tail_trim.starts_with('#') {
+                return Some((first, &scalar[1..i], tail));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_gate_policy_line(line: &str, policy: &CiGatePolicy<'_>, flags: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let leading_ws = &line[..line.len() - trimmed.len()];
+    let (list_prefix, body) = if let Some(rest) = trimmed.strip_prefix("- ") {
+        ("- ", rest)
+    } else {
+        ("", trimmed)
+    };
+    let (outer_q, inner_cmd, yaml_tail) = match split_outer_yaml_quote(body) {
+        Some((q, inner, tail)) => (Some(q), inner, tail),
+        None => (None, body, ""),
+    };
+    let cmd_start = find_gate_cmd_offset(inner_cmd)?;
+    let prefix = &inner_cmd[..cmd_start];
+    let cmd_and_rest = &inner_cmd[cmd_start..];
+    let seg_end = find_command_segment_end(cmd_and_rest);
+    let cmd_seg = cmd_and_rest[..seg_end].trim_end();
+    let cmd_tail = &cmd_and_rest[seg_end..];
+    let stripped = strip_gate_policy_flags_from_line(cmd_seg, policy);
+    let mut rewritten = String::new();
+    rewritten.push_str(leading_ws);
+    rewritten.push_str(list_prefix);
+    if let Some(q) = outer_q {
+        rewritten.push(q);
+    }
+    rewritten.push_str(prefix);
+    rewritten.push_str(&stripped);
+    rewritten.push(' ');
+    rewritten.push_str(flags);
+    if !cmd_tail.is_empty() {
+        if !cmd_tail.starts_with(char::is_whitespace) {
+            rewritten.push(' ');
+        }
+        rewritten.push_str(cmd_tail);
+    }
+    if let Some(q) = outer_q {
+        rewritten.push(q);
+    }
+    rewritten.push_str(yaml_tail);
+    Some(rewritten)
+}
+
 fn apply_ci_policy_to_engine_template(
     platform: &str,
     raw: &str,
@@ -264,19 +436,20 @@ fn apply_ci_policy_to_engine_template(
     if !policy.is_customized() {
         return Ok(raw.to_string());
     }
-    if !raw.contains("infra-engine appsec gate") {
-        return builtin_ci_template_with_policy(platform, policy);
-    }
     let flags = policy.gate_flags();
     let had_trailing_newline = raw.ends_with('\n');
+    let mut matched_any = false;
     let mut updated_lines: Vec<String> = Vec::new();
     for line in raw.lines() {
-        if line.contains("infra-engine appsec gate") {
-            let stripped = strip_gate_policy_flags_from_line(line, policy);
-            updated_lines.push(format!("{stripped} {flags}"));
+        if let Some(rewritten) = rewrite_gate_policy_line(line, policy, &flags) {
+            matched_any = true;
+            updated_lines.push(rewritten);
         } else {
             updated_lines.push(line.to_string());
         }
+    }
+    if !matched_any {
+        return builtin_ci_template_with_policy(platform, policy);
     }
     let mut joined = updated_lines.join("\n");
     if had_trailing_newline {
@@ -285,12 +458,16 @@ fn apply_ci_policy_to_engine_template(
     Ok(joined)
 }
 
-fn write_external_ci_file(path: &Path, contents: &str) -> Result<(), String> {
+fn write_external_ci_file_with_env(
+    path: &Path,
+    contents: &str,
+    env: &dyn engine::env::Env,
+) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || meta.is_dir())
+        && (meta.file_type().is_symlink() || !meta.is_file())
     {
         return Err(format!(
-            "Refusing symlink or directory target `{}` for CI template.",
+            "Refusing symlink or non-regular file target `{}` for CI template.",
             path.display()
         ));
     }
@@ -298,6 +475,7 @@ fn write_external_ci_file(path: &Path, contents: &str) -> Result<(), String> {
     if is_sensitive_secret_path_with_roots(&raw_str, &[], true)
         || is_sensitive_secret_dir(&raw_str)
         || path_inside_sensitive_dir(path)
+        || is_sensitive_system_dir_path(path)
         || path_has_git_component(path)
     {
         return Err(format!(
@@ -305,47 +483,90 @@ fn write_external_ci_file(path: &Path, contents: &str) -> Result<(), String> {
             path.display()
         ));
     }
-    let canon = engine::canonical_or_missing(path)?;
+    let canon = engine::state::canonical_or_missing_with_env(path, env)?;
     let canon_str = canon.to_string_lossy();
     if is_sensitive_secret_path_with_roots(&canon_str, &[], true)
         || path_inside_sensitive_dir(&canon)
+        || is_sensitive_system_dir_path(&canon)
         || path_has_git_component(&canon)
-        || canon.ancestors().any(engine::is_plugin_dir)
+        || canon
+            .ancestors()
+            .any(|anc| engine::state::is_plugin_dir_with_env(anc, env))
         || find_git_repo_ancestor(&canon).is_some()
+        || is_cockpit_internal_out_path_with_env(&canon, env)
     {
         return Err(format!(
             "Refusing restricted CI template output path `{}`.",
             canon.display()
         ));
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "Failed creating parent directory for `{}`: {e}",
-                path.display()
-            )
-        })?;
-        let canon_parent = fs::canonicalize(parent).map_err(|e| {
-            format!(
-                "Failed canonicalizing parent directory `{}`: {e}",
-                parent.display()
-            )
-        })?;
-        if path_inside_sensitive_dir(&canon_parent)
-            || path_has_git_component(&canon_parent)
-            || canon_parent.ancestors().any(engine::is_plugin_dir)
-            || find_git_repo_ancestor(&canon_parent).is_some()
-        {
-            return Err(format!(
-                "Refusing restricted CI template parent directory `{}`.",
-                canon_parent.display()
-            ));
-        }
+    let file_name = canon
+        .file_name()
+        .ok_or_else(|| format!("Invalid CI template output path `{}`.", canon.display()))?;
+    let parent = canon
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("Invalid CI template parent path `{}`.", canon.display()))?;
+
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "Failed creating parent directory for `{}`: {e}",
+            canon.display()
+        )
+    })?;
+    let parent_meta = fs::symlink_metadata(parent).map_err(|e| {
+        format!(
+            "Failed inspecting parent directory `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(format!(
+            "Refusing symlinked or non-directory CI parent `{}`.",
+            parent.display()
+        ));
     }
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "Failed canonicalizing parent directory `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    if path_inside_sensitive_dir(&canon_parent)
+        || is_sensitive_system_dir_path(&canon_parent)
+        || path_has_git_component(&canon_parent)
+        || canon_parent
+            .ancestors()
+            .any(|anc| engine::state::is_plugin_dir_with_env(anc, env))
+        || find_git_repo_ancestor(&canon_parent).is_some()
+        || is_cockpit_internal_out_path_with_env(&canon_parent, env)
+    {
+        return Err(format!(
+            "Refusing restricted CI template parent directory `{}`.",
+            canon_parent.display()
+        ));
+    }
+    let dest = canon_parent.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "Refusing symlink or non-regular file target `{}` for CI template.",
+            dest.display()
+        ));
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = CI_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = canon_parent.join(format!(
+        ".appsec-ci-init.{}.{ts}.{seq}.tmp",
+        std::process::id()
+    ));
+
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -356,11 +577,55 @@ fn write_external_ci_file(path: &Path, contents: &str) -> Result<(), String> {
         }
     }
     let mut f = opts
-        .open(path)
-        .map_err(|e| format!("Failed writing CI template `{}`: {e}", path.display()))?;
-    f.write_all(contents.as_bytes())
-        .map_err(|e| format!("Failed writing CI template `{}`: {e}", path.display()))?;
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed creating CI template `{}`: {e}", dest.display()))?;
+    let write_res = (|| -> Result<(), String> {
+        let opened_meta = f
+            .metadata()
+            .map_err(|e| format!("Failed inspecting CI template `{}`: {e}", dest.display()))?;
+        if !opened_meta.is_file() {
+            return Err(format!(
+                "Refusing non-regular file handle for `{}`.",
+                dest.display()
+            ));
+        }
+        f.write_all(contents.as_bytes())
+            .and_then(|_| f.flush())
+            .map_err(|e| format!("Failed writing CI template `{}`: {e}", dest.display()))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Refusing symlink or non-regular file target `{}` for CI template.",
+            dest.display()
+        ));
+    }
+    if fs::canonicalize(&canon_parent).ok().as_ref() != Some(&canon_parent) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Parent directory `{}` changed during CI template write.",
+            canon_parent.display()
+        ));
+    }
+    fs::rename(&tmp_path, &dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed committing CI template `{}`: {e}", dest.display())
+    })?;
     Ok(())
+}
+
+#[cfg(test)]
+fn write_external_ci_file(path: &Path, contents: &str) -> Result<(), String> {
+    write_external_ci_file_with_env(path, contents, &engine::env::SystemEnv)
 }
 
 pub(super) fn handle_ci_init_with_env(
@@ -375,13 +640,23 @@ pub(super) fn handle_ci_init_with_env(
         opt_str(args, "platform").ok_or_else(|| "Missing `platform`.".to_string())?;
     let platform = reject_flag_injection("platform", platform_raw)?;
     let fail_on = opt_str(args, "fail_on")
-        .map(|raw| reject_flag_injection("fail_on", raw))
+        .map(|raw| -> Result<String, String> {
+            let clean = reject_flag_injection("fail_on", raw)?;
+            let lc = clean.to_ascii_lowercase();
+            if !matches!(lc.as_str(), "critical" | "high" | "medium" | "low") {
+                return Err(format!(
+                    "Invalid value `{clean}` for `fail_on` (expected one of: critical, high, medium, low)."
+                ));
+            }
+            Ok(lc)
+        })
         .transpose()?;
     let fail_on_epss = match args.get("fail_on_epss") {
         None => None,
         Some(v) => Some(
             v.as_f64()
                 .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+                .map(normalize_nonneg_zero)
                 .ok_or_else(|| {
                     "Argument `fail_on_epss` must be a number between 0.0 and 1.0.".to_string()
                 })?,
@@ -438,7 +713,7 @@ pub(super) fn handle_ci_init_with_env(
     };
 
     if !dry_run && let Some(ref dest) = out_file {
-        write_external_ci_file(dest, &template)?;
+        write_external_ci_file_with_env(dest, &template, env)?;
     }
 
     let mut resp = json!({
@@ -795,5 +1070,131 @@ exit 0
                 .unwrap()
                 .contains("appsec-gate")
         );
+    }
+
+    #[test]
+    fn ci_init_hardens_yaml_permissions_quoting_fifo_and_enum_validation() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let mut env = MockEnv::new(tmp.path(), &tmp.path().join("bin/appsec-cockpit"));
+        env.set("HOME", &home);
+        env.set("XDG_DATA_HOME", tmp.path().join("xdg-data"));
+        env.set("XDG_STATE_HOME", tmp.path().join("xdg-state"));
+        env.set("PATH", "/nonexistent");
+
+        // 1. Default GitHub template enforces least privilege (no unused `security-events: write`).
+        let gh = builtin_ci_template("github").unwrap();
+        assert!(gh.contains("contents: read"));
+        assert!(!gh.contains("security-events: write"));
+
+        // 2. Trailing-colon `deny_license` rejected so GitLab YAML mapping injection cannot occur.
+        assert!(
+            handle_ci_init_with_env(
+                &json!({
+                    "platform": "gitlab",
+                    "dry_run": true,
+                    "deny_license": ["MIT:"],
+                    "max_open": 5
+                }),
+                None,
+                Duration::from_secs(10),
+                None,
+                &env,
+            )
+            .is_err()
+        );
+
+        // 3. Direct call rejects invalid `fail_on` and normalizes `-0.0` EPSS.
+        assert!(
+            handle_ci_init_with_env(
+                &json!({
+                    "platform": "github",
+                    "dry_run": true,
+                    "fail_on": "info"
+                }),
+                None,
+                Duration::from_secs(10),
+                None,
+                &env,
+            )
+            .is_err()
+        );
+        let neg_zero = handle_ci_init_with_env(
+            &json!({
+                "platform": "github",
+                "dry_run": true,
+                "fail_on_epss": -0.0
+            }),
+            None,
+            Duration::from_secs(10),
+            None,
+            &env,
+        )
+        .unwrap();
+        let tmpl = neg_zero["template"].as_str().unwrap();
+        assert!(tmpl.contains("--fail-on-epss 0"));
+        assert!(!tmpl.contains("--fail-on-epss -0"));
+
+        // 4. `apply_ci_policy_to_engine_template` ignores comments, preserves && / \ / # / quotes.
+        let tricky = concat!(
+            "  script:\n",
+            "    - # infra-engine appsec gate --fail-on low\n",
+            "    - \"infra-engine appsec gate --project . --fail-on low\" # keep\n",
+            "    - infra-engine appsec gate --project . --fail-on low && echo ok # tail\n",
+            "    - infra-engine appsec gate --project . \\\n",
+        );
+        let rewritten = apply_ci_policy_to_engine_template(
+            "gitlab",
+            tricky,
+            &CiGatePolicy {
+                fail_on: Some("critical"),
+                fail_on_kev: Some(true),
+                fail_on_sla_breach: Some(false),
+                ..CiGatePolicy::default()
+            },
+        )
+        .unwrap();
+        let lines: Vec<&str> = rewritten.lines().collect();
+        assert_eq!(lines[1], "    - # infra-engine appsec gate --fail-on low");
+        assert_eq!(
+            lines[2],
+            "    - \"infra-engine appsec gate --project . --fail-on critical --fail-on-kev\" # keep"
+        );
+        assert_eq!(
+            lines[3],
+            "    - infra-engine appsec gate --project . --fail-on critical --fail-on-kev && echo ok # tail"
+        );
+        assert_eq!(
+            lines[4],
+            "    - infra-engine appsec gate --project . --fail-on critical --fail-on-kev \\"
+        );
+
+        // 5. FIFOs (named pipes) are rejected without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = tmp.path().join("pipe.yml");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let err = handle_ci_init_with_env(
+                &json!({
+                    "platform": "github",
+                    "out": fifo,
+                    "dry_run": false
+                }),
+                None,
+                Duration::from_secs(10),
+                None,
+                &env,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("symlink") || err.contains("regular"),
+                "unexpected FIFO error: {err}"
+            );
+        }
     }
 }

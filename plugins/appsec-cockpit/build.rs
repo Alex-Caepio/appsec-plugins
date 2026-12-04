@@ -162,6 +162,40 @@ fn is_js_ident_continue(b: u8) -> bool {
     is_js_ident_start(b) || b.is_ascii_digit()
 }
 
+fn is_js_operator_merge_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'+' | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'='
+            | b'!'
+            | b'<'
+            | b'>'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'?'
+            | b'.'
+            | b':'
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenKind {
+    Normal,
+    ControlHeader,
+    FuncExprParams,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceKind {
+    Block,
+    Expr,
+}
+
 fn keyword_allows_regex(word: &str) -> bool {
     matches!(
         word,
@@ -190,8 +224,14 @@ fn minify_js(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut state = JsLexState::Normal;
     let mut template_brace_depths: Vec<usize> = Vec::new();
+    let mut paren_stack: Vec<ParenKind> = Vec::new();
+    let mut brace_stack: Vec<BraceKind> = Vec::new();
     let mut regex_allowed = true;
     let mut after_dot = false;
+    let mut pending_control_paren = false;
+    let mut in_fn_expr_header = false;
+    let mut next_brace_is_expr = false;
+    let mut ternary_depth = 0usize;
 
     let mut line_buf = String::new();
     let mut line_started_normal = true;
@@ -258,12 +298,16 @@ fn minify_js(src: &str) -> String {
             JsLexState::BlockComment => {
                 if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
                     state = JsLexState::Normal;
-                    let next_non_ws = bytes.get(i + 2).is_some_and(|&nb| is_js_ident_continue(nb));
-                    let prev_ident = line_buf
-                        .as_bytes()
-                        .last()
-                        .is_some_and(|&pb| is_js_ident_continue(pb));
-                    if prev_ident && next_non_ws {
+                    let prev_b = line_buf.as_bytes().last().copied();
+                    let next_b = bytes.get(i + 2).copied();
+                    let need_space = match (prev_b, next_b) {
+                        (Some(pb), Some(nb)) => {
+                            (is_js_ident_continue(pb) && is_js_ident_continue(nb))
+                                || (is_js_operator_merge_char(pb) && is_js_operator_merge_char(nb))
+                        }
+                        _ => false,
+                    };
+                    if need_space {
                         line_buf.push(' ');
                     }
                     i += 2;
@@ -282,6 +326,9 @@ fn minify_js(src: &str) -> String {
                     state = JsLexState::Normal;
                     regex_allowed = false;
                     after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = false;
                 }
                 i += ch_len;
             }
@@ -296,6 +343,9 @@ fn minify_js(src: &str) -> String {
                     state = JsLexState::Normal;
                     regex_allowed = false;
                     after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = false;
                 }
                 i += ch_len;
             }
@@ -315,12 +365,18 @@ fn minify_js(src: &str) -> String {
                     state = JsLexState::Normal;
                     regex_allowed = true;
                     after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = true;
                     i += 2;
                 } else if b == b'`' {
                     line_buf.push('`');
                     state = JsLexState::Normal;
                     regex_allowed = false;
                     after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = false;
                     i += 1;
                 } else {
                     let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
@@ -355,6 +411,9 @@ fn minify_js(src: &str) -> String {
                     state = JsLexState::Normal;
                     regex_allowed = false;
                     after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = false;
                 }
                 i += ch_len;
             }
@@ -397,6 +456,9 @@ fn minify_js(src: &str) -> String {
                     } else {
                         regex_allowed = true;
                         after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        next_brace_is_expr = true;
                     }
                     i += 1;
                     continue;
@@ -413,7 +475,26 @@ fn minify_js(src: &str) -> String {
                     }
                     let word = &src[start..i];
                     line_buf.push_str(word);
-                    regex_allowed = !after_dot && keyword_allows_regex(word);
+                    if after_dot {
+                        regex_allowed = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        next_brace_is_expr = false;
+                    } else {
+                        regex_allowed = keyword_allows_regex(word);
+                        pending_control_paren = matches!(word, "if" | "while" | "for" | "with")
+                            || (word == "await" && pending_control_paren);
+                        if word == "function" && next_brace_is_expr {
+                            in_fn_expr_header = true;
+                        } else if in_fn_expr_header && word != "function" {
+                            // Keep `in_fn_expr_header` through optional function-expression identifier.
+                        } else {
+                            in_fn_expr_header = false;
+                        }
+                        next_brace_is_expr = (word == "async" && next_brace_is_expr)
+                            || (keyword_allows_regex(word)
+                                && !matches!(word, "else" | "do" | "default"));
+                    }
                     after_dot = false;
                     continue;
                 }
@@ -427,6 +508,9 @@ fn minify_js(src: &str) -> String {
                     line_buf.push_str(&src[start..i]);
                     regex_allowed = false;
                     after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = false;
                     continue;
                 }
                 if (b == b'+' && bytes.get(i + 1) == Some(&b'+'))
@@ -436,6 +520,19 @@ fn minify_js(src: &str) -> String {
                     line_buf.push(b as char);
                     regex_allowed = false;
                     after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = false;
+                    i += 2;
+                    continue;
+                }
+                if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+                    line_buf.push_str("=>");
+                    regex_allowed = true;
+                    after_dot = false;
+                    pending_control_paren = false;
+                    in_fn_expr_header = false;
+                    next_brace_is_expr = false;
                     i += 2;
                     continue;
                 }
@@ -444,33 +541,133 @@ fn minify_js(src: &str) -> String {
                     b'.' => {
                         after_dot = true;
                         regex_allowed = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        next_brace_is_expr = false;
                     }
-                    b')' | b']' => {
+                    b'(' => {
+                        let p_kind = if pending_control_paren {
+                            ParenKind::ControlHeader
+                        } else if in_fn_expr_header {
+                            ParenKind::FuncExprParams
+                        } else {
+                            ParenKind::Normal
+                        };
+                        paren_stack.push(p_kind);
                         after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        regex_allowed = true;
+                        next_brace_is_expr = true;
+                    }
+                    b')' => {
+                        let popped = paren_stack.pop();
+                        after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        match popped {
+                            Some(ParenKind::ControlHeader) => {
+                                regex_allowed = true;
+                                next_brace_is_expr = false;
+                            }
+                            Some(ParenKind::FuncExprParams) => {
+                                regex_allowed = false;
+                                next_brace_is_expr = true;
+                            }
+                            _ => {
+                                regex_allowed = false;
+                                next_brace_is_expr = false;
+                            }
+                        }
+                    }
+                    b'[' => {
+                        after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        regex_allowed = true;
+                        next_brace_is_expr = true;
+                    }
+                    b']' => {
+                        after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
                         regex_allowed = false;
+                        next_brace_is_expr = false;
                     }
                     b'{' => {
                         if let Some(depth) = template_brace_depths.last_mut() {
                             *depth += 1;
                         }
+                        brace_stack.push(if next_brace_is_expr {
+                            BraceKind::Expr
+                        } else {
+                            BraceKind::Block
+                        });
                         after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
                         regex_allowed = true;
+                        next_brace_is_expr = false;
                     }
                     b'}' => {
-                        if let Some(&depth) = template_brace_depths.last() {
-                            if depth == 0 {
-                                template_brace_depths.pop();
-                                state = JsLexState::TemplateText { escaped: false };
-                            } else if let Some(d) = template_brace_depths.last_mut() {
+                        let closed_template_expr = template_brace_depths.last() == Some(&0);
+                        if closed_template_expr {
+                            template_brace_depths.pop();
+                            state = JsLexState::TemplateText { escaped: false };
+                            regex_allowed = false;
+                            next_brace_is_expr = false;
+                        } else {
+                            if let Some(d) = template_brace_depths.last_mut() {
                                 *d -= 1;
                             }
+                            let b_kind = brace_stack.pop().unwrap_or(BraceKind::Block);
+                            regex_allowed = b_kind == BraceKind::Block;
+                            next_brace_is_expr = false;
                         }
                         after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                    }
+                    b'?' => {
+                        if bytes.get(i + 1) == Some(&b'?') {
+                            line_buf.push('?');
+                            i += 1;
+                        } else if bytes.get(i + 1) != Some(&b'.') {
+                            ternary_depth += 1;
+                        }
+                        after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
                         regex_allowed = true;
+                        next_brace_is_expr = true;
+                    }
+                    b':' => {
+                        let in_expr_colon = if ternary_depth > 0 {
+                            ternary_depth -= 1;
+                            true
+                        } else {
+                            brace_stack.last() == Some(&BraceKind::Expr) || !paren_stack.is_empty()
+                        };
+                        after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        regex_allowed = true;
+                        next_brace_is_expr = in_expr_colon;
+                    }
+                    b';' => {
+                        after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
+                        regex_allowed = true;
+                        next_brace_is_expr = false;
+                        ternary_depth = 0;
                     }
                     _ => {
                         after_dot = false;
+                        pending_control_paren = false;
+                        in_fn_expr_header = false;
                         regex_allowed = true;
+                        next_brace_is_expr = true;
                     }
                 }
                 i += 1;
@@ -525,16 +722,16 @@ fn assemble_html(shell: &str, shell_path: &Path, css: &str, js: &str) -> String 
     out
 }
 
-fn contains_closing_script_tag(lower_slice: &str) -> bool {
+fn is_html_tag_terminator(b: Option<u8>) -> bool {
+    b.is_none_or(|c| c == b'>' || c == b'/' || c.is_ascii_whitespace())
+}
+
+fn contains_closing_tag(lower_slice: &str, close_prefix: &str) -> bool {
     let bytes = lower_slice.as_bytes();
     let mut pos = 0usize;
-    while let Some(rel) = lower_slice[pos..].find("</script") {
-        let after = pos + rel + "</script".len();
-        if bytes
-            .get(after)
-            .copied()
-            .is_none_or(|b| b == b'>' || b.is_ascii_whitespace())
-        {
+    while let Some(rel) = lower_slice[pos..].find(close_prefix) {
+        let after = pos + rel + close_prefix.len();
+        if is_html_tag_terminator(bytes.get(after).copied()) {
             return true;
         }
         pos = after;
@@ -542,16 +739,28 @@ fn contains_closing_script_tag(lower_slice: &str) -> bool {
     false
 }
 
-fn verify_invariants(assembled: &str) {
+fn verify_invariants(assembled: &str, css: &str) {
     let lower = assembled.to_ascii_lowercase();
-    assert!(
-        !lower.contains("http://"),
-        "assembled cockpit HTML must not contain `http://`"
-    );
-    assert!(
-        !lower.contains("https://"),
-        "assembled cockpit HTML must not contain `https://`"
-    );
+    for forbidden in [
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "javascript:",
+        "vbscript:",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "assembled cockpit HTML must not contain `{forbidden}`"
+        );
+    }
+    let css_lower = css.to_ascii_lowercase();
+    for forbidden_css in ["url(", "@import", "//", "data:", "javascript:", "vbscript:"] {
+        assert!(
+            !css_lower.contains(forbidden_css),
+            "assembled cockpit CSS must not contain `{forbidden_css}`"
+        );
+    }
     assert!(
         assembled.contains("overflow-wrap: break-word; word-break: normal;"),
         "assembled cockpit HTML must preserve `overflow-wrap: break-word; word-break: normal;`"
@@ -633,9 +842,11 @@ fn main() {
         "minified CSS from {} must not be empty",
         styles_path.display()
     );
+    let styles_lower = styles.to_ascii_lowercase();
     assert!(
-        !styles.to_ascii_lowercase().contains("</style>"),
-        "{} must not contain `</style>`",
+        !contains_closing_tag(&styles_lower, "</style")
+            && !contains_closing_tag(&styles_lower, "</script"),
+        "{} must not contain `</style` or `</script`",
         styles_path.display()
     );
 
@@ -649,7 +860,7 @@ fn main() {
             module_path.display()
         );
         assert!(
-            !contains_closing_script_tag(&src.to_ascii_lowercase()),
+            !contains_closing_tag(&src.to_ascii_lowercase(), "</script"),
             "{} must not contain `</script`",
             module_path.display()
         );
@@ -658,7 +869,7 @@ fn main() {
     let js_bundle = js_parts.join("\n");
 
     let assembled = assemble_html(&shell, &shell_path, &styles, &js_bundle);
-    verify_invariants(&assembled);
+    verify_invariants(&assembled, &styles);
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     let out_path = out_dir.join("cockpit.assembled.html");

@@ -63,5 +63,5 @@ def safe_fetch(request):
 ## 4. Validation, Sweep & Cockpit `presets` Note
 
 - **Validate fixtures**: `semgrep --test "<state_dir>/artifacts/variant-rule-<id>.yaml" "<state_dir>/artifacts/variant-rule-<id>-test.<ext>"`
-- **Read-only sweep**: `semgrep --no-git-ignore --metrics=off --config "<state_dir>/artifacts/variant-rule-<id>.yaml" "<repo-root>"`
-- **Presets vs local Semgrep**: Custom YAML files under `<state_dir>/artifacts/` are swept via `semgrep --config` or `Grep` / `rg`. Only pass named scanner presets supported by the installed `infra-engine` into `appsec_scan`/`appsec_sarif`/`appsec_gate` `presets`; `appsec_verify_fix` checks built-in engine rules and persisted findings (`finding_id` or `rule_id` + `file`) only.
+- **Read-only sweep**: `semgrep --metrics=off --exclude='.env*' --exclude='*.key' --exclude='*.pem' --exclude='secrets' --exclude='node_modules' --exclude='target' --config "<state_dir>/artifacts/variant-rule-<id>.yaml" "<repo-root>"`
+- **Presets vs local Semgrep**: Custom YAML files under `<state_dir>/artifacts/` are swept via `semgrep --config` or `Grep` / `rg` (or `grep`). Only pass named scanner presets supported by the installed `infra-engine` into `appsec_scan`/`appsec_sarif`/`appsec_gate` `presets`; `appsec_verify_fix` checks built-in engine rules and persisted findings (`finding_id` or `rule_id` + `file`) only.

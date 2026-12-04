@@ -45,7 +45,8 @@ EXPECTED_NAMES = (
 # All 11 read-only audit agents operate deterministically offline via MCP/local inspection.
 ONLINE_INTEL_AGENTS: frozenset[str] = frozenset()
 
-SKILL_SUBDIRS_TO_SYNC = ("references", "scripts", "examples", "resources")
+IGNORED_SKILL_NAMES = {".DS_Store", "__pycache__", ".git"}
+IGNORED_SKILL_SUFFIXES = (".pyc", ".pyo", ".bak", ".swp")
 
 # Exact relative files synced 1:1 from plugins/appsec-cockpit/ -> antigravity/appsec-cockpit/.
 SHARED_FILES_TO_SYNC: tuple[tuple[str, int], ...] = (
@@ -59,6 +60,19 @@ ANTIGRAVITY_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unset `${PLUGIN_ROOT}/scripts/run-appsec-cockpit` in Antigravity docs", re.compile(r"\$\{PLUGIN_ROOT\}/scripts/run-appsec-cockpit")),
     ("nonexistent Antigravity subagent tool `grep_search`", re.compile(r"`grep_search`")),
     ("nonexistent Antigravity subagent tool `replace_file_content`", re.compile(r"`replace_file_content`")),
+    ("nonexistent Antigravity subagent tool `multi_replace_file_content`", re.compile(r"`multi_replace_file_content`")),
+    ("nonexistent Antigravity subagent tool `write_to_file`", re.compile(r"`write_to_file`")),
+    ("nonexistent Antigravity subagent tool `view_file`", re.compile(r"`view_file`")),
+    ("nonexistent Antigravity subagent tool `list_dir`", re.compile(r"`list_dir`")),
+    ("Claude-only `Edit` tool token in Antigravity docs", re.compile(r"`Edit`")),
+    ("Claude-only `MultiEdit` tool token in Antigravity docs", re.compile(r"`MultiEdit`")),
+    ("Claude-only `NotebookEdit` tool token in Antigravity docs", re.compile(r"`NotebookEdit`")),
+    ("Claude-only `Write` tool token in Antigravity docs", re.compile(r"`Write`")),
+    ("Claude-only `Read` tool token in Antigravity docs", re.compile(r"`Read`")),
+    ("Claude-only `Glob` tool token in Antigravity docs", re.compile(r"`Glob`")),
+    ("Claude-only `Grep` tool token in Antigravity docs", re.compile(r"`Grep`")),
+    ("Claude-only `Bash` tool token in Antigravity docs", re.compile(r"`Bash`")),
+    ("Claude-only `allowed-tools` frontmatter reference in Antigravity docs", re.compile(r"`allowed-tools`")),
 )
 
 DOC_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -82,6 +96,8 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = DOC_FORBIDDEN_PATT
         re.compile(r"(?<!\})\./scripts/run-appsec-cockpit"),
     ),
 )
+
+YAML_BOOL_OR_NULL = {"true", "false", "yes", "no", "on", "off", "null", "~"}
 
 
 def parse_scalar(raw: str) -> Any:
@@ -126,7 +142,6 @@ def parse_scalar(raw: str) -> Any:
         return items
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
         inner = s[1:-1]
-        # Verify no unescaped inner quotes.
         out: list[str] = []
         i = 0
         while i < len(inner):
@@ -147,7 +162,6 @@ def parse_scalar(raw: str) -> Any:
     if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
         inner = s[1:-1]
         return inner.replace("''", "'")
-    # Unquoted string with ': ' or embedded quotes is fragile in strict YAML parsers.
     if ": " in s or s.startswith('"') or s.startswith("'"):
         raise ValueError(f"Unquoted YAML scalar contains ambiguous `:` or quote: {raw}")
     return s
@@ -155,13 +169,27 @@ def parse_scalar(raw: str) -> Any:
 
 def split_frontmatter(text: str, path: Path) -> tuple[dict[str, Any], str]:
     """Extract and validate YAML frontmatter + markdown body."""
-    if not text.startswith("---\n"):
+    norm = text.replace("\r\n", "\n")
+    if not norm.startswith("---\n"):
         raise ValueError(f"{path}: missing opening YAML frontmatter `---`")
-    end_idx = text.find("\n---\n", 4)
-    if end_idx == -1:
+    end_idx = norm.find("\n---\n", 4)
+    if end_idx != -1:
+        fm_raw = norm[4:end_idx]
+        body = norm[end_idx + 5 :]
+    elif norm.endswith("\n---"):
+        fm_raw = norm[4:-4]
+        body = ""
+    else:
         raise ValueError(f"{path}: missing closing YAML frontmatter `---`")
-    fm_raw = text[4:end_idx]
-    body = text[end_idx + 5 :]
+
+    if _pyyaml is not None:
+        try:
+            pyyaml_loaded = _pyyaml.safe_load(fm_raw)
+        except _pyyaml.YAMLError as exc:
+            raise ValueError(f"{path}: invalid YAML frontmatter: {exc}") from exc
+        if not isinstance(pyyaml_loaded, dict):
+            raise ValueError(f"{path}: PyYAML did not parse frontmatter as mapping")
+        return dict(pyyaml_loaded), body
 
     parsed: dict[str, Any] = {}
     for lineno, line in enumerate(fm_raw.splitlines(), start=2):
@@ -175,18 +203,6 @@ def split_frontmatter(text: str, path: Path) -> tuple[dict[str, Any], str]:
         if not key:
             raise ValueError(f"{path}:{lineno}: empty YAML key")
         parsed[key] = parse_scalar(val)
-
-    if _pyyaml is not None:
-        pyyaml_loaded = _pyyaml.safe_load(fm_raw)
-        if not isinstance(pyyaml_loaded, dict):
-            raise ValueError(f"{path}: PyYAML did not parse frontmatter as mapping")
-        for k, v in parsed.items():
-            if pyyaml_loaded.get(k) != v:
-                raise ValueError(
-                    f"{path}: frontmatter key `{k}` parsed inconsistently under PyYAML "
-                    f"({pyyaml_loaded.get(k)!r} != {v!r})"
-                )
-
     return parsed, body
 
 
@@ -202,6 +218,18 @@ def yaml_double_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _scalar_needs_quoting(s: str) -> bool:
+    if not s or s != s.strip():
+        return True
+    if s.lower() in YAML_BOOL_OR_NULL:
+        return True
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", s):
+        return True
+    if any(c in s for c in (":", '"', "'", "#", "[", "]", "{", "}", "*", "&", "!", "|", ">", "%", "@", "`", ",")):
+        return True
+    return False
+
+
 def render_frontmatter(fields: list[tuple[str, Any]]) -> str:
     """Serialize ordered frontmatter fields deterministically."""
     lines = ["---"]
@@ -209,11 +237,14 @@ def render_frontmatter(fields: list[tuple[str, Any]]) -> str:
         if isinstance(val, bool):
             lines.append(f"{key}: {'true' if val else 'false'}")
         elif isinstance(val, list):
-            rendered = ", ".join(str(x) for x in val)
-            lines.append(f"{key}: [{rendered}]")
+            rendered_items = [
+                yaml_double_quote(str(x)) if _scalar_needs_quoting(str(x)) else str(x)
+                for x in val
+            ]
+            lines.append(f"{key}: [{', '.join(rendered_items)}]")
         else:
             s = str(val)
-            if key in {"description", "argument-hint"} or any(c in s for c in (":", '"', "'", "#")):
+            if key in {"description", "argument-hint"} or _scalar_needs_quoting(s):
                 lines.append(f"{key}: {yaml_double_quote(s)}")
             else:
                 lines.append(f"{key}: {s}")
@@ -229,17 +260,89 @@ def split_csv_tools(raw: Any) -> list[str]:
     return []
 
 
-def adapt_body_for_antigravity(body: str) -> str:
-    """Adapt Claude-oriented tool names/UI notes cleanly for Antigravity."""
-    adapted = body
+def strip_fenced_code_blocks(text: str) -> str:
+    """Remove fenced code blocks while keeping outside text intact."""
+    out: list[str] = []
+    fence: str | None = None
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if fence is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence = m.group(1)[0]
+                continue
+            out.append(line)
+        else:
+            if stripped.startswith(fence * 3):
+                fence = None
+    return "".join(out)
+
+
+def transform_outside_fenced_code(text: str, transform_fn) -> str:
+    """Apply `transform_fn` strictly to markdown segments outside fenced code blocks."""
+    out: list[str] = []
+    prose_buf: list[str] = []
+    fence: str | None = None
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if fence is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                if prose_buf:
+                    out.append(transform_fn("".join(prose_buf)))
+                    prose_buf = []
+                fence = m.group(1)[0]
+                out.append(line)
+            else:
+                prose_buf.append(line)
+        else:
+            out.append(line)
+            if stripped.startswith(fence * 3):
+                fence = None
+    if prose_buf:
+        out.append(transform_fn("".join(prose_buf)))
+    return "".join(out)
+
+
+def _rewrite_antigravity_prose(prose: str) -> str:
     replacements = (
+        (
+            "(since `appsec-cockpit` `SKILL.md` omits `Edit` and audit subagents disallow edits)",
+            "(since read-only audit skills and subagents disallow target edits)",
+        ),
+        (
+            "(audit subagents disallow edits, and `skills/appsec-cockpit/SKILL.md` omits `Edit` from `allowed-tools` to enforce read-only audit custody)",
+            "(audit skills and subagents disallow target edits to enforce read-only audit custody)",
+        ),
+        (
+            "`skills/appsec-cockpit/SKILL.md` omits `Edit` from `allowed-tools`",
+            "read-only audit skills and subagents disallow target edits",
+        ),
+        ("skills, agents, and commands", "skills and agents"),
         ("(`Edit` / `Write`)", "(`edit_file` / `write_file`)"),
-        ("(`Edit` / `edit_file`", "(`edit_file` / `write_file`"),
+        ("(`Edit` / `edit_file` / `write_file`)", "(`edit_file` / `write_file`)"),
+        ("(`Edit` / `edit_file`)", "(`edit_file` / `write_file`)"),
+        ("(`Edit` / `edit_file` ", "(`edit_file` / `write_file` "),
         ("`Grep` / `rg`", "`rg` via `run_command`"),
+        ("`Edit`", "`edit_file`"),
+        ("`MultiEdit`", "`edit_file`"),
+        ("`NotebookEdit`", "`edit_file`"),
+        ("`Write`", "`write_file`"),
+        ("`Read`", "`read_file`"),
+        ("`Glob`", "`find_by_name`"),
+        ("`Grep`", "`rg` via `run_command`"),
+        ("`Bash`", "`run_command`"),
+        ("`allowed-tools`", "tool restrictions"),
     )
+    adapted = prose
     for old, new in replacements:
         adapted = adapted.replace(old, new)
     return adapted
+
+
+def adapt_body_for_antigravity(body: str) -> str:
+    """Adapt Claude-oriented tool names/UI notes cleanly for Antigravity outside code blocks."""
+    return transform_outside_fenced_code(body, _rewrite_antigravity_prose)
 
 
 def derive_antigravity_skill(fm: dict[str, Any], body: str) -> str:
@@ -256,13 +359,15 @@ def derive_antigravity_skill(fm: dict[str, Any], body: str) -> str:
 def derive_antigravity_agent(name: str, fm: dict[str, Any], body: str) -> str:
     """Derive Antigravity agent markdown from Claude agent definition."""
     disallowed = set(split_csv_tools(fm.get("disallowedTools", "")))
-    tools = ["read_file", "write_file", "run_command", "manage_task"]
+    tools = ["read_file", "write_file", "run_command"]
     if "WebSearch" not in disallowed and "WebFetch" not in disallowed:
         tools.append("search_web")
 
-    adapted = adapt_body_for_antigravity(body)
+    adapted = adapt_body_for_antigravity(body).replace("\r\n", "\n")
     skill_rel = f"../skills/{name}/SKILL.md"
     if skill_rel not in adapted:
+        if "## Instructions\n" not in adapted:
+            raise ValueError(f"Agent `{name}` missing `## Instructions` heading for skill link injection")
         adapted = adapted.replace(
             "## Instructions\n",
             f"## Instructions\n\n0. Load [{name} SKILL.md]({skill_rel}) before executing.\n",
@@ -286,16 +391,25 @@ def validate_forbidden_content(
     rel_path: str,
     errors: list[str],
     patterns: tuple[tuple[str, re.Pattern[str]], ...] = FORBIDDEN_PATTERNS,
+    *,
+    ignore_fenced_code: bool = False,
 ) -> None:
+    target_text = strip_fenced_code_blocks(text) if ignore_fenced_code else text
     for label, pattern in patterns:
-        if pattern.search(text):
+        if pattern.search(target_text):
             errors.append(f"{rel_path}: contains {label}")
+
+
+def _strip_code_spans_and_fences(text: str) -> str:
+    no_fence = strip_fenced_code_blocks(text)
+    return re.sub(r"`[^`\n]+`", "", no_fence)
 
 
 def validate_markdown_links(text: str, file_path: Path, allowed_root: Path, errors: list[str]) -> None:
     """Verify local relative markdown links resolve inside `allowed_root`."""
+    cleaned = _strip_code_spans_and_fences(text)
     link_re = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)")
-    for match in link_re.finditer(text):
+    for match in link_re.finditer(cleaned):
         target = match.group(1)
         if target.startswith(("http://", "https://", "mailto:", "file://")):
             continue
@@ -309,10 +423,18 @@ def validate_markdown_links(text: str, file_path: Path, allowed_root: Path, erro
             errors.append(f"{file_path}: broken relative link `{target}` -> `{resolved}`")
 
 
-def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
-    """Validate canonical `plugins/` files and compute expected `antigravity/` outputs."""
+def _is_ignored_skill_item(rel_parts: tuple[str, ...]) -> bool:
+    if any(part in IGNORED_SKILL_NAMES for part in rel_parts):
+        return True
+    name = rel_parts[-1]
+    return name.endswith(IGNORED_SKILL_SUFFIXES)
+
+
+def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], dict[Path, int], list[str]]:
+    """Validate canonical `plugins/` files and compute expected `antigravity/` outputs & modes."""
     errors: list[str] = []
     expected_outputs: dict[Path, bytes] = {}
+    mode_map: dict[Path, int] = {}
 
     plugins_base = repo_root / "plugins" / "appsec-cockpit"
     agy_base = repo_root / "antigravity" / "appsec-cockpit"
@@ -378,26 +500,33 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
         validate_forbidden_content(raw_skill, str(src_skill_md.relative_to(repo_root)), errors)
         validate_markdown_links(body, src_skill_md, plugins_skills_dir, errors)
 
-        expected_outputs[dst_skill_dir / "SKILL.md"] = derive_antigravity_skill(fm, body).encode(
-            "utf-8"
-        )
+        expected_outputs[dst_skill_dir / "SKILL.md"] = derive_antigravity_skill(fm, body).encode("utf-8")
+        mode_map[dst_skill_dir / "SKILL.md"] = 0o644
 
-        # Sync references/, scripts/, examples/, resources/
-        for subdir in SKILL_SUBDIRS_TO_SYNC:
-            src_sub = src_skill_dir / subdir
-            if not src_sub.is_dir():
+        # Sync all non-ignored files under skill dir (references/, scripts/, examples/, resources/, or extra subdirs).
+        for item in sorted(src_skill_dir.rglob("*")):
+            if item == src_skill_md:
                 continue
-            for item in sorted(src_sub.rglob("*")):
-                if not item.is_file():
-                    continue
-                rel = item.relative_to(src_skill_dir)
-                data = item.read_bytes()
-                if item.suffix == ".md":
-                    txt = data.decode("utf-8")
-                    validate_forbidden_content(txt, str(item.relative_to(repo_root)), errors)
-                    validate_markdown_links(txt, item, plugins_skills_dir, errors)
-                    data = adapt_body_for_antigravity(txt).encode("utf-8")
-                expected_outputs[dst_skill_dir / rel] = data
+            rel = item.relative_to(src_skill_dir)
+            if _is_ignored_skill_item(rel.parts):
+                continue
+            if item.is_symlink():
+                errors.append(f"{item}: symlink inside skill directory is not allowed")
+                continue
+            if not item.is_file():
+                continue
+            data = item.read_bytes()
+            if item.suffix == ".md":
+                txt = data.decode("utf-8")
+                validate_forbidden_content(txt, str(item.relative_to(repo_root)), errors)
+                validate_markdown_links(txt, item, plugins_skills_dir, errors)
+                data = adapt_body_for_antigravity(txt).encode("utf-8")
+            dst_item = dst_skill_dir / rel
+            expected_outputs[dst_item] = data
+            if os.access(item, os.X_OK):
+                mode_map[dst_item] = 0o755
+            else:
+                mode_map[dst_item] = 0o644
 
     # 2. Validate canonical Claude agents & compute derived Antigravity agents.
     found_agents = sorted(p.stem for p in plugins_agents_dir.glob("*.md"))
@@ -440,7 +569,11 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
 
         validate_forbidden_content(raw_agent, str(src_agent.relative_to(repo_root)), errors)
         validate_markdown_links(body, src_agent, plugins_base, errors)
-        expected_outputs[dst_agent] = derive_antigravity_agent(agent_name, fm, body).encode("utf-8")
+        try:
+            expected_outputs[dst_agent] = derive_antigravity_agent(agent_name, fm, body).encode("utf-8")
+            mode_map[dst_agent] = 0o644
+        except ValueError as exc:
+            errors.append(str(exc))
 
     # 3. Validate Claude Code commands/*.md.
     found_commands = sorted(p.stem for p in plugins_commands_dir.glob("*.md"))
@@ -470,6 +603,13 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
             errors.append(
                 f"{cmd_path}: `argument-hint` {hint!r} != skill `argument-hint` {skill_hints[cmd_name]!r}"
             )
+        if "allowed-tools" in fm:
+            cmd_tools = set(split_csv_tools(fm.get("allowed-tools", "")))
+            for forbidden_tool in ("Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch"):
+                if forbidden_tool in cmd_tools:
+                    errors.append(
+                        f"{cmd_path}: `allowed-tools` must not pre-approve `{forbidden_tool}`"
+                    )
         if cmd_name == "ai-mcp-security" and "stdio_allowlist" not in raw_cmd:
             errors.append(f"{cmd_path}: must prompt for `stdio_allowlist` when `--probe-live` is used")
         validate_forbidden_content(raw_cmd, str(cmd_path.relative_to(repo_root)), errors)
@@ -497,16 +637,18 @@ def validate_sources(repo_root: Path) -> tuple[dict[Path, bytes], list[str]]:
                 patterns=DOC_FORBIDDEN_PATTERNS,
             )
 
-    return expected_outputs, errors
+    return expected_outputs, mode_map, errors
 
 
 def validate_sources_shared_files(
-    repo_root: Path, expected_outputs: dict[Path, bytes], errors: list[str]
-) -> dict[Path, int]:
+    repo_root: Path,
+    expected_outputs: dict[Path, bytes],
+    mode_map: dict[Path, int],
+    errors: list[str],
+) -> None:
     """Validate and include shared non-skill files synced 1:1 to antigravity/."""
     plugins_base = repo_root / "plugins" / "appsec-cockpit"
     agy_base = repo_root / "antigravity" / "appsec-cockpit"
-    mode_map: dict[Path, int] = {}
 
     root_license = repo_root / "LICENSE"
     plugin_license = plugins_base / "LICENSE"
@@ -528,7 +670,16 @@ def validate_sources_shared_files(
         expected_outputs[dst] = src.read_bytes()
         mode_map[dst] = mode
 
-    return mode_map
+
+def _collect_managed_existing_files(agy_base: Path) -> set[Path]:
+    existing_files: set[Path] = set()
+    for sub in ("skills", "agents", "scripts", "assets"):
+        root = agy_base / sub
+        if root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file() or p.is_symlink():
+                    existing_files.add(p)
+    return existing_files
 
 
 def validate_antigravity_live_outputs(
@@ -539,27 +690,23 @@ def validate_antigravity_live_outputs(
 ) -> None:
     """Validate derived Antigravity files on disk against schema + parity expectations."""
     agy_base = repo_root / "antigravity" / "appsec-cockpit"
-    existing_files = set()
-    for sub in ("skills", "agents"):
-        root = agy_base / sub
-        if root.is_dir():
-            for p in root.rglob("*"):
-                if p.is_file():
-                    existing_files.add(p)
-
+    existing_files = _collect_managed_existing_files(agy_base)
     expected_set = set(expected_outputs.keys())
-    stale_files = sorted(
-        p for p in (existing_files - expected_set) if p.is_relative_to(agy_base / "skills") or p.is_relative_to(agy_base / "agents")
-    )
+
+    stale_files = sorted(existing_files - expected_set)
     for stale in stale_files:
         errors.append(f"Stale Antigravity file not present in canonical source: {stale.relative_to(repo_root)}")
 
     for path in sorted(expected_set):
         rel = path.relative_to(repo_root)
         expected_bytes = expected_outputs[path]
+        if path.is_symlink():
+            errors.append(f"Derived Antigravity file must not be a symlink: {rel}")
+            continue
         if not path.is_file():
             errors.append(f"Missing derived Antigravity file: {rel}")
             continue
+
         actual_bytes = path.read_bytes()
         if actual_bytes != expected_bytes:
             diff = "".join(
@@ -572,7 +719,6 @@ def validate_antigravity_live_outputs(
                 )
             )
             errors.append(f"Parity drift in {rel}:\n{diff}")
-            continue
 
         req_mode = mode_map.get(path)
         if req_mode is not None and (req_mode & 0o111) and not os.access(path, os.X_OK):
@@ -582,20 +728,32 @@ def validate_antigravity_live_outputs(
             path.is_relative_to(agy_base / "skills") or path.is_relative_to(agy_base / "agents")
         ):
             validate_forbidden_content(
-                actual_bytes.decode("utf-8"),
+                actual_bytes.decode("utf-8", errors="replace"),
                 str(rel),
                 errors,
                 patterns=ANTIGRAVITY_FORBIDDEN_PATTERNS,
+                ignore_fenced_code=True,
+            )
+            validate_markdown_links(
+                actual_bytes.decode("utf-8", errors="replace"),
+                path,
+                agy_base,
+                errors,
             )
 
-        # Extra sanity check on Antigravity agent frontmatter contract.
-        if path.parent.name == "agents":
-            fm, body = split_frontmatter(actual_bytes.decode("utf-8"), path)
+        if path.is_relative_to(agy_base / "agents"):
+            try:
+                fm, body = split_frontmatter(actual_bytes.decode("utf-8"), path)
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
             if fm.get("subagent") is not True or fm.get("mainAgent") is not False:
                 errors.append(f"{rel}: expected subagent=true and mainAgent=false")
             tools = fm.get("tools", [])
             if not isinstance(tools, list) or "write_file" not in tools:
                 errors.append(f"{rel}: Antigravity agent `tools` must include `write_file`")
+            if "manage_task" in tools:
+                errors.append(f"{rel}: Antigravity agent `tools` must omit `manage_task`")
             if path.stem in ONLINE_INTEL_AGENTS and "search_web" not in tools:
                 errors.append(f"{rel}: online-intel agent expected `search_web` in `tools`")
             if path.stem not in ONLINE_INTEL_AGENTS and "search_web" in tools:
@@ -611,25 +769,19 @@ def validate_antigravity_live_outputs(
 def apply_sync(
     repo_root: Path, expected_outputs: dict[Path, bytes], mode_map: dict[Path, int]
 ) -> tuple[int, int]:
-    """Write expected Antigravity files and prune stale files in skills/ and agents/."""
+    """Write expected Antigravity files and prune stale files in managed directories."""
     agy_base = repo_root / "antigravity" / "appsec-cockpit"
     written = 0
     removed = 0
 
-    existing_files = set()
-    for sub in ("skills", "agents"):
-        root = agy_base / sub
-        if root.is_dir():
-            for p in root.rglob("*"):
-                if p.is_file():
-                    existing_files.add(p)
+    existing_files = _collect_managed_existing_files(agy_base)
+    managed_roots = tuple(agy_base / sub for sub in ("skills", "agents", "scripts", "assets"))
 
     for stale in sorted(existing_files - set(expected_outputs.keys())):
         stale.unlink()
         removed += 1
-        # Prune empty parent directories up to `skills/` or `agents/`.
         parent = stale.parent
-        while parent not in (agy_base / "skills", agy_base / "agents", agy_base):
+        while parent not in managed_roots and parent != agy_base:
             try:
                 parent.rmdir()
             except OSError:
@@ -638,6 +790,8 @@ def apply_sync(
 
     for path, content in sorted(expected_outputs.items()):
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            path.unlink()
         changed = not path.is_file() or path.read_bytes() != content
         if changed:
             path.write_bytes(content)
@@ -669,8 +823,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repo_root = args.root.resolve()
 
-    expected_outputs, errors = validate_sources(repo_root)
-    mode_map = validate_sources_shared_files(repo_root, expected_outputs, errors)
+    expected_outputs, mode_map, errors = validate_sources(repo_root)
+    validate_sources_shared_files(repo_root, expected_outputs, mode_map, errors)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
@@ -678,6 +832,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.sync:
         written, removed = apply_sync(repo_root, expected_outputs, mode_map)
+        post_errors: list[str] = []
+        validate_antigravity_live_outputs(repo_root, expected_outputs, mode_map, post_errors)
+        if post_errors:
+            for err in post_errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
         print(
             f"sync-skills: synced {len(expected_outputs)} Antigravity files "
             f"(updated={written}, removed={removed})."

@@ -54,10 +54,24 @@ jobs:
       - name: Resolve and validate release tag
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_PATH: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          SEMVER_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+            if [[ -z "${TAG}" || ! "${TAG}" =~ ${SEMVER_TAG_RE} ]]; then
+              echo "error: invalid workflow_dispatch release tag '${TAG}' (expected vX.Y.Z[-prerelease])" >&2
+              exit 1
+            fi
+            if [[ "${REF_PATH}" != "refs/heads/main" && "${REF_PATH}" != "refs/tags/${TAG}" ]]; then
+              echo "error: workflow_dispatch release must run from refs/heads/main or refs/tags/${TAG} (got ${REF_PATH})" >&2
+              exit 1
+            fi
             if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
               TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
               HEAD_COMMIT="$(git rev-parse HEAD)"
@@ -67,7 +81,11 @@ jobs:
               fi
             fi
           else
-            TAG="${GITHUB_REF_NAME}"
+            TAG="${REF_NAME}"
+            if [[ -z "${TAG}" || ! "${TAG}" =~ ${SEMVER_TAG_RE} ]]; then
+              echo "error: invalid release tag '${TAG}' (expected vX.Y.Z[-prerelease])" >&2
+              exit 1
+            fi
           fi
           CARGO_VER="$(python3 -c 'import pathlib,re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", pathlib.Path("plugins/appsec-cockpit/Cargo.toml").read_text(), re.M).group(1))')"
           if [[ "${TAG}" != "v${CARGO_VER}" ]]; then
@@ -89,7 +107,7 @@ jobs:
         with:
           workspaces: plugins/appsec-cockpit
 
-      - name: Validate manifests, formatting & skill parity (with PyYAML)
+      - name: Validate manifests, formatting, JS UI & skill parity (with PyYAML)
         if: matrix.target == 'linux-x86_64'
         shell: bash
         run: |
@@ -99,54 +117,74 @@ jobs:
           trap 'rm -rf .venv-rel' EXIT
           .venv-rel/bin/pip install --quiet pyyaml
           .venv-rel/bin/python scripts/check-manifests.py
+          python3 plugins/appsec-cockpit/tests/cockpit_js_tests.py --require-browser
 
       - name: Run Clippy and Cargo tests (${{ matrix.rust_target }})
-        if: matrix.can_test == 'true'
         shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          CAN_TEST: ${{ matrix.can_test }}
         run: |
           set -euo pipefail
-          cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked --target "${{ matrix.rust_target }}" -- -D warnings
-          cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked --target "${{ matrix.rust_target }}"
+          cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked --target "${RUST_TARGET}" -- -D warnings
+          if [[ "${CAN_TEST}" == "true" ]]; then
+            cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked --target "${RUST_TARGET}"
+          elif [[ "${RUST_TARGET}" == "x86_64-apple-darwin" ]] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked --target "${RUST_TARGET}"
+          else
+            echo "note: skipping target test execution on ${RUST_TARGET} (cross runner without Rosetta 2); clippy compile passed." >&2
+          fi
 
       - name: Build appsec-cockpit (${{ matrix.rust_target }})
         shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
           cargo build \
             --manifest-path plugins/appsec-cockpit/Cargo.toml \
             --release \
             --locked \
-            --target "${{ matrix.rust_target }}"
+            --target "${RUST_TARGET}"
 
       - name: Package target tarball
         shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
           mkdir -p dist staging
-          BIN_PATH="plugins/appsec-cockpit/target/${{ matrix.rust_target }}/release/appsec-cockpit"
+          BIN_PATH="plugins/appsec-cockpit/target/${RUST_TARGET}/release/appsec-cockpit"
           cp "${BIN_PATH}" staging/appsec-cockpit
           chmod 0755 staging/appsec-cockpit
-          ARCHIVE="dist/appsec-cockpit-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          ARCHIVE="dist/appsec-cockpit-${TAG}-${TARGET}.tar.gz"
           tar -C staging -czf "${ARCHIVE}" appsec-cockpit
           rm -rf staging
 
       - name: Package Antigravity bundle
         shell: bash
         env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          CARGO_VER: ${{ steps.meta.outputs.cargo_ver }}
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
           INFRA_INPUT: ${{ inputs.infra_engine_base_url }}
           INFRA_VAR: ${{ vars.INFRA_ENGINE_BASE_URL }}
+          INFRA_ALLOWED_ORIGINS: ${{ vars.INFRA_ENGINE_ALLOWED_ORIGINS }}
+          INFRA_ATTEST_OWNER: ${{ vars.INFRA_ENGINE_ATTESTATION_OWNER }}
+          INFRA_PINNED_SUMS: ${{ vars.INFRA_ENGINE_PINNED_SHA256SUMS }}
           VERIFY_MKT: ${{ inputs.verify_marketplace_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          CARGO_VER="${{ steps.meta.outputs.cargo_ver }}"
-          TARGET="${{ matrix.target }}"
-          BIN_PATH="plugins/appsec-cockpit/target/${{ matrix.rust_target }}/release/appsec-cockpit"
+          BIN_PATH="plugins/appsec-cockpit/target/${RUST_TARGET}/release/appsec-cockpit"
           INFRA_BASE="${INFRA_INPUT:-${INFRA_VAR}}"
           if [[ -z "${INFRA_BASE}" ]]; then
             # Fallback for v* tag pushes: probe pre-staged release assets for the tag if hosted on GitHub Releases.
             CANDIDATE_BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}"
-            if curl -fsIL --proto '=https' --tlsv1.2 "${CANDIDATE_BASE}/infra-engine-${TAG}-${TARGET}.tar.gz" >/dev/null 2>&1; then
+            if curl -fsIL --proto '=https' --tlsv1.2 -- "${CANDIDATE_BASE}/infra-engine-${TAG}-${TARGET}.tar.gz" >/dev/null 2>&1; then
               INFRA_BASE="${CANDIDATE_BASE}"
             fi
           fi
@@ -154,14 +192,60 @@ jobs:
             echo "error: unable to resolve infra-engine-${TAG}-${TARGET}.tar.gz (set vars.INFRA_ENGINE_BASE_URL, inputs.infra_engine_base_url, or pre-stage on GitHub Release ${TAG})." >&2
             exit 1
           fi
+          while [[ "${INFRA_BASE}" == */ ]]; do
+            INFRA_BASE="${INFRA_BASE%/}"
+          done
+          if [[ "${INFRA_BASE}" != https://* || "${INFRA_BASE}" == *@* || "${INFRA_BASE}" =~ [[:space:]] || "/${INFRA_BASE}/" == */../* ]]; then
+            echo "error: invalid infra_engine_base_url '${INFRA_BASE}' (must be clean HTTPS URL without userinfo, whitespace, or '..')" >&2
+            exit 1
+          fi
+
+          # Enforce HTTPS origin allowlist before downloading or executing infra-engine.
+          ALLOWED_PREFIXES=("${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY_OWNER}/")
+          if [[ -n "${INFRA_ALLOWED_ORIGINS}" ]]; then
+            IFS=',' read -r -a EXTRA_ORIGINS <<< "${INFRA_ALLOWED_ORIGINS}"
+            for orig in "${EXTRA_ORIGINS[@]}"; do
+              orig="${orig#"${orig%%[![:space:]]*}"}"
+              orig="${orig%"${orig##*[![:space:]]}"}"
+              while [[ "${orig}" == */ ]]; do
+                orig="${orig%/}"
+              done
+              if [[ -n "${orig}" && "${orig}" == https://* ]]; then
+                ALLOWED_PREFIXES+=("${orig}/")
+              fi
+            done
+          fi
+          if [[ -z "${INFRA_INPUT}" && -n "${INFRA_VAR}" ]]; then
+            var_norm="${INFRA_VAR}"
+            while [[ "${var_norm}" == */ ]]; do
+              var_norm="${var_norm%/}"
+            done
+            if [[ "${var_norm}" == https://* ]]; then
+              ALLOWED_PREFIXES+=("${var_norm}/")
+            fi
+          fi
+          ORIGIN_OK=0
+          INFRA_BASE_LC="$(printf '%s/' "${INFRA_BASE}" | tr '[:upper:]' '[:lower:]')"
+          for prefix in "${ALLOWED_PREFIXES[@]}"; do
+            prefix_lc="$(printf '%s' "${prefix}" | tr '[:upper:]' '[:lower:]')"
+            if [[ "${INFRA_BASE_LC}" == "${prefix_lc}"* ]]; then
+              ORIGIN_OK=1
+              break
+            fi
+          done
+          if [[ "${ORIGIN_OK}" -ne 1 ]]; then
+            echo "error: INFRA_BASE '${INFRA_BASE}' is outside allowed HTTPS origins (${ALLOWED_PREFIXES[*]})" >&2
+            exit 1
+          fi
+
           mkdir -p dist/engine
           ENGINE_TAR="dist/engine/infra-engine-${TAG}-${TARGET}.tar.gz"
           SUMS_FILE="dist/engine/SHA256SUMS.txt"
-          curl -fsSL --proto '=https' --tlsv1.2 -o "${SUMS_FILE}" "${INFRA_BASE}/SHA256SUMS.txt"
-          curl -fsSL --proto '=https' --tlsv1.2 -o "${ENGINE_TAR}" "${INFRA_BASE}/infra-engine-${TAG}-${TARGET}.tar.gz"
-          EXPECTED_ENGINE_SHA="$(tr -d '\r' < "${SUMS_FILE}" | awk -v f="infra-engine-${TAG}-${TARGET}.tar.gz" '$2 == f || $2 == "*"f {print tolower($1)}')"
-          if [[ -z "${EXPECTED_ENGINE_SHA}" ]]; then
-            echo "error: SHA256SUMS.txt missing infra-engine-${TAG}-${TARGET}.tar.gz" >&2
+          curl -fsSL --proto '=https' --tlsv1.2 -o "${SUMS_FILE}" -- "${INFRA_BASE}/SHA256SUMS.txt"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "${ENGINE_TAR}" -- "${INFRA_BASE}/infra-engine-${TAG}-${TARGET}.tar.gz"
+          EXPECTED_ENGINE_SHA="$(tr -d '\r' < "${SUMS_FILE}" | awk -v f="infra-engine-${TAG}-${TARGET}.tar.gz" '$1 ~ /^[0-9a-fA-F]{64}$/ && ($2 == f || $2 == "*"f) {print tolower($1); exit}')"
+          if [[ ! "${EXPECTED_ENGINE_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "error: SHA256SUMS.txt missing valid 64-hex entry for infra-engine-${TAG}-${TARGET}.tar.gz" >&2
             exit 1
           fi
           ACTUAL_ENGINE_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${ENGINE_TAR}")"
@@ -169,6 +253,77 @@ jobs:
             echo "error: infra-engine checksum mismatch (${ACTUAL_ENGINE_SHA} != ${EXPECTED_ENGINE_SHA})" >&2
             exit 1
           fi
+
+          # Require cryptographic/pinned authenticity (repo-pinned digest or GitHub build provenance attestation)
+          # rather than relying solely on same-origin SHA256SUMS.txt TOFU before extracting/executing infra-engine.
+          PINNED_SHA="$(python3 - "${TARGET}" "${CARGO_VER}" "${INFRA_PINNED_SUMS}" <<'PY'
+          import pathlib, re, sys
+          target, ver, extra_sums = sys.argv[1], sys.argv[2], sys.argv[3]
+          tar_name = f"infra-engine-v{ver}-{target}.tar.gz"
+          for line in extra_sums.splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]) and parts[-1].lstrip("*") == tar_name:
+                  print(parts[0].lower())
+                  sys.exit(0)
+          locator = pathlib.Path("plugins/appsec-cockpit/src/engine/locator.rs").read_text(encoding="utf-8")
+          os_part, arch_part = target.split("-", 1)
+          norm_os = "macos" if os_part == "darwin" else os_part
+          norm_arch = "aarch64" if arch_part == "arm64" else arch_part
+          pat = re.compile(
+              r'ReleaseSpec\s*\{\s*os:\s*"([^"]+)",\s*arch:\s*"([^"]+)",\s*version:\s*"([^"]+)",\s*archive_url:\s*([^,]+),\s*archive_sha256:\s*([^,]+),',
+              re.DOTALL,
+          )
+          m_const = re.search(r'pub\s+const\s+INFRA_ENGINE_SHA256:\s*&str\s*=\s*"([0-9a-fA-F]{64})"', locator)
+          infra_const = m_const.group(1).lower() if m_const else ""
+          for m in pat.finditer(locator):
+              if m.group(1) == norm_os and m.group(2) == norm_arch and m.group(3) == ver:
+                  sha_expr = m.group(5).strip()
+                  if sha_expr == "Some(INFRA_ENGINE_SHA256)" and infra_const:
+                      print(infra_const)
+                      sys.exit(0)
+                  lit = re.fullmatch(r'Some\("([0-9a-fA-F]{64})"\)', sha_expr)
+                  if lit:
+                      print(lit.group(1).lower())
+                      sys.exit(0)
+          PY
+          )"
+          AUTHENTICATED=0
+          if [[ -n "${PINNED_SHA}" ]]; then
+            if [[ "${ACTUAL_ENGINE_SHA}" != "${PINNED_SHA}" ]]; then
+              echo "error: infra-engine tarball digest (${ACTUAL_ENGINE_SHA}) mismatches repo-pinned digest (${PINNED_SHA})" >&2
+              exit 1
+            fi
+            AUTHENTICATED=1
+            echo "Verified infra-engine-${TAG}-${TARGET}.tar.gz against pinned SHA-256."
+          fi
+
+          ATTEST_OWNER="${INFRA_ATTEST_OWNER:-${GITHUB_REPOSITORY_OWNER}}"
+          if command -v gh >/dev/null 2>&1; then
+            if gh attestation verify "${ENGINE_TAR}" --owner "${ATTEST_OWNER}" >/dev/null 2>&1; then
+              AUTHENTICATED=1
+              echo "Verified GitHub build provenance attestation for infra-engine-${TAG}-${TARGET}.tar.gz (owner=${ATTEST_OWNER})."
+            elif gh attestation verify "${SUMS_FILE}" --owner "${ATTEST_OWNER}" >/dev/null 2>&1; then
+              AUTHENTICATED=1
+              echo "Verified GitHub build provenance attestation for SHA256SUMS.txt (owner=${ATTEST_OWNER})."
+            fi
+          fi
+          if [[ "${AUTHENTICATED}" -ne 1 ]]; then
+            echo "error: refusing unauthenticated infra-engine-${TAG}-${TARGET}.tar.gz (neither repo-pinned digest nor valid GitHub attestation under owner '${ATTEST_OWNER}' verified)." >&2
+            exit 1
+          fi
+
+          # Inspect archive members before extraction to prevent traversal/link smuggling.
+          python3 - "${ENGINE_TAR}" <<'PY'
+          import pathlib, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as tf:
+              for m in tf.getmembers():
+                  norm = m.name.replace("\\", "/")
+                  if norm.startswith("/") or ".." in pathlib.PurePosixPath(norm).parts:
+                      raise SystemExit(f"Unsafe archive path: {m.name!r}")
+                  if m.issym() or m.islnk():
+                      raise SystemExit(f"Refusing link inside archive: {m.name!r}")
+          PY
+
           tar -xzf "${ENGINE_TAR}" -C dist/engine
           ENGINE_BIN="$(find dist/engine -type f -name infra-engine | head -n 1)"
           if [[ -z "${ENGINE_BIN}" || ! -f "${ENGINE_BIN}" || -L "${ENGINE_BIN}" ]]; then
@@ -176,11 +331,18 @@ jobs:
             exit 1
           fi
           chmod 0755 "${ENGINE_BIN}"
+          COCKPIT_BIN_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${BIN_PATH}")"
+          ENGINE_BIN_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${ENGINE_BIN}")"
+
           BUILD_ARGS=(--no-compat-zip)
           if [[ "${TARGET}" == "linux-x86_64" ]]; then
             BUILD_ARGS=()
             MARKET_VER="$(python3 -c 'import json,pathlib; print(json.loads(pathlib.Path("antigravity/marketplace.json").read_text())["plugins"][0].get("version",""))')"
-            if [[ "${MARKET_VER}" == "${CARGO_VER}" && "${VERIFY_MKT}" == "true" ]]; then
+            if [[ "${VERIFY_MKT}" == "true" ]]; then
+              if [[ "${MARKET_VER}" != "${CARGO_VER}" ]]; then
+                echo "error: verify_marketplace_sha256=true requested, but antigravity/marketplace.json version (${MARKET_VER}) != Cargo.toml version (${CARGO_VER})" >&2
+                exit 1
+              fi
               BUILD_ARGS+=(--verify-marketplace-sha256)
             fi
           fi
@@ -188,9 +350,14 @@ jobs:
             --dist-dir ./dist \
             --target "${TARGET}" \
             --appsec-cockpit-bin "${BIN_PATH}" \
+            --appsec-cockpit-sha256 "${COCKPIT_BIN_SHA}" \
             --infra-engine-bin "${ENGINE_BIN}" \
+            --infra-engine-sha256 "${ENGINE_BIN_SHA}" \
             --no-build \
             ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
+
+          # Preserve verified infra-engine tarball checksum entry for release SHA256SUMS.txt merging.
+          printf '%s  infra-engine-%s-%s.tar.gz\n' "${ACTUAL_ENGINE_SHA}" "${TAG}" "${TARGET}" > "dist/infra-engine-${TAG}-${TARGET}.sha256"
           rm -rf dist/engine
 
       - name: Upload build artifact
@@ -200,6 +367,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/infra-engine-*.sha256
           if-no-files-found: error
 
   release:
@@ -215,15 +383,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_PATH: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          SEMVER_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+            if [[ -z "${TAG}" || ! "${TAG}" =~ ${SEMVER_TAG_RE} ]]; then
+              echo "error: invalid workflow_dispatch release tag '${TAG}' (expected vX.Y.Z[-prerelease])" >&2
+              exit 1
+            fi
+            if [[ "${REF_PATH}" != "refs/heads/main" && "${REF_PATH}" != "refs/tags/${TAG}" ]]; then
+              echo "error: workflow_dispatch release must run from refs/heads/main or refs/tags/${TAG} (got ${REF_PATH})" >&2
+              exit 1
+            fi
           else
-            TAG="${GITHUB_REF_NAME}"
+            TAG="${REF_NAME}"
+            if [[ -z "${TAG}" || ! "${TAG}" =~ ${SEMVER_TAG_RE} ]]; then
+              echo "error: invalid release tag '${TAG}' (expected vX.Y.Z[-prerelease])" >&2
+              exit 1
+            fi
+          fi
+          CARGO_VER="$(python3 -c 'import pathlib,re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", pathlib.Path("plugins/appsec-cockpit/Cargo.toml").read_text(), re.M).group(1))')"
+          if [[ "${TAG}" != "v${CARGO_VER}" ]]; then
+            echo "error: release tag '${TAG}' does not match Cargo.toml version 'v${CARGO_VER}'" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
@@ -233,27 +424,59 @@ jobs:
           path: dist-artifacts
           merge-multiple: true
 
-      - name: Verify expected artifacts & generate SHA256SUMS.txt
+      - name: Verify expected artifacts & merge SHA256SUMS.txt
         shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
           for target in linux-x86_64 linux-aarch64 darwin-arm64 darwin-x86_64; do
             test -f "dist-artifacts/appsec-cockpit-${TAG}-${target}.tar.gz"
             test -f "dist-artifacts/appsec-cockpit-antigravity-${target}.zip"
+            test -f "dist-artifacts/infra-engine-${TAG}-${target}.sha256"
           done
           test -f "dist-artifacts/appsec-cockpit-antigravity.zip"
-          python3 - <<'PY'
-          import hashlib, pathlib
+
+          EXISTING_SUMS_DIR="$(mktemp -d)"
+          trap 'rm -rf "${EXISTING_SUMS_DIR}"' EXIT
+          if command -v gh >/dev/null 2>&1; then
+            gh release download "${TAG}" --repo "${REPO}" -p "SHA256SUMS.txt" --dir "${EXISTING_SUMS_DIR}" >/dev/null 2>&1 || true
+          fi
+
+          python3 - "${EXISTING_SUMS_DIR}/SHA256SUMS.txt" "${TAG}" <<'PY'
+          import hashlib, pathlib, re, sys
+
+          existing_sums_path = pathlib.Path(sys.argv[1])
+          tag = sys.argv[2]
           root = pathlib.Path("dist-artifacts")
-          files = sorted(
-              p for p in root.iterdir()
-              if p.is_file() and (p.name.endswith(".tar.gz") or p.name.endswith(".zip"))
-          )
-          lines = [
-              f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
-              for p in files
-          ]
+          entries: dict[str, str] = {}
+
+          # Preserve any non-conflicting infra-engine entries from an existing pre-staged SHA256SUMS.txt.
+          if existing_sums_path.is_file():
+              for line in existing_sums_path.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                      fname = parts[-1].lstrip("*")
+                      if fname.startswith(f"infra-engine-{tag}-") and fname.endswith(".tar.gz"):
+                          entries[fname] = parts[0].lower()
+
+          # Override/populate verified infra-engine checksum entries recorded during build jobs.
+          for sha_file in sorted(root.glob("infra-engine-*.sha256")):
+              for line in sha_file.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                      fname = parts[-1].lstrip("*")
+                      entries[fname] = parts[0].lower()
+              sha_file.unlink()
+
+          # Compute checksums for all release artifacts built in this workflow run.
+          for p in sorted(root.iterdir()):
+              if p.is_file() and (p.name.endswith(".tar.gz") or p.name.endswith(".zip")):
+                  entries[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+
+          lines = [f"{digest}  {name}\n" for name, digest in sorted(entries.items())]
           (root / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
           print("".join(lines), end="")
           PY

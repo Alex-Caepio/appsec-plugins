@@ -25,12 +25,12 @@ struct ToolMetaCfg<'a> {
     ui_visibility: Option<&'a [&'a str]>,
 }
 
-fn apply_string_min_length(props: &mut Value) {
+fn apply_string_min_length(tool_name: &str, props: &mut Value) {
     let Some(map) = props.as_object_mut() else {
         return;
     };
     for (key, prop) in map.iter_mut() {
-        if key == "search" {
+        if key == "search" && tool_name == UI_PAGE_TOOL_NAME {
             continue;
         }
         if let Some(obj) = prop.as_object_mut() {
@@ -52,7 +52,7 @@ fn apply_string_min_length(props: &mut Value) {
 }
 
 fn tool_spec(mut cfg: ToolMetaCfg<'_>) -> Value {
-    apply_string_min_length(&mut cfg.properties);
+    apply_string_min_length(cfg.name, &mut cfg.properties);
     let mut obj = json!({
         "name": cfg.name,
         "title": cfg.title,
@@ -145,13 +145,13 @@ pub fn tools_list() -> Vec<Value> {
                 "summary_only": {"type": "boolean", "description": "Return counts and summary metadata without full findings list."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter findings to severity >= threshold."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum findings to return (1-500)."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into findings."}
+                "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset into findings."}
             }),
             required: vec!["project"],
-            read_only: true,
+            read_only: false,
             destructive: false,
-            idempotent: true,
-            open_world: false,
+            idempotent: false,
+            open_world: true,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
             ui_visibility: None,
@@ -167,7 +167,7 @@ pub fn tools_list() -> Vec<Value> {
                 "summary_only": {"type": "boolean", "description": "Return summary metadata without full check rows."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter checks to severity >= threshold when severity is present."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum check rows to return (1-500)."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into check rows."}
+                "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset into check rows."}
             }),
             required: vec!["project"],
             read_only: true,
@@ -194,7 +194,7 @@ pub fn tools_list() -> Vec<Value> {
                 "summary_only": {"type": "boolean", "description": "Return summary metadata without full probe rows."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter probes to severity >= threshold when severity is present."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum probe rows to return (1-500)."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into probe rows."}
+                "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset into probe rows."}
             }),
             required: vec!["project"],
             read_only: false,
@@ -219,7 +219,7 @@ pub fn tools_list() -> Vec<Value> {
                 "summary_only": {"type": "boolean", "description": "Return summary readiness counts without full control rows."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Optional severity filter when control findings are embedded."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum control rows to return (1-500)."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into control rows."}
+                "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset into control rows."}
             }),
             required: vec!["project"],
             read_only: true,
@@ -318,7 +318,7 @@ pub fn tools_list() -> Vec<Value> {
                 "deny_license": {"type": "array", "items": {"type": "string"}, "description": "Denied SPDX license expressions."},
                 "fail_on_sla_breach": {"type": "boolean", "description": "Fail gate when any open finding breached its SLA."},
                 "fail_on": {"type": "string", "enum": ["critical", "high", "medium", "low"], "description": "Fail when open findings meet/exceed severity."},
-                "max_open": {"type": "integer", "minimum": 0, "description": "Fail when open findings exceed count."},
+                "max_open": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Fail when open findings exceed count."},
                 "presets": {"type": "array", "items": {"type": "string"}, "description": "Optional scanner presets."},
                 "publish": {"type": "boolean", "description": "Publish gate summary/notifications to configured integrations."},
                 "standard": {"type": "string", "enum": ["asvs_v4", "asvs_v5"], "description": "OWASP ASVS standard version."},
@@ -327,13 +327,13 @@ pub fn tools_list() -> Vec<Value> {
                 "summary_only": {"type": "boolean", "description": "Return gate verdict and counts without full findings list."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter findings to severity >= threshold."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum findings to return (1-500)."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into findings."}
+                "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset into findings."}
             }),
             required: vec!["project"],
-            read_only: true,
+            read_only: false,
             destructive: false,
-            idempotent: true,
-            open_world: false,
+            idempotent: false,
+            open_world: true,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: false,
             ui_visibility: None,
@@ -358,12 +358,12 @@ pub fn tools_list() -> Vec<Value> {
                 "summary_only": {"type": "boolean", "description": "Return aggregate summary without per-project rows."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Optional minimum severity filter when findings are embedded."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum projects to return (1-500)."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into projects."}
+                "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset into projects."}
             }),
             required: vec![],
-            read_only: true,
+            read_only: false,
             destructive: false,
-            idempotent: true,
+            idempotent: false,
             open_world: false,
             ui_uri: Some(UI_RESOURCE_URI),
             ui_entrypoints: true,
@@ -377,7 +377,7 @@ pub fn tools_list() -> Vec<Value> {
                 "state_dir": {"type": "string", "description": "Optional external state directory."},
                 "project": {"type": "string", "description": "Optional target project path for per-project state."},
                 "preset": {"type": "string", "enum": ["canonical", "offline"], "description": "Feed preset (canonical or offline)."},
-                "feeds": {"type": "array", "items": {"type": "string"}, "description": "Feed list (cisa_kev, first_epss, osv_dev)."},
+                "feeds": {"type": "array", "items": {"type": "string", "enum": ["cisa_kev", "first_epss", "osv_dev", "kev", "epss", "osv"]}, "description": "Feed list (cisa_kev, first_epss, osv_dev)."},
                 "feed": {"type": "string", "enum": ["cisa_kev", "first_epss", "osv_dev", "kev", "epss", "osv"], "description": "Single feed kind (cisa_kev, first_epss, osv_dev, kev, epss, or osv)."},
                 "url": {"type": "string", "description": "Explicit HTTPS feed URL."},
                 "bundle": {"type": "string", "description": "Optional offline JSON/CSV bundle file path."},
@@ -406,7 +406,7 @@ pub fn tools_list() -> Vec<Value> {
                 "fail_on_sla_breach": {"type": "boolean", "description": "Optional SLA breach failure flag for generated CI Gate command (default: true)."},
                 "fail_on_epss": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Optional EPSS threshold (0.0-1.0) for generated CI Gate command."},
                 "deny_license": {"type": "array", "items": {"type": "string"}, "description": "Optional denied SPDX license expressions for generated CI Gate command."},
-                "max_open": {"type": "integer", "minimum": 0, "description": "Optional maximum open findings count for generated CI Gate command."}
+                "max_open": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Optional maximum open findings count for generated CI Gate command."}
             }),
             required: vec!["platform"],
             read_only: false,
@@ -473,7 +473,7 @@ pub fn tools_list() -> Vec<Value> {
                 "status": {"type": "string", "enum": ["all", "satisfied", "partial", "gap", "not_tested", "fail", "warn", "pass", "info", "vulnerable", "blocked"], "description": "Control/check status filter when kind=crosswalk, domain_audit, or redteam."},
                 "sort": {"type": "string", "enum": ["default", "none", "severity", "rule", "file", "risk", "location", "key", "git", "severity_desc", "severity_asc", "risk_desc", "risk_asc", "rule_asc", "rule_desc", "file_asc", "file_desc", "location_asc", "location_desc", "key_asc", "key_desc", "git_asc", "git_desc", "open_desc", "asvs_asc", "name_asc", "sla_desc", "kev_desc"], "description": "Optional sort field (optionally suffixed with _asc or _desc) applied before slicing."},
                 "sort_dir": {"type": "string", "enum": ["asc", "desc"], "description": "Optional sort direction when `sort` omits `_asc`/`_desc`."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset (default: 0)."},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset (default: 0)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Page size (default: 50, max: 200)."}
             }),
             required: vec![],
@@ -509,9 +509,65 @@ pub fn tools_list() -> Vec<Value> {
             properties: json!({
                 "project": {"type": "string", "description": "Optional target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
-                "savedPresets": {"type": "array", "description": "Saved triage filter presets."},
-                "gatePolicy": {"type": "object", "description": "Saved Gate Policy builder configuration."},
-                "uiPrefs": {"type": "object", "description": "Saved UI preferences (view options, drawer width, etc.)."}
+                "savedPresets": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "description": "Saved triage filter presets.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1},
+                            "name": {"type": "string", "minLength": 1},
+                            "builtin": {"type": "boolean"},
+                            "projectScoped": {"type": "boolean"},
+                            "project": {"type": "string"},
+                            "severity": {"type": "string"},
+                            "triage": {"type": "string"},
+                            "triageFlags": {
+                                "type": "object",
+                                "properties": {
+                                    "kev": {"type": "boolean"},
+                                    "sla_breached": {"type": "boolean"},
+                                    "regressed": {"type": "boolean"},
+                                    "vex": {"type": "string"}
+                                },
+                                "additionalProperties": true
+                            },
+                            "search": {"type": "string"}
+                        },
+                        "required": ["id", "name"],
+                        "additionalProperties": true
+                    }
+                },
+                "gatePolicy": {
+                    "type": "object",
+                    "description": "Saved Gate Policy builder configuration.",
+                    "properties": {
+                        "fail_on": {"type": "string", "enum": ["", "critical", "high", "medium", "low"]},
+                        "fail_on_kev": {"type": "boolean"},
+                        "fail_on_epss": {"description": "Optional EPSS threshold string or number."},
+                        "fail_on_sla_breach": {"type": "boolean"},
+                        "deny_license": {"description": "Denied SPDX license string or array."},
+                        "max_open": {"description": "Optional maximum open findings string or integer."},
+                        "baseline": {"type": "string"},
+                        "new_only": {"type": "boolean"},
+                        "base": {"type": "string"},
+                        "target": {"type": "string"},
+                        "vex": {"type": "string"},
+                        "ignore_vex_not_affected": {"type": "boolean"}
+                    },
+                    "additionalProperties": false
+                },
+                "uiPrefs": {
+                    "type": "object",
+                    "description": "Saved UI preferences (view options, drawer width, etc.).",
+                    "properties": {
+                        "drawerWidth": {"type": "integer", "minimum": 200, "maximum": 1600},
+                        "diffMode": {"type": "string", "enum": ["unified", "split"]},
+                        "wrapLines": {"type": "boolean"}
+                    },
+                    "additionalProperties": true
+                }
             }),
             required: vec![],
             read_only: false,
@@ -543,6 +599,12 @@ pub fn tools_list() -> Vec<Value> {
     ]
 }
 
+fn json_int_bound(v: &Value) -> Option<i128> {
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
+}
+
 fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(), String> {
     if val.is_null() {
         return Err(format!("Argument `{key}` must not be null."));
@@ -554,8 +616,26 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
                 .as_str()
                 .ok_or_else(|| format!("Argument `{key}` must be a string."))?;
             let min_len = prop.get("minLength").and_then(Value::as_u64).unwrap_or(0);
-            if (min_len > 0 || prop.get("enum").is_some()) && s.trim().is_empty() {
+            let allows_empty_enum = prop
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("")));
+            if (min_len > 0 || (prop.get("enum").is_some() && !allows_empty_enum))
+                && s.trim().is_empty()
+            {
                 return Err(format!("Argument `{key}` must be a non-empty string."));
+            }
+            if min_len > 1 && s.chars().count() < min_len as usize {
+                return Err(format!(
+                    "Argument `{key}` must be at least {min_len} characters."
+                ));
+            }
+            if let Some(max_len) = prop.get("maxLength").and_then(Value::as_u64)
+                && s.chars().count() > max_len as usize
+            {
+                return Err(format!(
+                    "Argument `{key}` must be at most {max_len} characters."
+                ));
             }
             if s.contains('\0') || s.contains('\n') || s.contains('\r') {
                 return Err(format!(
@@ -569,19 +649,16 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
             }
         }
         Some("integer") => {
-            let int_val = val
-                .as_i64()
-                .map(i128::from)
-                .or_else(|| val.as_u64().map(i128::from))
+            let int_val = json_int_bound(val)
                 .filter(|_| !val.is_f64())
                 .ok_or_else(|| format!("Argument `{key}` must be an integer."))?;
-            if let Some(min) = prop.get("minimum").and_then(Value::as_i64)
-                && int_val < i128::from(min)
+            if let Some(min) = prop.get("minimum").and_then(json_int_bound)
+                && int_val < min
             {
                 return Err(format!("Argument `{key}` must be >= {min}."));
             }
-            if let Some(max) = prop.get("maximum").and_then(Value::as_i64)
-                && int_val > i128::from(max)
+            if let Some(max) = prop.get("maximum").and_then(json_int_bound)
+                && int_val > max
             {
                 return Err(format!("Argument `{key}` must be <= {max}."));
             }
@@ -606,6 +683,20 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
             let arr = val
                 .as_array()
                 .ok_or_else(|| format!("Argument `{key}` must be an array."))?;
+            if let Some(min_items) = prop.get("minItems").and_then(Value::as_u64)
+                && (arr.len() as u64) < min_items
+            {
+                return Err(format!(
+                    "Argument `{key}` must contain at least {min_items} item(s)."
+                ));
+            }
+            if let Some(max_items) = prop.get("maxItems").and_then(Value::as_u64)
+                && (arr.len() as u64) > max_items
+            {
+                return Err(format!(
+                    "Argument `{key}` must contain at most {max_items} item(s)."
+                ));
+            }
             if let Some(items_schema) = prop.get("items") {
                 for (idx, item) in arr.iter().enumerate() {
                     let item_key = format!("{key}[{idx}]");
@@ -613,10 +704,51 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
                 }
             }
         }
-        Some("object") if !val.is_object() => {
-            return Err(format!("Argument `{key}` must be a JSON object."));
+        Some("object") => {
+            let map = val
+                .as_object()
+                .ok_or_else(|| format!("Argument `{key}` must be a JSON object."))?;
+            if let Some(sub_props) = prop.get("properties").and_then(Value::as_object) {
+                let disallow_extra =
+                    prop.get("additionalProperties").and_then(Value::as_bool) == Some(false);
+                for (sub_k, sub_v) in map {
+                    if let Some(sub_schema) = sub_props.get(sub_k) {
+                        let sub_key = format!("{key}.{sub_k}");
+                        validate_value_against_prop(&sub_key, sub_v, sub_schema)?;
+                    } else if disallow_extra {
+                        return Err(format!("Unknown property `{key}.{sub_k}`."));
+                    }
+                }
+            }
+            if let Some(req) = prop.get("required").and_then(Value::as_array) {
+                for item in req {
+                    if let Some(req_key) = item.as_str() {
+                        match map.get(req_key) {
+                            None => {
+                                return Err(format!(
+                                    "Missing required property `{key}.{req_key}`."
+                                ));
+                            }
+                            Some(v) if v.is_null() => {
+                                return Err(format!(
+                                    "Required property `{key}.{req_key}` must not be null."
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
-        _ => {}
+        _ => {
+            if let Some(s) = val.as_str()
+                && (s.contains('\0') || s.contains('\n') || s.contains('\r'))
+            {
+                return Err(format!(
+                    "Argument `{key}` contains invalid control characters."
+                ));
+            }
+        }
     }
 
     if let Some(allowed) = prop.get("enum").and_then(Value::as_array)
@@ -664,6 +796,72 @@ pub fn validate_args(spec: &Value, input: &Value) -> Result<(), String> {
             }
         }
     }
+
+    match spec["name"].as_str() {
+        Some("appsec_redteam") => {
+            let probe_live = obj.get("probe_live").and_then(Value::as_bool) == Some(true);
+            let no_sandbox = obj.get("no_sandbox").and_then(Value::as_bool) == Some(true);
+            if probe_live && no_sandbox {
+                return Err(
+                    "Cannot combine `probe_live: true` with `no_sandbox: true`.".to_string()
+                );
+            }
+            if let Some(allow_val) = obj.get("stdio_allowlist") {
+                if !probe_live || no_sandbox {
+                    return Err(
+                        "Argument `stdio_allowlist` requires `probe_live: true` and cannot be used when `probe_live` is false or `no_sandbox` is true."
+                            .to_string(),
+                    );
+                }
+                let arr = allow_val
+                    .as_array()
+                    .ok_or_else(|| "Argument `stdio_allowlist` must be an array.".to_string())?;
+                if arr.is_empty() {
+                    return Err(
+                        "Argument `stdio_allowlist` must be non-empty when `probe_live: true`."
+                            .to_string(),
+                    );
+                }
+                for item in arr {
+                    let s = item.as_str().map(str::trim).unwrap_or("");
+                    if s.is_empty() || s.contains('*') || s.contains(',') {
+                        return Err(
+                            "Argument `stdio_allowlist` entries must be explicit server names without `*` or `,`."
+                                .to_string(),
+                        );
+                    }
+                    reject_flag_injection("stdio_allowlist", s)?;
+                }
+            } else if probe_live {
+                return Err(
+                    "Argument `stdio_allowlist` is required when `probe_live: true`.".to_string(),
+                );
+            }
+        }
+        Some("appsec_verify_fix") => {
+            let has_fid = obj
+                .get("finding_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_rule = obj
+                .get("rule_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_file = obj
+                .get("file")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_rule != has_file {
+                return Err("Both `rule_id` and `file` are required together.".to_string());
+            }
+            if !has_fid && !(has_rule && has_file) {
+                return Err(
+                    "Provide `rule_id` and `file`, or `finding_id` to look them up.".to_string(),
+                );
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -698,6 +896,24 @@ mod tests {
 
         assert_eq!(find("appsec_redteam")["annotations"]["readOnlyHint"], false);
         assert_eq!(find("appsec_redteam")["annotations"]["openWorldHint"], true);
+        assert_eq!(find("appsec_scan")["annotations"]["readOnlyHint"], false);
+        assert_eq!(find("appsec_scan")["annotations"]["idempotentHint"], false);
+        assert_eq!(find("appsec_scan")["annotations"]["openWorldHint"], true);
+        assert_eq!(find("appsec_gate")["annotations"]["readOnlyHint"], false);
+        assert_eq!(find("appsec_gate")["annotations"]["idempotentHint"], false);
+        assert_eq!(find("appsec_gate")["annotations"]["openWorldHint"], true);
+        assert_eq!(
+            find("appsec_portfolio")["annotations"]["readOnlyHint"],
+            false
+        );
+        assert_eq!(
+            find("appsec_portfolio")["annotations"]["idempotentHint"],
+            false
+        );
+        assert_eq!(
+            find("appsec_portfolio")["annotations"]["openWorldHint"],
+            false
+        );
         assert_eq!(find("appsec_sarif")["annotations"]["readOnlyHint"], false);
         assert_eq!(
             find("appsec_sarif")["annotations"]["destructiveHint"],
@@ -1034,5 +1250,71 @@ mod tests {
         assert!(validate_args(ui_set, &json!({ "gatePolicy": "not-an-object" })).is_err());
         assert!(validate_args(ui_hist, &json!({ "limit": 25 })).is_ok());
         assert!(validate_args(ui_hist, &json!({ "limit": 0 })).is_err());
+
+        // Security hardening bounds: feeds enum, portfolio search minLength, offset/max_open max, nested UI state, cross-field rules.
+        assert!(validate_args(sync, &json!({ "feeds": ["cisa_kev", "osv"] })).is_ok());
+        assert!(validate_args(sync, &json!({ "feeds": ["bogus_feed"] })).is_err());
+        assert!(validate_args(port, &json!({ "search": "" })).is_err());
+        assert!(validate_args(port, &json!({ "search": "sql" })).is_ok());
+        assert!(
+            validate_args(
+                scan,
+                &json!({ "project": "/tmp", "offset": 2147483648_u64 })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                gate,
+                &json!({ "project": "/tmp", "max_open": 2147483648_u64 })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ui_set,
+                &json!({
+                    "savedPresets": [{ "id": "p1", "name": "Crit" }],
+                    "gatePolicy": { "fail_on": "high", "fail_on_kev": true, "fail_on_epss": "" },
+                    "uiPrefs": { "drawerWidth": 420, "diffMode": "split", "wrapLines": true }
+                })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(ui_set, &json!({ "savedPresets": [{ "id": "p1" }] })).is_err());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on": "" } })).is_ok());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on": " " } })).is_err());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "unknown_key": 1 } })).is_err());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on": "info" } })).is_err());
+        assert!(validate_args(ui_set, &json!({ "uiPrefs": { "diffMode": "bogus" } })).is_err());
+        assert!(validate_args(rt, &json!({ "project": "/tmp", "probe_live": true })).is_err());
+        assert!(
+            validate_args(
+                rt,
+                &json!({ "project": "/tmp", "probe_live": true, "stdio_allowlist": ["*"] })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                rt,
+                &json!({ "project": "/tmp", "probe_live": false, "stdio_allowlist": ["srv"] })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                rt,
+                &json!({ "project": "/tmp", "probe_live": true, "stdio_allowlist": ["srv-1"] })
+            )
+            .is_ok()
+        );
+        let vf = list
+            .iter()
+            .find(|t| t["name"] == "appsec_verify_fix")
+            .unwrap();
+        assert!(validate_args(vf, &json!({ "project": "/tmp" })).is_err());
+        assert!(validate_args(vf, &json!({ "project": "/tmp", "rule_id": "R1" })).is_err());
+        assert!(validate_args(vf, &json!({ "project": "/tmp", "finding_id": "f1" })).is_ok());
     }
 }

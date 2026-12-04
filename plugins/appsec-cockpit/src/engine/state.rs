@@ -6,9 +6,46 @@ use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+pub(crate) fn current_unix_uid() -> Option<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata("/proc/self").ok().map(|m| m.uid())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        use std::sync::OnceLock;
+        static UID_CACHE: OnceLock<Option<u32>> = OnceLock::new();
+        *UID_CACHE.get_or_init(|| {
+            use std::process::{Command, Stdio};
+            for bin in ["/usr/bin/id", "/bin/id", "id"] {
+                match Command::new(bin)
+                    .arg("-u")
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {
+                        if let Ok(uid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>()
+                        {
+                            return Some(uid);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => break,
+                }
+            }
+            None
+        })
+    }
+}
 
 /// Check whether an OS process with `pid` is currently alive.
 pub fn is_pid_alive(pid: u32) -> bool {
@@ -32,13 +69,21 @@ pub fn is_pid_alive(pid: u32) -> bool {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::process::{Command, Stdio};
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let pid_str = pid.to_string();
+        for bin in ["/bin/kill", "/usr/bin/kill", "kill"] {
+            match Command::new(bin)
+                .args(["-0", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(s) => return s.success(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            }
+        }
+        false
     }
     #[cfg(windows)]
     {
@@ -70,7 +115,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
 #[cfg(unix)]
 pub fn unix_o_nofollow() -> i32 {
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "android"),
         any(
             target_arch = "aarch64",
             target_arch = "arm",
@@ -82,7 +127,7 @@ pub fn unix_o_nofollow() -> i32 {
         0o100_000
     }
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "android"),
         any(
             target_arch = "x86_64",
             target_arch = "x86",
@@ -107,7 +152,7 @@ pub fn unix_o_nofollow() -> i32 {
     }
     #[cfg(not(any(
         all(
-            target_os = "linux",
+            any(target_os = "linux", target_os = "android"),
             any(
                 target_arch = "aarch64",
                 target_arch = "arm",
@@ -142,7 +187,9 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 if !matches!(
                     out.components().next_back(),
-                    None | Some(Component::RootDir) | Some(Component::ParentDir)
+                    None | Some(Component::RootDir)
+                        | Some(Component::ParentDir)
+                        | Some(Component::Prefix(_))
                 ) {
                     out.pop();
                 } else if !out.has_root() {
@@ -319,9 +366,7 @@ pub fn is_plugin_dir_with_env(path: &Path, env: &dyn Env) -> bool {
                 || manifest_is_appsec_cockpit(&canon_root.join(".claude-plugin/plugin.json"))
                 || manifest_is_appsec_cockpit(&canon_root.join(".codex-plugin/plugin.json"))
                 || manifest_is_appsec_cockpit(&canon_root.join("plugin.json"));
-            if root_is_appsec
-                && (canon_target == canon_root || canon_target.starts_with(&canon_root))
-            {
+            if root_is_appsec && paths_equal_or_inside(&canon_target, &canon_root) {
                 return true;
             }
         }
@@ -334,31 +379,72 @@ pub fn is_plugin_dir(path: &Path) -> bool {
     is_plugin_dir_with_env(path, &SystemEnv)
 }
 
-fn paths_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let mut c_comps = candidate.components();
-        let mut p_comps = parent.components();
-        loop {
-            match (p_comps.next(), c_comps.next()) {
-                (None, _) => return true,
-                (Some(_), None) => return false,
-                (Some(pc), Some(cc)) => {
-                    if !pc
-                        .as_os_str()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&cc.as_os_str().to_string_lossy())
-                    {
-                        return false;
-                    }
+#[derive(Debug, PartialEq, Eq)]
+enum NormalizedPrefix {
+    Disk(u8),
+    Unc(String, String),
+    Verbatim(String),
+    DeviceNs(String),
+}
+
+fn normalize_windows_prefix(prefix: Prefix<'_>) -> NormalizedPrefix {
+    match prefix {
+        Prefix::Disk(d) | Prefix::VerbatimDisk(d) => NormalizedPrefix::Disk(d.to_ascii_uppercase()),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => NormalizedPrefix::Unc(
+            server.to_string_lossy().to_lowercase(),
+            share.to_string_lossy().to_lowercase(),
+        ),
+        Prefix::Verbatim(v) => NormalizedPrefix::Verbatim(v.to_string_lossy().to_lowercase()),
+        Prefix::DeviceNS(d) => NormalizedPrefix::DeviceNs(d.to_string_lossy().to_lowercase()),
+    }
+}
+
+fn components_equal(a: Component<'_>, b: Component<'_>, case_insensitive: bool) -> bool {
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            normalize_windows_prefix(pa.kind()) == normalize_windows_prefix(pb.kind())
+        }
+        (Component::RootDir, Component::RootDir)
+        | (Component::CurDir, Component::CurDir)
+        | (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(sa), Component::Normal(sb)) => {
+            if case_insensitive {
+                let a_str = sa.to_string_lossy();
+                let b_str = sb.to_string_lossy();
+                a_str == b_str || a_str.to_lowercase() == b_str.to_lowercase()
+            } else {
+                sa == sb
+            }
+        }
+        _ => false,
+    }
+}
+
+fn paths_equal_or_inside_with_case(
+    candidate: &Path,
+    parent: &Path,
+    case_insensitive: bool,
+) -> bool {
+    if candidate.as_os_str().is_empty() || parent.as_os_str().is_empty() {
+        return false;
+    }
+    let mut c_comps = candidate.components();
+    let mut p_comps = parent.components();
+    loop {
+        match (p_comps.next(), c_comps.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(pc), Some(cc)) => {
+                if !components_equal(cc, pc, case_insensitive) {
+                    return false;
                 }
             }
         }
     }
-    #[cfg(not(windows))]
-    {
-        candidate == parent || candidate.starts_with(parent)
-    }
+}
+
+fn paths_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
+    paths_equal_or_inside_with_case(candidate, parent, cfg!(any(windows, target_os = "macos")))
 }
 
 pub fn inside_dir_with_env(candidate: &Path, parent: &Path, env: &dyn Env) -> bool {
@@ -431,8 +517,8 @@ pub fn validate_project_dir(raw: &str) -> Result<PathBuf, String> {
 }
 
 pub fn home_dir_with_env(env: &dyn Env) -> Option<PathBuf> {
-    env.non_empty("HOME")
-        .or_else(|| env.non_empty("USERPROFILE"))
+    env.non_empty_os("HOME")
+        .or_else(|| env.non_empty_os("USERPROFILE"))
         .map(PathBuf::from)
 }
 
@@ -441,12 +527,9 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 fn temp_user_tag(env: &dyn Env) -> String {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = fs::metadata("/proc/self") {
-            return format!("uid-{}", meta.uid());
-        }
+    #[cfg(unix)]
+    if let Some(uid) = current_unix_uid() {
+        return format!("uid-{uid}");
     }
     let raw = env
         .non_empty("USER")
@@ -475,7 +558,7 @@ fn temp_state_root(env: &dyn Env) -> PathBuf {
 }
 
 fn default_state_candidate_for_hash(hash16: &str, subdir: &str, env: &dyn Env) -> PathBuf {
-    if let Some(xdg_state) = env.non_empty("XDG_STATE_HOME") {
+    if let Some(xdg_state) = env.non_empty_os("XDG_STATE_HOME") {
         PathBuf::from(xdg_state)
             .join("appsec-cockpit")
             .join(subdir)
@@ -516,49 +599,121 @@ fn select_existing_or_new_state_candidate(
     new_candidate
 }
 
+fn path_in_sensitive_secret_dir(path: &Path) -> bool {
+    path.components().any(|comp| {
+        matches!(
+            comp.as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .as_str(),
+            ".ssh" | ".aws" | ".docker" | ".kube" | ".gnupg"
+        )
+    })
+}
+
+fn has_git_component_or_repo_ancestor(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+    {
+        return true;
+    }
+    path.ancestors()
+        .any(|anc| !anc.as_os_str().is_empty() && fs::symlink_metadata(anc.join(".git")).is_ok())
+}
+
+pub(crate) fn verify_safe_existing_private_dir(
+    dir: &Path,
+    label: &str,
+    check_mode_022: bool,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed inspecting {label} `{}`: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlinked {label} `{}`.", dir.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "Refusing non-directory {label} `{}`.",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(my_uid) = current_unix_uid()
+            && meta.uid() != my_uid
+        {
+            return Err(format!(
+                "Refusing {label} `{}` owned by another UID.",
+                dir.display()
+            ));
+        }
+        if check_mode_022 && meta.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "Refusing group/world-writable {label} `{}`.",
+                dir.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = check_mode_022;
+    Ok(())
+}
+
+fn verify_temp_base_hierarchy(path: &Path, base: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(base) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing unsafe shared temp AppSec state base `{}`.",
+                base.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if let Some(my_uid) = current_unix_uid()
+                && meta.uid() != my_uid
+            {
+                return Err(format!(
+                    "Refusing temp AppSec state base `{}` owned by another UID.",
+                    base.display()
+                ));
+            }
+            if meta.permissions().mode() & 0o022 != 0 {
+                return Err(format!(
+                    "Refusing group/world-writable temp AppSec state base `{}`.",
+                    base.display()
+                ));
+            }
+        }
+    }
+    for anc in path.ancestors() {
+        if !anc.as_os_str().is_empty()
+            && paths_equal_or_inside(anc, base)
+            && fs::symlink_metadata(anc).is_ok()
+        {
+            verify_safe_existing_private_dir(anc, "temp AppSec state directory", true)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_external_state_candidate_with_env(
     raw_candidate: &Path,
     projects: &[&Path],
     env: &dyn Env,
 ) -> Result<PathBuf, String> {
+    if raw_candidate.as_os_str().is_empty()
+        || raw_candidate.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err("Invalid empty or NUL state_dir path.".to_string());
+    }
     let abs = if raw_candidate.is_absolute() {
         raw_candidate.to_path_buf()
     } else {
         env.current_dir()?.join(raw_candidate)
     };
-    let temp_base = temp_state_root(env);
-    if paths_equal_or_inside(&abs, &temp_base)
-        && let Ok(meta) = fs::symlink_metadata(&temp_base)
-    {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "Refusing unsafe shared temp AppSec state base `{}`.",
-                temp_base.display()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if let Ok(self_meta) = fs::metadata("/proc/self")
-                    && meta.uid() != self_meta.uid()
-                {
-                    return Err(format!(
-                        "Refusing temp AppSec state base `{}` owned by another UID.",
-                        temp_base.display()
-                    ));
-                }
-            }
-            if meta.permissions().mode() & 0o022 != 0 {
-                return Err(format!(
-                    "Refusing group/world-writable temp AppSec state base `{}`.",
-                    temp_base.display()
-                ));
-            }
-        }
-    }
     if let Ok(meta) = fs::symlink_metadata(&abs) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -574,7 +729,46 @@ fn validate_external_state_candidate_with_env(
         }
     }
     let lex_state = normalize_lexical(&abs);
+    let temp_base = temp_state_root(env);
+    let lex_temp_base = normalize_lexical(&temp_base);
+    if paths_equal_or_inside(&lex_state, &lex_temp_base) {
+        verify_temp_base_hierarchy(&lex_state, &lex_temp_base)?;
+    }
+
     let canon_state = canonical_or_missing_with_env(&abs, env)?;
+    let canon_temp_base =
+        canonical_or_missing_with_env(&temp_base, env).unwrap_or_else(|_| lex_temp_base.clone());
+    if paths_equal_or_inside(&canon_state, &lex_temp_base)
+        || paths_equal_or_inside(&canon_state, &canon_temp_base)
+    {
+        verify_temp_base_hierarchy(&lex_state, &temp_base)?;
+        verify_temp_base_hierarchy(&canon_state, &canon_temp_base)?;
+    }
+
+    if fs::symlink_metadata(&canon_state).is_ok() {
+        verify_safe_existing_private_dir(&canon_state, "AppSec state directory", false)?;
+    }
+
+    if is_plugin_dir_with_env(&lex_state, env) || is_plugin_dir_with_env(&canon_state, env) {
+        return Err(format!(
+            "Refusing state_dir `{}` inside plugin directory.",
+            canon_state.display()
+        ));
+    }
+    if path_in_sensitive_secret_dir(&lex_state) || path_in_sensitive_secret_dir(&canon_state) {
+        return Err(format!(
+            "Refusing state_dir `{}` inside sensitive secret directory.",
+            canon_state.display()
+        ));
+    }
+    if has_git_component_or_repo_ancestor(&lex_state)
+        || has_git_component_or_repo_ancestor(&canon_state)
+    {
+        return Err(format!(
+            "Refusing state_dir `{}` inside git repository; AppSec state must stay strictly outside repositories.",
+            canon_state.display()
+        ));
+    }
 
     for proj in projects {
         let lex_proj = normalize_lexical(proj);
@@ -592,9 +786,17 @@ fn validate_external_state_candidate_with_env(
     Ok(canon_state)
 }
 
-fn create_private_single_dir(dir: &Path, label: &str) -> Result<(), String> {
+/// Validate an external AppSec state candidate path without creating directories on disk.
+pub fn validate_external_state_candidate(
+    raw_candidate: &Path,
+    projects: &[&Path],
+) -> Result<PathBuf, String> {
+    validate_external_state_candidate_with_env(raw_candidate, projects, &SystemEnv)
+}
+
+pub(crate) fn create_private_single_dir(dir: &Path, label: &str) -> Result<(), String> {
     if fs::symlink_metadata(dir).is_ok() {
-        return Ok(());
+        return verify_safe_existing_private_dir(dir, label, true);
     }
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
@@ -612,15 +814,18 @@ fn create_private_single_dir(dir: &Path, label: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            verify_safe_existing_private_dir(dir, label, true)
+        }
         Err(e) => Err(format!("Failed creating {label} `{}`: {e}", dir.display())),
     }
 }
 
-fn create_private_state_dir(validated: &Path, label: &str) -> Result<(), String> {
+pub(crate) fn create_private_state_dir(validated: &Path, label: &str) -> Result<(), String> {
     if fs::symlink_metadata(validated).is_ok() {
-        // Never chmod pre-existing directories (e.g. an existing APPSEC_STATE_DIR not created by us).
-        return Ok(());
+        // Never chmod pre-existing directories (e.g. an existing APPSEC_STATE_DIR not created by us),
+        // while still verifying it is a non-symlink directory owned by the current user.
+        return verify_safe_existing_private_dir(validated, label, false);
     }
     let mut missing = Vec::new();
     let mut cur = validated;
@@ -637,6 +842,26 @@ fn create_private_state_dir(validated: &Path, label: &str) -> Result<(), String>
     Ok(())
 }
 
+fn explicit_state_path(explicit_state_dir: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(explicit) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if explicit.contains('\0') {
+        return Err("Invalid NUL byte in state_dir.".to_string());
+    }
+    Ok(Some(PathBuf::from(explicit)))
+}
+
+fn env_state_path(env: &dyn Env) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = env.non_empty_os("APPSEC_STATE_DIR") else {
+        return Ok(None);
+    };
+    if raw.as_encoded_bytes().contains(&0) {
+        return Err("Invalid NUL byte in APPSEC_STATE_DIR.".to_string());
+    }
+    Ok(Some(PathBuf::from(raw)))
+}
+
 /// Resolve an external AppSec state directory outside `project`, creating it cleanly.
 pub fn resolve_state_dir_with_env(
     project: &Path,
@@ -644,20 +869,16 @@ pub fn resolve_state_dir_with_env(
     env: &dyn Env,
 ) -> Result<PathBuf, String> {
     let canon_project = canonical_or_missing_with_env(project, env)?;
-    let candidate =
-        if let Some(explicit) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            if explicit.contains('\0') {
-                return Err("Invalid NUL byte in state_dir.".to_string());
-            }
-            PathBuf::from(explicit)
-        } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
-            PathBuf::from(env_state)
-        } else {
-            let hash16 = sha256_prefix16(&canon_project.to_string_lossy());
-            let new_cand = default_state_candidate_for_hash(&hash16, "projects", env);
-            let legacy_cand = legacy_state_candidate_for_hash(&hash16, "projects", env);
-            select_existing_or_new_state_candidate(new_cand, legacy_cand)
-        };
+    let candidate = if let Some(explicit) = explicit_state_path(explicit_state_dir)? {
+        explicit
+    } else if let Some(env_state) = env_state_path(env)? {
+        env_state
+    } else {
+        let hash16 = sha256_prefix16(&canon_project.to_string_lossy());
+        let new_cand = default_state_candidate_for_hash(&hash16, "projects", env);
+        let legacy_cand = legacy_state_candidate_for_hash(&hash16, "projects", env);
+        select_existing_or_new_state_candidate(new_cand, legacy_cand)
+    };
 
     let validated = validate_external_state_candidate_with_env(&candidate, &[&canon_project], env)?;
     create_private_state_dir(&validated, "external AppSec state directory")?;
@@ -674,8 +895,8 @@ pub fn resolve_state_dir(
 /// Compute the default external state path for `project` WITHOUT creating directories on disk.
 pub fn peek_existing_state_dir_with_env(project: &Path, env: &dyn Env) -> Option<PathBuf> {
     let canon_project = canonical_or_missing_with_env(project, env).ok()?;
-    let candidate = if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
-        PathBuf::from(env_state)
+    let candidate = if let Some(env_state) = env_state_path(env).ok().flatten() {
+        env_state
     } else {
         let hash16 = sha256_prefix16(&canon_project.to_string_lossy());
         let new_cand = default_state_candidate_for_hash(&hash16, "projects", env);
@@ -684,7 +905,7 @@ pub fn peek_existing_state_dir_with_env(project: &Path, env: &dyn Env) -> Option
     };
     let validated =
         validate_external_state_candidate_with_env(&candidate, &[&canon_project], env).ok()?;
-    if validated.is_dir() {
+    if fs::symlink_metadata(&validated).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
         Some(validated)
     } else {
         None
@@ -693,6 +914,53 @@ pub fn peek_existing_state_dir_with_env(project: &Path, env: &dyn Env) -> Option
 
 pub fn peek_existing_state_dir(project: &Path) -> Option<PathBuf> {
     peek_existing_state_dir_with_env(project, &SystemEnv)
+}
+
+/// Validate an external portfolio state directory across zero or more projects WITHOUT creating
+/// directories on disk.
+pub fn validate_portfolio_state_dir_with_env(
+    projects: &[PathBuf],
+    explicit_state_dir: Option<&str>,
+    env: &dyn Env,
+) -> Result<PathBuf, String> {
+    let mut canons = Vec::with_capacity(projects.len());
+    for p in projects {
+        canons.push(canonical_or_missing_with_env(p, env)?);
+    }
+    let refs: Vec<&Path> = canons.iter().map(PathBuf::as_path).collect();
+    let candidate = if let Some(explicit) = explicit_state_path(explicit_state_dir)? {
+        explicit
+    } else if let Some(env_state) = env_state_path(env)? {
+        env_state
+    } else if canons.len() == 1 {
+        let hash16 = sha256_prefix16(&canons[0].to_string_lossy());
+        let new_cand = default_state_candidate_for_hash(&hash16, "projects", env);
+        let legacy_cand = legacy_state_candidate_for_hash(&hash16, "projects", env);
+        select_existing_or_new_state_candidate(new_cand, legacy_cand)
+    } else {
+        let mut sorted: Vec<String> = canons
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        sorted.sort();
+        let key = if sorted.is_empty() {
+            "portfolio-global".to_string()
+        } else {
+            sorted.join("\n")
+        };
+        let hash16 = sha256_prefix16(&key);
+        let new_cand = default_state_candidate_for_hash(&hash16, "portfolio", env);
+        let legacy_cand = legacy_state_candidate_for_hash(&hash16, "portfolio", env);
+        select_existing_or_new_state_candidate(new_cand, legacy_cand)
+    };
+    validate_external_state_candidate_with_env(&candidate, &refs, env)
+}
+
+pub fn validate_portfolio_state_dir(
+    projects: &[PathBuf],
+    explicit_state_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    validate_portfolio_state_dir_with_env(projects, explicit_state_dir, &SystemEnv)
 }
 
 /// Resolve external state dir for portfolio across zero or more projects.
@@ -704,36 +972,7 @@ pub fn resolve_portfolio_state_dir_with_env(
     if projects.len() == 1 && explicit_state_dir.is_none_or(|s| s.trim().is_empty()) {
         return resolve_state_dir_with_env(&projects[0], None, env);
     }
-    let mut canons = Vec::with_capacity(projects.len());
-    for p in projects {
-        canons.push(canonical_or_missing_with_env(p, env)?);
-    }
-    let refs: Vec<&Path> = canons.iter().map(PathBuf::as_path).collect();
-    let candidate =
-        if let Some(explicit) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            if explicit.contains('\0') {
-                return Err("Invalid NUL byte in state_dir.".to_string());
-            }
-            PathBuf::from(explicit)
-        } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
-            PathBuf::from(env_state)
-        } else {
-            let mut sorted: Vec<String> = canons
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            sorted.sort();
-            let key = if sorted.is_empty() {
-                "portfolio-global".to_string()
-            } else {
-                sorted.join("\n")
-            };
-            let hash16 = sha256_prefix16(&key);
-            let new_cand = default_state_candidate_for_hash(&hash16, "portfolio", env);
-            let legacy_cand = legacy_state_candidate_for_hash(&hash16, "portfolio", env);
-            select_existing_or_new_state_candidate(new_cand, legacy_cand)
-        };
-    let validated = validate_external_state_candidate_with_env(&candidate, &refs, env)?;
+    let validated = validate_portfolio_state_dir_with_env(projects, explicit_state_dir, env)?;
     create_private_state_dir(&validated, "external portfolio state directory")?;
     Ok(validated)
 }
@@ -754,23 +993,19 @@ pub fn resolve_threat_intel_state_dir_with_env(
     if let Some(proj) = project {
         return resolve_state_dir_with_env(proj, explicit_state_dir, env);
     }
-    let candidate =
-        if let Some(explicit) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            if explicit.contains('\0') {
-                return Err("Invalid NUL byte in state_dir.".to_string());
-            }
-            PathBuf::from(explicit)
-        } else if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
-            PathBuf::from(env_state)
-        } else if let Some(xdg_state) = env.non_empty("XDG_STATE_HOME") {
-            PathBuf::from(xdg_state).join("appsec-cockpit/threat-intel")
-        } else if let Some(home) = home_dir_with_env(env) {
-            let new_cand = home.join(".local/state/appsec-cockpit/threat-intel");
-            let legacy_cand = home.join(".local/share/appsec-cockpit/threat-intel");
-            select_existing_or_new_state_candidate(new_cand, Some(legacy_cand))
-        } else {
-            temp_state_root(env).join("threat-intel")
-        };
+    let candidate = if let Some(explicit) = explicit_state_path(explicit_state_dir)? {
+        explicit
+    } else if let Some(env_state) = env_state_path(env)? {
+        env_state
+    } else if let Some(xdg_state) = env.non_empty_os("XDG_STATE_HOME") {
+        PathBuf::from(xdg_state).join("appsec-cockpit/threat-intel")
+    } else if let Some(home) = home_dir_with_env(env) {
+        let new_cand = home.join(".local/state/appsec-cockpit/threat-intel");
+        let legacy_cand = home.join(".local/share/appsec-cockpit/threat-intel");
+        select_existing_or_new_state_candidate(new_cand, Some(legacy_cand))
+    } else {
+        temp_state_root(env).join("threat-intel")
+    };
     let validated = validate_external_state_candidate_with_env(&candidate, &[], env)?;
     create_private_state_dir(&validated, "threat-intel state directory")?;
     Ok(validated)
@@ -802,25 +1037,106 @@ fn reject_symlink_or_non_file(path: &Path) -> Result<(), String> {
 }
 
 pub fn create_private_log_file(path: &Path) -> Result<fs::File, String> {
+    static LOG_ROTATE_MUTEX: Mutex<()> = Mutex::new(());
+    let _guard = LOG_ROTATE_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     reject_symlink_or_non_file(path)?;
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.len() > 256 * 1024
     {
-        let rotated = PathBuf::from(format!("{}.1", path.display()));
+        let mut rotated_os = path.as_os_str().to_os_string();
+        rotated_os.push(".1");
+        let rotated = PathBuf::from(rotated_os);
         reject_symlink_or_non_file(&rotated)?;
-        #[cfg(windows)]
-        if fs::symlink_metadata(&rotated).is_ok() {
-            let _ = fs::remove_file(&rotated);
+
+        let mut lock_os = path.as_os_str().to_os_string();
+        lock_os.push(".rotate.lock");
+        let rotate_lock = PathBuf::from(lock_os);
+        let owner_token = format!(
+            "{}:{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let mut acquired = fs::create_dir(&rotate_lock).is_ok();
+        if !acquired
+            && let Ok(lmeta) = fs::symlink_metadata(&rotate_lock)
+            && !lmeta.file_type().is_symlink()
+            && lmeta
+                .modified()
+                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                .is_ok_and(|age| age > std::time::Duration::from_secs(10))
+        {
+            let mut trash_os = rotate_lock.as_os_str().to_os_string();
+            trash_os.push(format!(".stale.{}", std::process::id()));
+            let trash = PathBuf::from(trash_os);
+            if fs::rename(&rotate_lock, &trash).is_ok() {
+                let _ = fs::remove_dir_all(&trash);
+            }
+            acquired = fs::create_dir(&rotate_lock).is_ok();
         }
-        let _ = fs::rename(path, &rotated);
+
+        if acquired {
+            let owner_ok = fs::write(rotate_lock.join("owner"), format!("{owner_token}\n")).is_ok();
+            let rotate_res = if owner_ok {
+                (|| -> Result<(), String> {
+                    if let Ok(cur_meta) = fs::symlink_metadata(path) {
+                        if cur_meta.file_type().is_symlink() || !cur_meta.is_file() {
+                            return Err(format!(
+                                "Refusing symlinked or non-regular log file `{}`.",
+                                path.display()
+                            ));
+                        }
+                        if cur_meta.len() > 256 * 1024 {
+                            reject_symlink_or_non_file(&rotated)?;
+                            #[cfg(windows)]
+                            if fs::symlink_metadata(&rotated).is_ok() {
+                                fs::remove_file(&rotated).map_err(|e| {
+                                    format!(
+                                        "Failed removing previous rotated log `{}`: {e}",
+                                        rotated.display()
+                                    )
+                                })?;
+                            }
+                            fs::rename(path, &rotated).map_err(|e| {
+                                format!(
+                                    "Failed rotating log file `{}` -> `{}`: {e}",
+                                    path.display(),
+                                    rotated.display()
+                                )
+                            })?;
+                        }
+                    }
+                    Ok(())
+                })()
+            } else {
+                Err(format!(
+                    "Failed recording rotation lock ownership for `{}`.",
+                    path.display()
+                ))
+            };
+            if fs::read_to_string(rotate_lock.join("owner"))
+                .is_ok_and(|raw| raw.trim() == owner_token)
+            {
+                let _ = fs::remove_dir_all(&rotate_lock);
+            }
+            rotate_res?;
+        }
     }
+
+    let pre_meta = fs::symlink_metadata(path).ok();
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).append(true);
+    #[cfg(unix)]
+    let nofollow = unix_o_nofollow();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        let nofollow = unix_o_nofollow();
         if nofollow != 0 {
             opts.custom_flags(nofollow);
         }
@@ -837,6 +1153,22 @@ pub fn create_private_log_file(path: &Path) -> Result<fs::File, String> {
             path.display()
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if nofollow == 0
+            && let Some(pm) = pre_meta
+            && (pm.file_type().is_symlink() || pm.dev() != meta.dev() || pm.ino() != meta.ino())
+        {
+            return Err(format!(
+                "Refusing log file `{}` replaced during open.",
+                path.display()
+            ));
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = pre_meta;
     Ok(file)
 }
 
@@ -1095,9 +1427,9 @@ mod tests {
             "expected per-user temp state base, got {}",
             cand.display()
         );
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         assert_eq!(expected_tag, "alice_example_com");
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         assert!(expected_tag.starts_with("uid-"));
 
         #[cfg(unix)]
@@ -1126,5 +1458,141 @@ mod tests {
         assert!(is_pid_alive(std::process::id()));
         #[cfg(unix)]
         assert_ne!(unix_o_nofollow(), 0);
+    }
+
+    #[test]
+    fn windows_prefix_normalization_and_case_insensitive_boundary_checks() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            normalize_windows_prefix(Prefix::Disk(b'c')),
+            normalize_windows_prefix(Prefix::VerbatimDisk(b'C'))
+        );
+        assert_eq!(
+            normalize_windows_prefix(Prefix::UNC(OsStr::new("Files"), OsStr::new("Share"))),
+            normalize_windows_prefix(Prefix::VerbatimUNC(
+                OsStr::new("files"),
+                OsStr::new("share")
+            ))
+        );
+        assert_ne!(
+            normalize_windows_prefix(Prefix::Disk(b'C')),
+            normalize_windows_prefix(Prefix::Disk(b'D'))
+        );
+
+        let parent = Path::new("/Users/Alice/Repo/Missing");
+        let child = Path::new("/users/alice/repo/missing/state");
+        assert!(!paths_equal_or_inside_with_case(child, parent, false));
+        assert!(paths_equal_or_inside_with_case(child, parent, true));
+        assert!(!paths_equal_or_inside_with_case(
+            Path::new("/users/alice/repo/missing_other/state"),
+            parent,
+            true
+        ));
+    }
+
+    #[test]
+    fn unnormalized_temp_base_and_empty_projects_custody_guards() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("repo");
+        fs::create_dir_all(&proj).unwrap();
+
+        let env = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
+
+        // Unnormalized `..` path resolving inside temp_state_root must still trigger temp_base checks.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = temp_state_root(&env);
+            let created_temp_base = !base.exists();
+            if created_temp_base {
+                fs::create_dir_all(&base).unwrap();
+                fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+                let unnorm = base
+                    .join("..")
+                    .join(base.file_name().unwrap())
+                    .join("projects/x");
+                let res =
+                    validate_external_state_candidate_with_env(&unnorm, &[proj.as_path()], &env);
+                let _ = fs::remove_dir_all(&base);
+                assert!(
+                    res.is_err(),
+                    "unnormalized path inside unsafe temp_base must fail"
+                );
+            }
+        }
+
+        // Empty `projects` slice must still refuse git repo ancestors, plugin dirs, and secret dirs.
+        let git_repo = tmp.path().join("git-repo");
+        fs::create_dir_all(git_repo.join(".git")).unwrap();
+        assert!(
+            validate_external_state_candidate_with_env(&git_repo.join("state"), &[], &env)
+                .unwrap_err()
+                .contains("git repository")
+        );
+
+        let ssh_dir = tmp.path().join("home/.ssh/appsec");
+        assert!(
+            validate_external_state_candidate_with_env(&ssh_dir, &[], &env)
+                .unwrap_err()
+                .contains("sensitive secret directory")
+        );
+
+        let self_plugin = tmp.path().join("self-plugin");
+        fs::create_dir_all(self_plugin.join(".claude-plugin")).unwrap();
+        fs::write(
+            self_plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"appsec-cockpit"}"#,
+        )
+        .unwrap();
+        assert!(
+            validate_external_state_candidate_with_env(&self_plugin.join("state"), &[], &env)
+                .unwrap_err()
+                .contains("plugin directory")
+        );
+
+        // validate_portfolio_state_dir_with_env is non-mutating.
+        let non_existent_state = tmp.path().join("never-created-state");
+        let validated = validate_portfolio_state_dir_with_env(
+            std::slice::from_ref(&proj),
+            Some(non_existent_state.to_str().unwrap()),
+            &env,
+        )
+        .unwrap();
+        assert!(!validated.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_single_dir_rejects_unsafe_existing_targets_and_non_utf8_env() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(create_private_single_dir(&link, "test dir").is_err());
+
+        let file = tmp.path().join("regular-file");
+        fs::write(&file, "x").unwrap();
+        assert!(create_private_single_dir(&file, "test dir").is_err());
+
+        let world_writable = tmp.path().join("world-writable");
+        fs::create_dir_all(&world_writable).unwrap();
+        fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(create_private_single_dir(&world_writable, "test dir").is_err());
+
+        // Non-UTF-8 APPSEC_STATE_DIR inside project must still be rejected instead of ignored.
+        let proj = tmp.path().join("repo");
+        fs::create_dir_all(&proj).unwrap();
+        let mut raw = proj.as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b"/bad-\xff-state");
+        let non_utf8 = std::ffi::OsString::from_vec(raw);
+        let mut env = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
+        env.set("APPSEC_STATE_DIR", &non_utf8);
+        let err = validate_portfolio_state_dir_with_env(&[proj], None, &env).unwrap_err();
+        assert!(err.contains("outside"));
     }
 }

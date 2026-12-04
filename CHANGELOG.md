@@ -19,8 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **Host Contracts & Hooks**:
-  - Tightened and anchored (`^(...)$`) `PreToolUse` matchers across Claude (`hooks.json`), Codex (`codex-hooks.json`, adding `view_file_outline|view_code_item|write_file|edit_file`), and Antigravity (`hooks.json`, adding `send_command_input`).
-  - Removed dead no-op hook registrations and Antigravity `PreInvocation` bloat; normalized `.codex-plugin/plugin.json` `interface.category` to `"security"`, aligned `antigravity/appsec-cockpit/mcp_config.json`, updated `antigravity/appsec-cockpit/rules/AGENTS.md` (all 14 model MCP tools + 4 app-only UI helpers, `ui://appsec-cockpit/cockpit.html`, no YAML frontmatter), and fixed marketplace metadata.
+  - Tightened and anchored (`^(...)$`) `PreToolUse` matchers across Claude (`hooks.json`), Codex (`codex-hooks.json`, adding `terminal|command`, `view_file_outline|view_code_item|write_file|edit_file`, `multi_edit|notebook_edit`, and `CODEX_PLUGIN_ROOT`/relative-path fallbacks), and Antigravity (`antigravity/appsec-cockpit/hooks.json`, adding `send_command_input|manage_task`), with `150s` `SessionStart` / `30s` `UserPromptSubmit`/`PreToolUse` timeouts.
+  - Removed dead no-op hook registrations and Antigravity `PreInvocation` bloat; normalized `.codex-plugin/plugin.json` `interface.category` to `"security"`, clarified MCP App UI host scope across manifests, aligned `antigravity/appsec-cockpit/mcp_config.json`, updated `antigravity/appsec-cockpit/rules/AGENTS.md` (all 14 model MCP tools + 4 app-only UI helpers, `ui://appsec-cockpit/cockpit.html`, no YAML frontmatter), and added explicit `v0.1.1` vs. `main` (`[Unreleased]`) notices in `antigravity/marketplace.json` and install guides.
 - **Packaging, Launcher & Sync Hardening**:
   - Hardened `run-appsec-cockpit` with fail-closed `PreToolUse` host-native deny JSON (`exit 0`), `! -L` symlink guards, source-checkout `target/release/appsec-cockpit` precedence over stale user cache, CRLF `SHA256SUMS.txt` handling, stale `.dl.lock` recovery, and `$CARGO_HOME/bin/cargo` probing.
   - Hardened `antigravity/build-antigravity.sh` to honor `--dist-dir`, pin versioned tarballs, handle `.exe` binaries, skip `.gitignore`, bundle `bin/SHA256SUMS.txt`, validate ELF/Mach-O/PE headers, and stage `--install` atomically.
@@ -31,13 +31,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Skills, Agents, Commands & Documentation**:
   - Aligned 11 skills, slash commands, read-only subagents, `rules/AGENTS.md`, and repository docs (`README.md`, `plugins/appsec-cockpit/README.md`, `antigravity/README.md`, `antigravity/appsec-cockpit/README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`) with actual `~/.local/state/` paths, launcher vs `locator.rs` resolution orders, 18 MCP tools (`14` model + `4` app-only) / 10 UI-bound tools + `Audits & Verify`/SARIF view, Codex `/hooks` trust setup, and clean Antigravity upgrade steps.
 
-## [0.1.1] - 2026-04-01
+## [0.1.1] - 2026-11-29
 
 ### Added
-- Standalone tri-host packaging for Claude Code, Codex CLI, and Google Antigravity with SHA-256-verified `v0.1.1` Linux `x86_64` binaries (`appsec-cockpit-v0.1.1-linux-x86_64.tar.gz`, `infra-engine-v0.1.1-linux-x86_64.tar.gz`, and `appsec-cockpit-antigravity.zip`).
+- Standalone tri-host packaging for Claude Code, Codex CLI, and Google Antigravity with SHA-256-verified `v0.1.1` Linux `x86_64` binaries (`appsec-cockpit-v0.1.1-linux-x86_64.tar.gz`, `infra-engine-v0.1.1-linux-x86_64.tar.gz`, and `appsec-cockpit-antigravity.zip`). *(Note: `v0.1.1` ships the legacy 14-tool surface without `appsec_threat_model`, `appsec_ui_*`, or the built-in `ui://appsec-cockpit/cockpit.html` MCP App UI.)*
 - Native Antigravity bundle (`antigravity/appsec-cockpit/`), reproducible `antigravity/build-antigravity.sh`, and contract test suite (`plugins/appsec-cockpit/tests/plugin_contracts.rs`).
 
-## [0.1.0] - 2026-03-15
+## [0.1.0] - 2026-11-29
 
 ### Added
 - Initial `appsec-cockpit` Rust MCP server, lifecycle hooks, 11 AppSec skills, slash commands, and read-only subagent definitions.

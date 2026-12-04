@@ -5,12 +5,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 exec python3 - "${REPO_ROOT}" "$@" <<'PY'
+from __future__ import annotations
+
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +25,8 @@ import zipfile
 PLUGIN_NAME = "appsec-cockpit"
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 SKIP_NAMES = {".DS_Store", "__pycache__", ".gitignore"}
+DEFAULT_IGNORED_DIRS = {".git", "target", ".build", ".appsec-audit", ".appsec-state", "appsec-state"}
+DEFAULT_IGNORED_GLOBS = ("*.tar.gz", "*.zip", "*.swp", "*.bak")
 
 KNOWN_TARBALL_SHA256 = {
     "appsec-cockpit-v0.1.1-linux-x86_64.tar.gz": "775de0f3025b9b43d8e92bbea342bc61b51a5c6149746b2b0481178b33a199e7",
@@ -118,6 +124,11 @@ def parse_args(argv):
         help="Optional expected SHA-256 hex digest for the resolved infra-engine binary.",
     )
     parser.add_argument(
+        "--allow-path-fallback",
+        action="store_true",
+        help="Allow resolving unverified binaries from $PATH when explicit/local/tarball candidates are absent.",
+    )
+    parser.add_argument(
         "--skip-exec-check",
         action="store_true",
         help="Skip executing packaged binaries to verify `--version` / `appsec` support (useful for cross-target packaging).",
@@ -137,23 +148,157 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _path_platform_tags(clean_name: str) -> tuple[str | None, str | None]:
+    parts = [tok for tok in re.split(r"[^a-z0-9]+", clean_name.lower()) if tok]
+    os_tag = None
+    arch_tag = None
+    for tok in parts:
+        if tok == "linux":
+            os_tag = "linux"
+        elif tok in ("darwin", "macos"):
+            os_tag = "darwin"
+        elif tok == "windows":
+            os_tag = "windows"
+        elif tok in ("x86_64", "amd64", "x64"):
+            arch_tag = "x86_64"
+        elif tok in ("aarch64", "arm64"):
+            arch_tag = "aarch64"
+    return os_tag, arch_tag
+
+
+def _target_os_arch(target: str) -> tuple[str, str]:
+    t = target.lower()
+    want_os = t.split("-", 1)[0] if "-" in t else t
+    want_arch = t.split("-", 1)[1] if "-" in t else ""
+    if want_arch == "arm64":
+        want_arch = "aarch64"
+    elif want_arch == "amd64":
+        want_arch = "x86_64"
+    return want_os, want_arch
+
+
+def parse_checksum_entry(
+    contents: str,
+    target_names: list[str],
+    target: str,
+    *,
+    allow_bare: bool = False,
+) -> str | None:
+    want_os, want_arch = _target_os_arch(target)
+    fallback: str | None = None
+    saw_platform_qualified = False
+
+    for raw_line in contents.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        digest = parts[0].lstrip("\\").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            continue
+        if len(parts) == 1:
+            if allow_bare and fallback is None:
+                fallback = digest
+            continue
+        raw_name = parts[-1].lstrip("*")
+        while raw_name.startswith("./") or raw_name.startswith("/"):
+            if raw_name.startswith("./"):
+                raw_name = raw_name[2:]
+            else:
+                raw_name = raw_name[1:]
+        if not any(raw_name == t or raw_name.endswith(f"/{t}") for t in target_names):
+            continue
+        eos, earch = _path_platform_tags(raw_name)
+        if eos is not None or earch is not None:
+            saw_platform_qualified = True
+            if (eos is None or eos == want_os) and (earch is None or earch == want_arch):
+                return digest
+        elif fallback is None:
+            fallback = digest
+    if saw_platform_qualified:
+        return None
+    return fallback
+
+
 def load_sha256sums(sums_path: pathlib.Path) -> dict[str, str]:
     sums: dict[str, str] = {}
-    if not sums_path.is_file():
+    if sums_path.is_symlink() or not sums_path.is_file():
         return sums
     for line in sums_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) >= 2 and len(parts[0]) == 64:
-            filename = parts[-1].lstrip("*")
-            sums[pathlib.Path(filename).name] = parts[0].lower()
+        if len(parts) >= 2:
+            digest = parts[0].lstrip("\\").lower()
+            if re.fullmatch(r"[0-9a-f]{64}", digest):
+                filename = parts[-1].lstrip("*")
+                sums[pathlib.Path(filename).name] = digest
     return sums
 
 
+def verify_candidate_sidecar(
+    bin_path: pathlib.Path,
+    bin_name: str,
+    data: bytes,
+    target: str,
+    *,
+    require_sidecar: bool,
+) -> None:
+    digest = sha256_bytes(data)
+    sidecar = pathlib.Path(f"{bin_path}.sha256")
+    if sidecar.is_symlink():
+        raise ValueError(f"Refusing symlinked SHA-256 sidecar: {sidecar}")
+    if sidecar.exists():
+        if not sidecar.is_file():
+            raise ValueError(f"Invalid non-regular SHA-256 sidecar: {sidecar}")
+        expected = parse_checksum_entry(
+            sidecar.read_text(encoding="utf-8"),
+            [bin_name],
+            target,
+            allow_bare=True,
+        )
+        if expected is None:
+            raise ValueError(f"Missing or invalid {bin_name} entry in sidecar {sidecar}")
+        if digest != expected:
+            raise ValueError(
+                f"SHA-256 verification failed for {bin_path} against {sidecar}: "
+                f"expected {expected}, got {digest}"
+            )
+        return
+
+    for sums_name in ("SHA256SUMS.txt", "SHA256SUMS"):
+        sums_path = bin_path.parent / sums_name
+        if sums_path.is_symlink():
+            raise ValueError(f"Refusing symlinked checksum manifest: {sums_path}")
+        if sums_path.exists():
+            if not sums_path.is_file():
+                raise ValueError(f"Invalid non-regular checksum manifest: {sums_path}")
+            expected = parse_checksum_entry(
+                sums_path.read_text(encoding="utf-8"),
+                [bin_name],
+                target,
+                allow_bare=False,
+            )
+            if expected is None:
+                raise ValueError(f"Missing or invalid {bin_name} entry in {sums_path}")
+            if digest != expected:
+                raise ValueError(
+                    f"SHA-256 verification failed for {bin_path} against {sums_path}: "
+                    f"expected {expected}, got {digest}"
+                )
+            return
+
+    if require_sidecar:
+        raise ValueError(
+            f"Missing SHA-256 sidecar or SHA256SUMS.txt for local/cached {bin_name}: {bin_path}"
+        )
+
+
 def read_tar_member(tar_path: pathlib.Path, bin_name: str, expected_tar_sha256: str | None):
-    if not tar_path.is_file():
+    if tar_path.is_symlink() or not tar_path.is_file():
         return None
     raw_tar = tar_path.read_bytes()
     actual_tar_sha256 = sha256_bytes(raw_tar)
@@ -163,7 +308,14 @@ def read_tar_member(tar_path: pathlib.Path, bin_name: str, expected_tar_sha256: 
             f"expected {expected_tar_sha256.lower()}, got {actual_tar_sha256}"
         )
     with tarfile.open(tar_path, "r:gz") as tf:
-        for member in tf.getmembers():
+        members = tf.getmembers()
+        for member in members:
+            norm = member.name.replace("\\", "/")
+            if norm.startswith("/") or ".." in pathlib.PurePosixPath(norm).parts:
+                raise ValueError(f"Unsafe path in archive {tar_path.name}: {member.name!r}")
+            if member.issym() or member.islnk():
+                raise ValueError(f"Refusing link member in archive {tar_path.name}: {member.name!r}")
+        for member in members:
             if member.isfile() and pathlib.Path(member.name).name == bin_name:
                 f = tf.extractfile(member)
                 if f is not None:
@@ -171,11 +323,21 @@ def read_tar_member(tar_path: pathlib.Path, bin_name: str, expected_tar_sha256: 
     return None
 
 
-def check_binary_target_arch(bin_name: str, data: bytes, target: str) -> None:
+def check_binary_target_arch(
+    bin_name: str,
+    data: bytes,
+    target: str,
+    *,
+    allow_shebang: bool = False,
+) -> None:
     if len(data) < 4:
         raise ValueError(f"Packaged binary '{bin_name}' is truncated ({len(data)} bytes).")
-    # Portable script wrappers (#!) are accepted for local/CI test harnesses.
+    # Portable script wrappers (#!) are accepted only for explicit CLI/env test overrides.
     if data[:2] == b"#!":
+        if not allow_shebang:
+            raise ValueError(
+                f"Refusing unverified script wrapper (#!) for '{bin_name}' (pass explicit --*-bin if intended)."
+            )
         return
     # ELF binary
     if data[:4] == b"\x7fELF":
@@ -219,10 +381,12 @@ def check_binary_capability(
     run_exec_check: bool,
     target: str,
     expected_version: str,
+    *,
+    allow_shebang: bool = False,
 ) -> None:
     if not data:
         raise ValueError(f"Packaged binary '{bin_name}' is empty.")
-    check_binary_target_arch(bin_name, data, target)
+    check_binary_target_arch(bin_name, data, target, allow_shebang=allow_shebang)
     if not run_exec_check:
         return
     with tempfile.TemporaryDirectory(prefix="agy-verify-") as tmpdir:
@@ -250,19 +414,20 @@ def check_binary_capability(
                 text=True,
                 timeout=15,
             )
-            combined = (proc.stdout + "\n" + proc.stderr).lower()
-            if proc.returncode != 0 or "appsec" not in combined:
+            combined = f"{proc.stdout}\n{proc.stderr}"
+            tokens = re.split(r"[^a-zA-Z0-9_-]+", combined)
+            if proc.returncode != 0 or "appsec" not in tokens:
                 raise RuntimeError(
                     f"Packaged infra-engine does not advertise the `appsec` subcommand (exit {proc.returncode})."
                 )
 
 
 def binary_is_stale_against_sources(repo_root: pathlib.Path, bin_path: pathlib.Path) -> bool:
-    if not bin_path.is_file():
+    if not bin_path.is_file() or bin_path.is_symlink():
         return True
     bin_mtime = bin_path.stat().st_mtime
     pkg_dir = repo_root / "plugins" / "appsec-cockpit"
-    watch = [pkg_dir / "Cargo.toml", pkg_dir / "Cargo.lock"]
+    watch = [pkg_dir / "Cargo.toml", pkg_dir / "Cargo.lock", pkg_dir / "build.rs"]
     src_dir = pkg_dir / "src"
     if src_dir.is_dir():
         watch.extend(p for p in src_dir.rglob("*") if p.is_file())
@@ -279,7 +444,8 @@ def find_cargo_bin() -> str | None:
 
 
 def try_cargo_build_cockpit(repo_root: pathlib.Path) -> pathlib.Path | None:
-    manifest = repo_root / "plugins" / "appsec-cockpit" / "Cargo.toml"
+    pkg_dir = repo_root / "plugins" / "appsec-cockpit"
+    manifest = pkg_dir / "Cargo.toml"
     cargo_bin = find_cargo_bin()
     if not manifest.is_file() or cargo_bin is None:
         return None
@@ -287,13 +453,33 @@ def try_cargo_build_cockpit(repo_root: pathlib.Path) -> pathlib.Path | None:
     offline_env = os.environ.get("APPSEC_OFFLINE", "").strip().lower()
     if offline_env in {"1", "true", "yes", "on"}:
         cmd.append("--offline")
+    clean_env = os.environ.copy()
+    for var in (
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_TARGET_DIR",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_RUSTFLAGS",
+    ):
+        clean_env.pop(var, None)
     print(f"Building appsec-cockpit from source: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True)
-    built = repo_root / "plugins" / "appsec-cockpit" / "target" / "release" / "appsec-cockpit"
-    return built if built.is_file() else None
+    subprocess.run(cmd, cwd=pkg_dir, env=clean_env, check=True)
+    built = pkg_dir / "target" / "release" / "appsec-cockpit"
+    return built if built.is_file() and not built.is_symlink() else None
 
 
-def ensure_engine_via_cockpit(cockpit_bytes: bytes, cached_bin_dir: pathlib.Path) -> pathlib.Path | None:
+def ensure_engine_via_cockpit(
+    cockpit_bytes: bytes,
+    cached_bin_dir: pathlib.Path,
+    *,
+    allow_path_fallback: bool = False,
+) -> pathlib.Path | None:
     offline_env = os.environ.get("APPSEC_OFFLINE", "").strip().lower()
     if offline_env in {"1", "true", "yes", "on"}:
         return None
@@ -313,16 +499,22 @@ def ensure_engine_via_cockpit(cockpit_bytes: bytes, cached_bin_dir: pathlib.Path
             info = json.loads(proc.stdout)
         except json.JSONDecodeError:
             info = {}
+        source = info.get("source")
+        if source == "path" and not allow_path_fallback:
+            return None
         ep = info.get("engine_path")
-        if isinstance(ep, str) and pathlib.Path(ep).is_file():
-            return pathlib.Path(ep)
+        if isinstance(ep, str):
+            p = pathlib.Path(ep)
+            if not p.is_symlink() and p.is_file():
+                return p
     cand = cached_bin_dir / "infra-engine"
-    return cand if cand.is_file() else None
+    return cand if not cand.is_symlink() and cand.is_file() else None
 
 
 def resolve_binary_bytes(
     bin_name: str,
     explicit_cli: str | None,
+    explicit_cli_flag: str,
     env_var: str,
     candidate_paths: list[pathlib.Path],
     tar_paths: list[pathlib.Path],
@@ -331,40 +523,84 @@ def resolve_binary_bytes(
     run_exec_check: bool,
     target: str,
     expected_version: str,
+    *,
+    require_candidate_sidecar: bool = False,
+    unverified_paths: set[pathlib.Path] | None = None,
+    allow_path_fallback: bool = False,
     cargo_fallback_fn=None,
     prefer_cargo_rebuild: bool = False,
 ) -> tuple[bytes, str, str]:
-    explicit_paths: list[pathlib.Path] = []
-    if explicit_cli:
-        explicit_paths.append(pathlib.Path(explicit_cli).expanduser())
-    env_val = os.environ.get(env_var)
-    if env_val:
-        explicit_paths.append(pathlib.Path(env_val).expanduser())
+    explicit_specs: list[tuple[str, str]] = []
+    if explicit_cli is not None:
+        explicit_specs.append((explicit_cli_flag, explicit_cli))
+    else:
+        env_val = os.environ.get(env_var)
+        if env_val:
+            explicit_specs.append((env_var, env_val))
 
-    def finalize(data: bytes, source: str) -> tuple[bytes, str, str]:
+    def finalize(
+        data: bytes,
+        source: str,
+        *,
+        allow_shebang: bool = False,
+    ) -> tuple[bytes, str, str]:
         digest = sha256_bytes(data)
         if expected_bin_sha256 is not None and digest != expected_bin_sha256.lower():
             raise ValueError(
                 f"SHA-256 verification failed for {bin_name} ({source}): "
                 f"expected {expected_bin_sha256.lower()}, got {digest}"
             )
-        check_binary_capability(bin_name, data, run_exec_check, target, expected_version)
+        check_binary_capability(
+            bin_name,
+            data,
+            run_exec_check,
+            target,
+            expected_version,
+            allow_shebang=allow_shebang,
+        )
         return data, source, digest
 
-    for path in explicit_paths:
-        if path.is_file():
-            return finalize(path.read_bytes(), str(path))
+    for label, raw_override in explicit_specs:
+        if not raw_override.strip():
+            raise ValueError(f"Explicit {label} path must not be empty.")
+        path = pathlib.Path(raw_override).expanduser()
+        if path.is_symlink():
+            raise ValueError(f"Explicit {label} path must not be a symlink: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Explicit {label} path does not exist or is not a regular file: {path}"
+            )
+        data = path.read_bytes()
+        sidecar = pathlib.Path(f"{path}.sha256")
+        if sidecar.is_symlink() or sidecar.exists():
+            verify_candidate_sidecar(path, bin_name, data, target, require_sidecar=False)
+        return finalize(data, str(path), allow_shebang=True)
 
     if prefer_cargo_rebuild and cargo_fallback_fn is not None:
         built = cargo_fallback_fn()
-        if built is not None and built.is_file():
-            return finalize(built.read_bytes(), str(built))
+        if built is not None and built.is_file() and not built.is_symlink():
+            return finalize(built.read_bytes(), str(built), allow_shebang=False)
 
+    unverified_set = unverified_paths or set()
     for path in candidate_paths:
+        if path.is_symlink():
+            raise ValueError(f"Refusing symlinked candidate binary for {bin_name}: {path}")
         if path.is_file():
             data = path.read_bytes()
+            need_sidecar = (
+                require_candidate_sidecar
+                and expected_bin_sha256 is None
+                and path not in unverified_set
+            )
+            verify_candidate_sidecar(
+                path,
+                bin_name,
+                data,
+                target,
+                require_sidecar=need_sidecar,
+            )
             try:
-                return finalize(data, str(path))
+                return finalize(data, str(path), allow_shebang=False)
             except ValueError:
                 # Skip wrong-architecture host binaries when cross-targeting unless explicitly specified.
                 if target != detect_host_target():
@@ -372,23 +608,45 @@ def resolve_binary_bytes(
                 raise
 
     for tar_path in tar_paths:
-        expected_tar = dist_sums.get(tar_path.name) or KNOWN_TARBALL_SHA256.get(tar_path.name)
+        known_tar = KNOWN_TARBALL_SHA256.get(tar_path.name)
+        dist_tar = dist_sums.get(tar_path.name)
+        if known_tar is not None and dist_tar is not None and known_tar.lower() != dist_tar.lower():
+            raise ValueError(
+                f"SHA-256 conflict between dist/SHA256SUMS.txt ({dist_tar}) and pinned KNOWN_TARBALL_SHA256 ({known_tar}) for {tar_path.name}"
+            )
+        expected_tar = known_tar or dist_tar
+        if expected_tar is None:
+            raise ValueError(
+                f"Refusing unverified archive {tar_path} without SHA256SUMS.txt or pinned digest."
+            )
         data = read_tar_member(tar_path, bin_name, expected_tar)
         if data is not None:
-            return finalize(data, f"{tar_path}!{bin_name}")
+            return finalize(data, f"{tar_path}!{bin_name}", allow_shebang=False)
 
     if cargo_fallback_fn is not None:
         built = cargo_fallback_fn()
-        if built is not None and built.is_file():
-            return finalize(built.read_bytes(), str(built))
+        if built is not None and built.is_file() and not built.is_symlink():
+            data = built.read_bytes()
+            if require_candidate_sidecar and expected_bin_sha256 is None and built not in unverified_set:
+                verify_candidate_sidecar(
+                    built,
+                    bin_name,
+                    data,
+                    target,
+                    require_sidecar=True,
+                )
+            return finalize(data, str(built), allow_shebang=False)
 
-    which_path = shutil.which(bin_name)
-    if which_path:
-        p = pathlib.Path(which_path)
-        if p.is_file():
-            return finalize(p.read_bytes(), str(p))
+    if allow_path_fallback or expected_bin_sha256 is not None:
+        which_path = shutil.which(bin_name)
+        if which_path:
+            p = pathlib.Path(which_path)
+            if p.is_symlink():
+                raise ValueError(f"Refusing symlinked $PATH binary for {bin_name}: {p}")
+            if p.is_file():
+                return finalize(p.read_bytes(), str(p), allow_shebang=False)
 
-    searched = ", ".join(str(p) for p in explicit_paths + candidate_paths + tar_paths)
+    searched = ", ".join(str(p) for p in candidate_paths + tar_paths)
     raise FileNotFoundError(f"Missing compiled binary '{bin_name}'. Checked: {searched}")
 
 
@@ -414,8 +672,11 @@ def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[
     if not isinstance(hooks_meta, dict) or not hooks_meta:
         raise ValueError(f"{hooks_json_path}: expected non-empty hook object")
     logo_rel = plugin_meta.get("logo")
-    if logo_rel and not (ext_dir / logo_rel).is_file():
-        raise ValueError(f"{plugin_json_path}: missing logo asset '{logo_rel}'")
+    if logo_rel:
+        logo_path = (ext_dir / logo_rel).resolve()
+        logo_path.relative_to(ext_dir.resolve())
+        if not logo_path.is_file():
+            raise ValueError(f"{plugin_json_path}: missing logo asset '{logo_rel}'")
 
     if not agents_md_path.is_file():
         raise ValueError(f"Missing Antigravity rule file: {agents_md_path}")
@@ -448,6 +709,37 @@ def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[
     return str(plugin_meta.get("version", "0.1.1")), market_entry
 
 
+def load_gitignore_rules(gitignore_path: pathlib.Path) -> tuple[set[str], list[str]]:
+    dir_names = set(DEFAULT_IGNORED_DIRS)
+    glob_patterns = list(DEFAULT_IGNORED_GLOBS)
+    if not gitignore_path.is_file() or gitignore_path.is_symlink():
+        return dir_names, glob_patterns
+    for raw_line in gitignore_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        if line.endswith("/"):
+            dir_names.add(line.rstrip("/").lstrip("/"))
+        else:
+            glob_patterns.append(line.lstrip("/"))
+    return dir_names, glob_patterns
+
+
+def is_ignored_entry(rel_parts: tuple[str, ...], rel_posix: str, ignored_dirs: set[str], ignored_globs: list[str]) -> bool:
+    if any(part in SKIP_NAMES or part in ignored_dirs for part in rel_parts[:-1]):
+        return True
+    name = rel_parts[-1]
+    if name in SKIP_NAMES or name in ignored_dirs:
+        return True
+    for pat in ignored_globs:
+        if "/" in pat:
+            if fnmatch.fnmatchcase(rel_posix, pat):
+                return True
+        elif fnmatch.fnmatchcase(name, pat):
+            return True
+    return False
+
+
 def collect_plugin_entries(
     repo_root: pathlib.Path,
     name: str,
@@ -459,18 +751,22 @@ def collect_plugin_entries(
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Missing Antigravity extension directory: {src_dir}")
 
+    ignored_dirs, ignored_globs = load_gitignore_rules(src_dir / ".gitignore")
     entries: list[tuple[str, bytes, bool]] = []
     for path in sorted(src_dir.rglob("*")):
-        if not path.is_file():
+        rel_path = path.relative_to(src_dir)
+        rel = rel_path.as_posix()
+        if is_ignored_entry(rel_path.parts, rel, ignored_dirs, ignored_globs):
             continue
-        if any(part in SKIP_NAMES or part == ".git" for part in path.parts):
-            continue
-        if path.name.endswith(".bak"):
-            continue
-        rel = path.relative_to(src_dir).as_posix()
         if rel.startswith("bin/"):
             continue
-        is_exec = rel.startswith("scripts/") or os.access(path, os.X_OK)
+        if path.is_symlink():
+            raise ValueError(f"Refusing symlink inside Antigravity plugin tree: {path}")
+        if not path.is_file():
+            continue
+        is_exec = rel.startswith(("scripts/", "bin/")) or (
+            rel.startswith("skills/") and "/scripts/" in rel
+        )
         entries.append((rel, path.read_bytes(), is_exec))
 
     search_dirs: list[pathlib.Path] = []
@@ -510,6 +806,7 @@ def collect_plugin_entries(
     cockpit_bytes, cockpit_src, cockpit_sha = resolve_binary_bytes(
         cockpit_bin_name,
         args.appsec_cockpit_bin,
+        "--appsec-cockpit-bin",
         "APPSEC_COCKPIT_BIN",
         [
             target_release_bin,
@@ -523,6 +820,9 @@ def collect_plugin_entries(
         run_exec_check,
         args.target,
         version,
+        require_candidate_sidecar=True,
+        unverified_paths={target_release_bin},
+        allow_path_fallback=args.allow_path_fallback,
         cargo_fallback_fn=(lambda: try_cargo_build_cockpit(repo_root)) if can_build_host else None,
         prefer_cargo_rebuild=prefer_rebuild,
     )
@@ -530,13 +830,14 @@ def collect_plugin_entries(
 
     engine_bin_name = f"infra-engine{exe_suffix}"
     engine_fallback_fn = (
-        (lambda: ensure_engine_via_cockpit(cockpit_bytes, cached_bin_dir))
+        (lambda: ensure_engine_via_cockpit(cockpit_bytes, cached_bin_dir, allow_path_fallback=args.allow_path_fallback))
         if can_build_host
         else None
     )
     engine_bytes, engine_src, engine_sha = resolve_binary_bytes(
         engine_bin_name,
         args.infra_engine_bin,
+        "--infra-engine-bin",
         "APPSEC_INFRA_ENGINE",
         [
             repo_root / "plugins" / "appsec-cockpit" / "bin" / engine_bin_name,
@@ -549,6 +850,8 @@ def collect_plugin_entries(
         run_exec_check,
         args.target,
         version,
+        require_candidate_sidecar=True,
+        allow_path_fallback=args.allow_path_fallback,
         cargo_fallback_fn=engine_fallback_fn,
     )
     entries.append((f"bin/{engine_bin_name}", engine_bytes, True))
@@ -561,25 +864,46 @@ def collect_plugin_entries(
     return entries
 
 
+def _remove_path(path: pathlib.Path) -> None:
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
+
+
 def install_plugin(dest_root: pathlib.Path, name: str, entries):
     dest_root.mkdir(parents=True, exist_ok=True)
     target = dest_root / name
     staging = dest_root / f".{name}.staging.{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
+    backup = dest_root / f".{name}.backup.{os.getpid()}"
+    _remove_path(staging)
+    _remove_path(backup)
     staging.mkdir(parents=True)
+    had_backup = False
     try:
         for rel, data, is_exec in entries:
             dst = staging / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
             os.chmod(dst, 0o755 if is_exec else 0o644)
-        if target.exists():
-            shutil.rmtree(target)
-        staging.rename(target)
+        if target.is_symlink() or target.exists():
+            target.rename(backup)
+            had_backup = True
+        try:
+            staging.rename(target)
+        except Exception:
+            if had_backup and (backup.is_symlink() or backup.exists()) and not target.is_symlink() and not target.exists():
+                try:
+                    backup.rename(target)
+                except Exception:
+                    pass
+            raise
+        if had_backup:
+            _remove_path(backup)
     finally:
-        if staging.exists():
-            shutil.rmtree(staging)
+        _remove_path(staging)
     print(f"Installed {name} -> {target}")
 
 
@@ -605,6 +929,16 @@ def write_reproducible_zip(archive: pathlib.Path, entries) -> tuple[pathlib.Path
     return archive, digest, size
 
 
+def copy_file_atomic(src: pathlib.Path, dst: pathlib.Path) -> None:
+    staging = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+    try:
+        staging.write_bytes(src.read_bytes())
+        staging.replace(dst)
+    finally:
+        if staging.exists():
+            staging.unlink()
+
+
 def write_sha256sums(dist_dir: pathlib.Path) -> pathlib.Path:
     artifacts = sorted(
         p
@@ -613,7 +947,13 @@ def write_sha256sums(dist_dir: pathlib.Path) -> pathlib.Path:
     )
     lines = [f"{sha256_bytes(p.read_bytes())}  {p.name}\n" for p in artifacts]
     sums_path = dist_dir / "SHA256SUMS.txt"
-    sums_path.write_text("".join(lines), encoding="utf-8")
+    staging = dist_dir / f".SHA256SUMS.txt.tmp.{os.getpid()}"
+    try:
+        staging.write_text("".join(lines), encoding="utf-8")
+        staging.replace(sums_path)
+    finally:
+        if staging.exists():
+            staging.unlink()
     print(f"Wrote {sums_path} ({len(lines)} entries)")
     return sums_path
 
@@ -651,7 +991,7 @@ def main():
             emit_compat = (not args.no_compat_zip) and (args.compat_zip or args.target == "linux-x86_64")
             if emit_compat:
                 compat_zip = dist_dir / f"{name}-antigravity.zip"
-                compat_zip.write_bytes(qualified_zip.read_bytes())
+                copy_file_atomic(qualified_zip, compat_zip)
                 print(f"{digest}  {compat_zip.name} ({compat_zip.stat().st_size} bytes)")
             expected_market_sha = str(market_entry.get("source", {}).get("sha256", "")).lower()
             if expected_market_sha and expected_market_sha != digest:

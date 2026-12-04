@@ -10,7 +10,7 @@ Detailed probe patterns, `appsec_redteam` parameter scoping, and safety guardrai
   - If `--probe-live` was requested without server names, prompt the user for `stdio_allowlist` before calling `appsec_redteam` with `probe_live: true`.
 - **Scoping `target_servers`, `families` & `timeout`**:
   - Pass `target_servers: ["<server-name>"]` when auditing a multi-server config (e.g. `.mcp.json` or `mcp_config.json`) to isolate probes to specific servers.
-  - Pass optional `families: [...]` (`string[]` filter accepted by `schema.rs`, matching probe family IDs such as `schema_tool_poisoning`, `indirect_prompt_injection`, `canary_prompt_leakage`, `tool_arg_command_injection`, `excessive_agency`) and `timeout` (`1`–`30` seconds) to avoid noisy or slow runs.
+  - Pass optional `families: [...]` (`string[]` filter accepted by `appsec_redteam`, matching probe family IDs such as `schema_tool_poisoning`, `indirect_prompt_injection`, `canary_prompt_leakage`, `tool_arg_command_injection`, `excessive_agency`) and `timeout` (`1`–`30` seconds) to avoid noisy or slow runs.
 
 ## 2. Five MCP Red-Team Probe Families & Host Configs
 

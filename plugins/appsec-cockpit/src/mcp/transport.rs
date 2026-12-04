@@ -1,13 +1,15 @@
 //! Stdio JSON-RPC 2.0 transport with concurrent tool workers, cancellation,
 //! progress notifications, `roots/list` discovery, MCP Apps `resources/*`, and size caps.
 
-use super::handlers::{call_tool_for_transport_with_progress, is_known_tool, tool_timeout_for};
-use super::schema::{SUPPORTED_PROTOCOL_VERSIONS, tools_list};
+use super::handlers::{
+    ToolExecution, call_tool_for_transport_with_progress, is_known_tool, tool_timeout_for,
+};
+use super::schema::{SUPPORTED_PROTOCOL_VERSIONS, canonical_tool_name, tools_list};
 use super::ui::{read_resource, resources_list};
-use crate::engine::{self, VERSION};
+use crate::engine::{self, ChildProgressCallback, VERSION};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     fs,
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -68,9 +70,11 @@ fn err_result(msg: impl Into<String>) -> Value {
 
 fn discard_until_newline<R: BufRead>(reader: &mut R) -> Result<(), String> {
     loop {
-        let buf = reader
-            .fill_buf()
-            .map_err(|e| format!("MCP stdin read failed: {e}"))?;
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("MCP stdin read failed: {e}")),
+        };
         if buf.is_empty() {
             return Ok(());
         }
@@ -415,6 +419,33 @@ fn shrink_json_value_for_budget(val: &mut Value, max_bytes: usize) {
         return;
     }
     let Some(obj) = val.as_object_mut() else {
+        if let Value::Array(arr) = val {
+            let orig_len = arr.len();
+            let mut lo = 0usize;
+            let mut hi = orig_len;
+            let orig = arr.clone();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                *arr = orig[..mid].to_vec();
+                if serde_json::to_vec(arr).is_ok_and(|v| v.len() <= max_bytes) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            *arr = orig[..lo].to_vec();
+            if serde_json::to_vec(arr).is_ok_and(|v| v.len() <= max_bytes) {
+                return;
+            }
+        }
+        let mut fallback = json!({
+            "truncated": true,
+            "payload_trimmed": true,
+        });
+        if !serde_json::to_vec(&fallback).is_ok_and(|v| v.len() <= max_bytes) {
+            fallback = Value::Null;
+        }
+        *val = fallback;
         return;
     };
     obj.insert("truncated".to_string(), Value::Bool(true));
@@ -481,7 +512,7 @@ fn shrink_json_value_for_budget(val: &mut Value, max_bytes: usize) {
         "projects_total",
     ] {
         if let Some(v) = obj.get(key) {
-            let small_ok = v.as_str().is_none_or(|s| s.len() <= 1024);
+            let small_ok = serde_json::to_vec(v).is_ok_and(|b| b.len() <= 1024);
             if small_ok {
                 minimal.insert(key.to_string(), v.clone());
             }
@@ -489,6 +520,9 @@ fn shrink_json_value_for_budget(val: &mut Value, max_bytes: usize) {
     }
     minimal.insert("truncated".to_string(), Value::Bool(true));
     minimal.insert("payload_trimmed".to_string(), Value::Bool(true));
+    if serde_json::to_vec(&minimal).is_ok_and(|b| b.len() > max_bytes) {
+        minimal.retain(|k, _| matches!(k.as_str(), "truncated" | "payload_trimmed"));
+    }
     *obj = minimal;
 }
 
@@ -720,22 +754,100 @@ impl Drop for CancelAllOnDrop<'_> {
     }
 }
 
+struct ActiveCallGuard<'a> {
+    active: &'a Mutex<HashMap<String, Arc<AtomicBool>>>,
+    req_key: &'a str,
+    armed: bool,
+}
+
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(self.req_key);
+    }
+}
+
+struct DonePairGuard<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for DonePairGuard<'_> {
+    fn drop(&mut self) {
+        let (mtx, cvar) = self.0;
+        let mut guard = mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        cvar.notify_all();
+    }
+}
+
+const MAX_PENDING_ROOTS_REQUESTS: usize = 64;
+
+fn register_roots_request(
+    pending_roots_requests: &mut HashMap<String, u64>,
+    next_server_req_id: &mut u64,
+) -> String {
+    let seq = *next_server_req_id;
+    *next_server_req_id += 1;
+    let srv_id = format!("appsec-roots-{seq}");
+    pending_roots_requests.insert(id_key(&Value::String(srv_id.clone())), seq);
+    if pending_roots_requests.len() > MAX_PENDING_ROOTS_REQUESTS {
+        let min_keep = seq.saturating_sub((MAX_PENDING_ROOTS_REQUESTS - 1) as u64);
+        pending_roots_requests.retain(|_, s| *s >= min_keep);
+    }
+    srv_id
+}
+
 /// Serve JSON-RPC 2.0 MCP messages line-by-line over stdio streams.
 pub fn serve<R: BufRead, W: Write + Send>(
     default_root: Option<&Path>,
-    mut incoming: R,
+    incoming: R,
     outgoing: W,
 ) -> Result<(), String> {
+    serve_with_handler(
+        default_root,
+        incoming,
+        outgoing,
+        call_tool_for_transport_with_progress,
+    )
+}
+
+fn serve_with_handler<R, W, F>(
+    default_root: Option<&Path>,
+    mut incoming: R,
+    outgoing: W,
+    tool_handler: F,
+) -> Result<(), String>
+where
+    R: BufRead,
+    W: Write + Send,
+    F: Fn(
+            &str,
+            &Value,
+            Option<&Path>,
+            Duration,
+            Option<&AtomicBool>,
+            Option<ChildProgressCallback<'_>>,
+        ) -> Result<ToolExecution, String>
+        + Sync,
+{
     let writer = Mutex::new(outgoing);
     let initial_roots: Vec<PathBuf> = default_root.into_iter().map(Path::to_path_buf).collect();
-    let negotiated_roots: RwLock<Vec<PathBuf>> = RwLock::new(initial_roots);
+    let negotiated_roots: RwLock<Vec<PathBuf>> = RwLock::new(initial_roots.clone());
     let active_calls: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
 
     let mut initialized = false;
     let mut client_supports_roots = false;
     let mut next_server_req_id: u64 = 1;
-    let mut pending_roots_ids: HashSet<String> = HashSet::new();
+    let mut pending_roots_requests: HashMap<String, u64> = HashMap::new();
+    let mut last_applied_roots_seq: u64 = 0;
 
+    let tool_handler_ref = &tool_handler;
     std::thread::scope(|scope| -> Result<(), String> {
         let mut cancel_guard = CancelAllOnDrop {
             active: &active_calls,
@@ -796,30 +908,35 @@ pub fn serve<R: BufRead, W: Write + Send>(
             let id = obj.get("id").cloned();
             let version_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
 
-            // Handle client responses to server-initiated requests (such as `roots/list`).
-            if version_ok
-                && !obj.contains_key("method")
+            // Handle client responses/errors to server-initiated requests (never emit -32600 back).
+            if !obj.contains_key("method")
                 && (obj.contains_key("result") || obj.contains_key("error"))
-                && let Some(ref resp_id) = id
-                && valid_jsonrpc_id(resp_id)
             {
-                let key = id_key(resp_id);
-                if pending_roots_ids.remove(&key)
-                    && let Some(roots) = msg.pointer("/result/roots").and_then(Value::as_array)
+                if version_ok
+                    && let Some(ref resp_id) = id
+                    && valid_jsonrpc_id(resp_id)
                 {
-                    let mut parsed_roots: Vec<PathBuf> = Vec::new();
-                    for entry in roots {
-                        if let Some(uri) = entry.get("uri").and_then(Value::as_str)
-                            && let Some(parsed) = parse_file_uri(uri)
-                            && !parsed_roots.contains(&parsed)
-                        {
-                            parsed_roots.push(parsed);
+                    let key = id_key(resp_id);
+                    if let Some(seq) = pending_roots_requests.remove(&key)
+                        && seq > last_applied_roots_seq
+                        && let Some(roots) = msg.pointer("/result/roots").and_then(Value::as_array)
+                    {
+                        let mut parsed_roots: Vec<PathBuf> = Vec::new();
+                        for entry in roots {
+                            if let Some(uri) = entry.get("uri").and_then(Value::as_str)
+                                && let Some(parsed) = parse_file_uri(uri)
+                                && !parsed_roots.contains(&parsed)
+                            {
+                                parsed_roots.push(parsed);
+                            }
                         }
+                        // Replace stale roots even when `roots` is empty (`roots: []`).
+                        *negotiated_roots
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = parsed_roots;
+                        last_applied_roots_seq = seq;
+                        pending_roots_requests.retain(|_, s| *s > last_applied_roots_seq);
                     }
-                    // Replace stale roots even when `roots` is empty (`roots: []`).
-                    *negotiated_roots
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = parsed_roots;
                 }
                 continue;
             }
@@ -844,9 +961,10 @@ pub fn serve<R: BufRead, W: Write + Send>(
                 match method {
                     "notifications/initialized" => {
                         if initialized && client_supports_roots {
-                            let srv_id = format!("appsec-roots-{next_server_req_id}");
-                            next_server_req_id += 1;
-                            pending_roots_ids.insert(id_key(&Value::String(srv_id.clone())));
+                            let srv_id = register_roots_request(
+                                &mut pending_roots_requests,
+                                &mut next_server_req_id,
+                            );
                             send_json_locked(
                                 &writer,
                                 &json!({
@@ -861,9 +979,10 @@ pub fn serve<R: BufRead, W: Write + Send>(
                     "notifications/roots/list_changed" => {
                         client_supports_roots = true;
                         if initialized {
-                            let srv_id = format!("appsec-roots-{next_server_req_id}");
-                            next_server_req_id += 1;
-                            pending_roots_ids.insert(id_key(&Value::String(srv_id.clone())));
+                            let srv_id = register_roots_request(
+                                &mut pending_roots_requests,
+                                &mut next_server_req_id,
+                            );
                             send_json_locked(
                                 &writer,
                                 &json!({
@@ -920,9 +1039,12 @@ pub fn serve<R: BufRead, W: Write + Send>(
                             continue;
                         }
                     };
-                    if params.pointer("/capabilities/roots").is_some() {
-                        client_supports_roots = true;
-                    }
+                    client_supports_roots = params
+                        .pointer("/capabilities/roots")
+                        .is_some_and(Value::is_object);
+                    pending_roots_requests.clear();
+                    last_applied_roots_seq = 0;
+
                     let mut init_roots: Vec<PathBuf> = Vec::new();
                     for list_ptr in ["/workspaceFolders", "/roots"] {
                         if let Some(arr) = params.pointer(list_ptr).and_then(Value::as_array) {
@@ -946,6 +1068,11 @@ pub fn serve<R: BufRead, W: Write + Send>(
                         *negotiated_roots
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = init_roots;
+                    } else if initialized {
+                        *negotiated_roots
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            initial_roots.clone();
                     }
                     initialized = true;
                     let resp = json!({
@@ -1057,25 +1184,22 @@ pub fn serve<R: BufRead, W: Write + Send>(
 
                     let req_key = id_key(&req_id);
                     let cancel_flag = Arc::new(AtomicBool::new(false));
-                    {
+                    let rejection = {
                         let mut guard = active_calls
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.len() >= MAX_CONCURRENT_TOOL_CALLS {
-                            send_json_locked(
-                                &writer,
-                                &rpc_error(req_id, -32000, "Too many concurrent tool calls"),
-                            )?;
-                            continue;
-                        }
                         if guard.contains_key(&req_key) {
-                            send_json_locked(
-                                &writer,
-                                &rpc_error(req_id, -32600, "Duplicate in-flight request ID"),
-                            )?;
-                            continue;
+                            Some((-32600, "Duplicate in-flight request ID"))
+                        } else if guard.len() >= MAX_CONCURRENT_TOOL_CALLS {
+                            Some((-32000, "Too many concurrent tool calls"))
+                        } else {
+                            guard.insert(req_key.clone(), Arc::clone(&cancel_flag));
+                            None
                         }
-                        guard.insert(req_key.clone(), Arc::clone(&cancel_flag));
+                    };
+                    if let Some((code, msg)) = rejection {
+                        send_json_locked(&writer, &rpc_error(req_id, code, msg))?;
+                        continue;
                     }
 
                     let progress_token = params
@@ -1087,10 +1211,15 @@ pub fn serve<R: BufRead, W: Write + Send>(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
                     let root_snapshot = roots_snapshot.first().cloned();
-                    if tool_name == "appsec_portfolio"
+                    let canonical_name = canonical_tool_name(tool_name);
+                    if canonical_name == "appsec_portfolio"
                         && roots_snapshot.len() > 1
                         && let Some(obj) = args.as_object_mut()
-                        && !obj.contains_key("projects")
+                        && match obj.get("projects") {
+                            None => true,
+                            Some(Value::Array(arr)) => arr.is_empty(),
+                            Some(_) => false,
+                        }
                         && !obj.contains_key("project")
                         && !obj.contains_key("state_dir")
                     {
@@ -1105,11 +1234,16 @@ pub fn serve<R: BufRead, W: Write + Send>(
                         );
                     }
                     let timeout = tool_timeout_for(&args);
-                    let tool_name_owned = tool_name.to_string();
+                    let tool_name_owned = canonical_name.to_string();
                     let writer_ref = &writer;
                     let active_ref = &active_calls;
 
                     scope.spawn(move || {
+                        let mut active_guard = ActiveCallGuard {
+                            active: active_ref,
+                            req_key: &req_key,
+                            armed: true,
+                        };
                         let tracker = progress_token.as_ref().map(|token| {
                             ProgressTracker::new(writer_ref, token, &tool_name_owned, &cancel_flag)
                         });
@@ -1117,87 +1251,116 @@ pub fn serve<R: BufRead, W: Write + Send>(
                             tr.send_start();
                         }
 
-                        let outcome = if let Some(ref tr) = tracker {
-                            let done_pair = (Mutex::new(false), Condvar::new());
-                            std::thread::scope(|inner| {
-                                inner.spawn(|| {
-                                    let (mtx, cvar) = &done_pair;
-                                    let mut guard = mtx
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    while !*guard && !cancel_flag.load(Ordering::SeqCst) {
-                                        let (next, _) = cvar
-                                            .wait_timeout(guard, Duration::from_millis(200))
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard = next;
-                                        if *guard || cancel_flag.load(Ordering::SeqCst) {
-                                            break;
-                                        }
-                                        drop(guard);
-                                        tr.maybe_heartbeat();
-                                        guard = mtx
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    }
-                                });
-                                let cb = |elapsed_ms: u64, hint: Option<&str>| {
-                                    tr.emit_stage(elapsed_ms, hint);
+                        let outcome_res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let outcome = if let Some(ref tr) = tracker {
+                                    let done_pair = (Mutex::new(false), Condvar::new());
+                                    std::thread::scope(|inner| {
+                                        let _done_guard = DonePairGuard(&done_pair);
+                                        inner.spawn(|| {
+                                            let _ = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(|| {
+                                                    let (mtx, cvar) = &done_pair;
+                                                    let mut guard = mtx.lock().unwrap_or_else(
+                                                        std::sync::PoisonError::into_inner,
+                                                    );
+                                                    while !*guard
+                                                        && !cancel_flag.load(Ordering::SeqCst)
+                                                    {
+                                                        let (next, _) = cvar
+                                                            .wait_timeout(
+                                                                guard,
+                                                                Duration::from_millis(200),
+                                                            )
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        guard = next;
+                                                        if *guard
+                                                            || cancel_flag.load(Ordering::SeqCst)
+                                                        {
+                                                            break;
+                                                        }
+                                                        drop(guard);
+                                                        tr.maybe_heartbeat();
+                                                        guard = mtx.lock().unwrap_or_else(
+                                                            std::sync::PoisonError::into_inner,
+                                                        );
+                                                    }
+                                                }),
+                                            );
+                                        });
+                                        let cb = |elapsed_ms: u64, hint: Option<&str>| {
+                                            tr.emit_stage(elapsed_ms, hint);
+                                        };
+                                        tool_handler_ref(
+                                            &tool_name_owned,
+                                            &args,
+                                            root_snapshot.as_deref(),
+                                            timeout,
+                                            Some(&cancel_flag),
+                                            Some(&cb),
+                                        )
+                                    })
+                                } else {
+                                    tool_handler_ref(
+                                        &tool_name_owned,
+                                        &args,
+                                        root_snapshot.as_deref(),
+                                        timeout,
+                                        Some(&cancel_flag),
+                                        None,
+                                    )
                                 };
-                                let res = call_tool_for_transport_with_progress(
-                                    &tool_name_owned,
-                                    &args,
-                                    root_snapshot.as_deref(),
-                                    timeout,
-                                    Some(&cancel_flag),
-                                    Some(&cb),
-                                );
-                                let (mtx, cvar) = &done_pair;
-                                let mut guard = mtx
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                *guard = true;
-                                cvar.notify_all();
-                                res
-                            })
-                        } else {
-                            call_tool_for_transport_with_progress(
-                                &tool_name_owned,
-                                &args,
-                                root_snapshot.as_deref(),
-                                timeout,
-                                Some(&cancel_flag),
-                                None,
-                            )
-                        };
 
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    return None;
+                                }
+
+                                let tool_result = match outcome {
+                                    Ok(exec) => build_tool_result(
+                                        &tool_name_owned,
+                                        exec.payload,
+                                        exec.summary_note,
+                                    ),
+                                    Err(msg) => err_result(msg),
+                                };
+                                Some(tool_result)
+                            }));
+
+                        let cancelled_before_send = cancel_flag.load(Ordering::SeqCst);
                         {
                             let mut guard = active_ref
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             guard.remove(&req_key);
+                            active_guard.armed = false;
                         }
 
-                        if cancel_flag.load(Ordering::SeqCst) {
+                        if cancelled_before_send {
                             return;
                         }
 
-                        let tool_result = match outcome {
-                            Ok(exec) => {
-                                build_tool_result(&tool_name_owned, exec.payload, exec.summary_note)
+                        match outcome_res {
+                            Ok(Some(tool_result)) => {
+                                if let Some(ref tr) = tracker {
+                                    tr.finish_and_send_complete();
+                                }
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": tool_result
+                                });
+                                let _ = send_json_locked(writer_ref, &resp);
                             }
-                            Err(msg) => err_result(msg),
-                        };
-
-                        if let Some(ref tr) = tracker {
-                            tr.finish_and_send_complete();
+                            Ok(None) => {}
+                            Err(_) => {
+                                let resp = rpc_error(
+                                    req_id,
+                                    -32603,
+                                    "Internal error: tool execution panicked",
+                                );
+                                let _ = send_json_locked(writer_ref, &resp);
+                            }
                         }
-
-                        let resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": tool_result
-                        });
-                        let _ = send_json_locked(writer_ref, &resp);
                     });
                 }
                 other => {
@@ -1563,5 +1726,213 @@ mod tests {
         tracker2.emit_stage(700, Some("should skip"));
         tracker2.finish_and_send_complete();
         assert!(out_cancel.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn worker_panic_with_progress_recovers_cleans_slots_and_returns_32603() {
+        let mut input = String::new();
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
+        );
+        input.push('\n');
+        // Send MAX_CONCURRENT_TOOL_CALLS + 4 calls so slot leaks would trip -32000.
+        for i in 0..(MAX_CONCURRENT_TOOL_CALLS + 4) {
+            let id = (i + 10) as u64;
+            let panic_mode = i < MAX_CONCURRENT_TOOL_CALLS + 2;
+            input.push_str(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "appsec_status",
+                        "arguments": { "project": if panic_mode { "PANIC" } else { "OK" } },
+                        "_meta": { "progressToken": format!("tok-{id}") }
+                    }
+                })
+                .to_string(),
+            );
+            input.push('\n');
+        }
+
+        let mut out = Vec::new();
+        serve_with_handler(
+            None,
+            Cursor::new(input.into_bytes()),
+            &mut out,
+            |_name, args, _root, _timeout, _cancelled, _cb| {
+                if args.get("project").and_then(Value::as_str) == Some("PANIC") {
+                    panic!("simulated worker panic");
+                }
+                Ok(ToolExecution {
+                    payload: json!({ "ok": true, "recovered": true }),
+                    summary_note: None,
+                })
+            },
+        )
+        .unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let msgs: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for i in 0..(MAX_CONCURRENT_TOOL_CALLS + 2) {
+            let id = (i + 10) as u64;
+            let resp = msgs
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_u64) == Some(id))
+                .expect("panicking call must emit -32603 response");
+            assert_eq!(resp["error"]["code"], -32603);
+            assert!(
+                !msgs.iter().any(|m| {
+                    m.get("method").and_then(Value::as_str) == Some("notifications/progress")
+                        && m.pointer("/params/progressToken") == Some(&json!(format!("tok-{id}")))
+                        && m.pointer("/params/progress") == Some(&json!(100))
+                }),
+                "panicking call must not emit progress=100"
+            );
+        }
+        for i in (MAX_CONCURRENT_TOOL_CALLS + 2)..(MAX_CONCURRENT_TOOL_CALLS + 4) {
+            let id = (i + 10) as u64;
+            let resp = msgs
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_u64) == Some(id))
+                .expect("post-panic call must succeed without concurrency leak");
+            assert_eq!(resp["result"]["structuredContent"]["recovered"], true);
+        }
+    }
+
+    #[test]
+    fn out_of_order_roots_responses_null_id_responses_init_reset_and_portfolio_empty_projects() {
+        let tmp = TempDir::new().unwrap();
+        let repo_old = tmp.path().join("repo-old");
+        let repo_new = tmp.path().join("repo-new");
+        fs::create_dir_all(&repo_old).unwrap();
+        fs::create_dir_all(&repo_new).unwrap();
+        let uri_old = format!("file://{}", repo_old.display());
+        let uri_new = format!("file://{}", repo_new.display());
+
+        let mut input = String::new();
+        // 1. Non-object capabilities.roots must NOT trigger roots/list on initialized.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"roots":null}}}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string());
+        input.push('\n');
+        // 2. Re-initialize with object capabilities.roots resets and enables roots/list.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"capabilities":{"roots":{"listChanged":true}}}}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string());
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}).to_string(),
+        );
+        input.push('\n');
+        // 3. Respond to appsec-roots-2 FIRST, then stale appsec-roots-1 SECOND.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":"appsec-roots-2","result":{"roots":[{"uri":uri_new},{"uri":uri_old}]}}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":"appsec-roots-1","result":{"roots":[{"uri":uri_old}]}})
+                .to_string(),
+        );
+        input.push('\n');
+        // 4. Client error/response frames with id: null or missing/float id must not emit -32600.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"client err"}})
+                .to_string(),
+        );
+        input.push('\n');
+        input.push_str(&json!({"jsonrpc":"2.0","result":{"ok":true}}).to_string());
+        input.push('\n');
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":1.5,"error":{"code":-1,"message":"x"}}).to_string(),
+        );
+        input.push('\n');
+        // 5. appsec_status confirms stale appsec-roots-1 did NOT overwrite repo_new.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"appsec_status","arguments":{}}}).to_string(),
+        );
+        input.push('\n');
+        // 6. appsec_portfolio with explicit empty "projects": [] injects all negotiated multi-roots.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"appsec_portfolio","arguments":{"projects":[]}}}).to_string(),
+        );
+        input.push('\n');
+        // 7. Re-initialize without roots resets client_supports_roots to false and roots to default.
+        input.push_str(
+            &json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{}}).to_string(),
+        );
+        input.push('\n');
+        input.push_str(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string());
+        input.push('\n');
+
+        let mut out = Vec::new();
+        serve_with_handler(
+            None,
+            Cursor::new(input.into_bytes()),
+            &mut out,
+            |name, args, root, _timeout, _cancelled, _cb| {
+                Ok(ToolExecution {
+                    payload: json!({
+                        "ok": true,
+                        "tool": name,
+                        "root": root.map(|p| p.display().to_string()),
+                        "projects": args.get("projects").cloned().unwrap_or(Value::Null),
+                    }),
+                    summary_note: None,
+                })
+            },
+        )
+        .unwrap();
+
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // Only 2 roots/list requests (for id=2's initialized + list_changed), none for id=1 or id=5.
+        let roots_reqs: Vec<&Value> = resps
+            .iter()
+            .filter(|r| r.get("method").and_then(Value::as_str) == Some("roots/list"))
+            .collect();
+        assert_eq!(roots_reqs.len(), 2);
+        // Zero -32600 errors for client response/error frames.
+        assert!(
+            !resps
+                .iter()
+                .any(|r| r.pointer("/error/code") == Some(&json!(-32600)))
+        );
+
+        let canon_new = fs::canonicalize(&repo_new).unwrap().display().to_string();
+        let canon_old = fs::canonicalize(&repo_old).unwrap().display().to_string();
+        let r3 = resps.iter().find(|r| r["id"] == 3).unwrap();
+        assert_eq!(r3["result"]["structuredContent"]["root"], canon_new);
+        let r4 = resps.iter().find(|r| r["id"] == 4).unwrap();
+        assert_eq!(
+            r4["result"]["structuredContent"]["projects"],
+            json!([canon_new, canon_old])
+        );
+        let r5 = resps.iter().find(|r| r["id"] == 5).unwrap();
+        assert!(
+            r5["result"]["result"].is_null()
+                && r5["result"]["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("roots_aware=false")
+        );
+
+        // Non-object shrink_json_value_for_budget stays within max_bytes.
+        let mut big_arr = json!(vec!["x".repeat(500); 500]);
+        shrink_json_value_for_budget(&mut big_arr, 2048);
+        assert!(serde_json::to_vec(&big_arr).unwrap().len() <= 2048);
+        let mut big_str = json!("y".repeat(4096));
+        shrink_json_value_for_budget(&mut big_str, 512);
+        assert!(serde_json::to_vec(&big_str).unwrap().len() <= 512);
     }
 }

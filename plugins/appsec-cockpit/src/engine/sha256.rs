@@ -174,9 +174,11 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("Failed reading `{}`: {e}", path.display()))?;
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed reading `{}`: {e}", path.display())),
+        };
         if n == 0 {
             break;
         }

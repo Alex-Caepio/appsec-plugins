@@ -2,6 +2,21 @@
     window.parent.postMessage(msg, "*");
   }
 
+  function collectActiveProgressTokens() {
+    const tokens = new Set();
+    if (state.pending instanceof Map) {
+      for (const p of state.pending.values()) {
+        if (p && p.progressToken != null) tokens.add(String(p.progressToken));
+      }
+    }
+    if (state._hostToolRuns instanceof Map) {
+      for (const hr of state._hostToolRuns.values()) {
+        if (hr && hr.progressToken != null) tokens.add(String(hr.progressToken));
+      }
+    }
+    return tokens;
+  }
+
   function updateLoadingProgressNote(params) {
     const noteEl = document.getElementById("loading-progress-note");
     if (!noteEl) return;
@@ -11,6 +26,30 @@
       syncLoadingIndicator();
       return;
     }
+    const hasHostRuns = Boolean(state._hostToolRunning || (state._hostToolRuns instanceof Map && state._hostToolRuns.size > 0));
+    let hasToolPending = false;
+    if (state.pending instanceof Map) {
+      for (const p of state.pending.values()) {
+        if (p && (p.cancellable || p.method === "tools/call" || p.progressToken != null)) {
+          hasToolPending = true;
+          break;
+        }
+      }
+    }
+    const hasActiveRun = state.inFlightCount > 0 || state.isToolRunning || hasHostRuns || hasToolPending;
+    if (!hasActiveRun) return;
+
+    const rawTok = params.progressToken !== undefined
+      ? params.progressToken
+      : (params._meta && params._meta.progressToken);
+    const activeTokens = collectActiveProgressTokens();
+    if (rawTok != null) {
+      if (activeTokens.size > 0 && !activeTokens.has(String(rawTok))) return;
+      if (activeTokens.size === 0 && !hasHostRuns) return;
+    } else if (activeTokens.size > 0 && !hasHostRuns) {
+      return;
+    }
+
     const msg = params.message != null ? String(params.message).trim() : "";
     const prog = Number(params.progress);
     const total = Number(params.total);
@@ -45,8 +84,17 @@
         }
       }
     }
-    if (!hasCancellable && state._hostToolRunning && state._hostToolRequestId != null) {
-      hasCancellable = true;
+    if (!hasCancellable && (state._hostToolRunning || (state._hostToolRuns instanceof Map && state._hostToolRuns.size > 0))) {
+      if (state._hostToolRequestId != null) {
+        hasCancellable = true;
+      } else if (state._hostToolRuns instanceof Map) {
+        for (const hr of state._hostToolRuns.values()) {
+          if (hr && hr.requestId != null) {
+            hasCancellable = true;
+            break;
+          }
+        }
+      }
     }
     if (bar) {
       bar.classList.toggle("hidden", !active);
@@ -67,7 +115,8 @@
   }
 
   function refreshToolRunningState() {
-    const active = Boolean(state._hostToolRunning || (state._activeToolRuns && state._activeToolRuns.size > 0));
+    const hasHostRuns = Boolean(state._hostToolRunning || (state._hostToolRuns instanceof Map && state._hostToolRuns.size > 0));
+    const active = Boolean(hasHostRuns || (state._activeToolRuns && state._activeToolRuns.size > 0));
     if (state.toolRunningTimer) {
       clearTimeout(state.toolRunningTimer);
       state.toolRunningTimer = null;
@@ -84,6 +133,7 @@
           }
           state._hostToolRunning = false;
           state._hostToolRequestId = null;
+          if (state._hostToolRuns instanceof Map) state._hostToolRuns.clear();
           if (state._activeToolRuns) state._activeToolRuns.clear();
           state.isToolRunning = false;
           syncLoadingIndicator();
@@ -95,6 +145,78 @@
       armWatchdog();
     }
     syncLoadingIndicator();
+  }
+
+  function getPrimaryHostRequestId() {
+    if (state._hostToolRuns instanceof Map) {
+      let lastId = null;
+      for (const hr of state._hostToolRuns.values()) {
+        if (hr && hr.requestId != null) lastId = hr.requestId;
+      }
+      if (lastId != null) return lastId;
+    }
+    return null;
+  }
+
+  function beginHostToolRun(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    if (!(state._hostToolRuns instanceof Map)) state._hostToolRuns = new Map();
+    const reqId = o.requestId != null ? o.requestId : null;
+    const toolName = o.toolName ? String(o.toolName) : "";
+    const key = reqId != null ? ("id:" + String(reqId)) : (toolName ? ("tool:" + toolName) : "default");
+    let inheritedTok = null;
+    if (reqId != null) {
+      for (const candKey of ["default", toolName ? ("tool:" + toolName) : ""]) {
+        if (!candKey || !state._hostToolRuns.has(candKey)) continue;
+        const prev = state._hostToolRuns.get(candKey);
+        if (prev && prev.requestId == null) {
+          if (inheritedTok == null && prev.progressToken != null) inheritedTok = prev.progressToken;
+          state._hostToolRuns.delete(candKey);
+        }
+      }
+    } else if (toolName && state._hostToolRuns.has("default")) {
+      const prevDef = state._hostToolRuns.get("default");
+      if (prevDef && prevDef.requestId == null) {
+        if (prevDef.progressToken != null) inheritedTok = prevDef.progressToken;
+        state._hostToolRuns.delete("default");
+      }
+    }
+    state._hostToolRuns.set(key, {
+      key,
+      requestId: reqId,
+      toolName,
+      progressToken: o.progressToken != null ? String(o.progressToken) : inheritedTok,
+      startedAt: Date.now()
+    });
+    state._hostToolRunning = state._hostToolRuns.size > 0;
+    state._hostToolRequestId = getPrimaryHostRequestId();
+    refreshToolRunningState();
+    return key;
+  }
+
+  function endHostToolRun(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    if (!(state._hostToolRuns instanceof Map)) state._hostToolRuns = new Map();
+    const reqId = o.requestId != null ? o.requestId : null;
+    const tname = o.toolName ? String(o.toolName) : "";
+    if (o.key && state._hostToolRuns.has(o.key)) {
+      state._hostToolRuns.delete(o.key);
+    } else if (reqId != null || tname) {
+      if (reqId != null) state._hostToolRuns.delete("id:" + String(reqId));
+      for (const [k, hr] of Array.from(state._hostToolRuns.entries())) {
+        if (!hr) continue;
+        if (reqId != null && hr.requestId == null && (k === "default" || (tname && hr.toolName === tname))) {
+          state._hostToolRuns.delete(k);
+        } else if (reqId == null && tname && (hr.toolName === tname || (hr.requestId == null && k === "default"))) {
+          state._hostToolRuns.delete(k);
+        }
+      }
+    } else {
+      state._hostToolRuns.clear();
+    }
+    state._hostToolRunning = state._hostToolRuns.size > 0;
+    state._hostToolRequestId = getPrimaryHostRequestId();
+    refreshToolRunningState();
   }
 
   function beginToolRun() {
@@ -112,10 +234,12 @@
     refreshToolRunningState();
   }
 
-  function setToolRunning(running) {
-    state._hostToolRunning = Boolean(running);
-    if (!running) state._hostToolRequestId = null;
-    refreshToolRunningState();
+  function setToolRunning(running, opts) {
+    if (running) {
+      beginHostToolRun(opts || (state._hostToolRequestId != null ? { requestId: state._hostToolRequestId } : {}));
+    } else {
+      endHostToolRun(opts || {});
+    }
   }
 
   function applyBusyState(force) {
@@ -151,6 +275,7 @@
     const o = opts || {};
     const cancellable = Boolean(o.cancellable);
     const toolName = o.toolName ? String(o.toolName) : "";
+    const progressToken = o.progressToken != null ? String(o.progressToken) : null;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (state.pending.has(id)) {
@@ -166,7 +291,7 @@
           reject(new Error("Request timed out (" + method + ")."));
         }
       }, REQUEST_TIMEOUT_MS);
-      state.pending.set(id, { id, resolve, reject, timer, method, toolName, cancellable });
+      state.pending.set(id, { id, resolve, reject, timer, method, toolName, cancellable, progressToken });
       if (cancellable) syncLoadingIndicator();
       postRpc({ jsonrpc: "2.0", id, method, params: params || {} });
     });
@@ -195,21 +320,30 @@
       err.isCancelled = true;
       entry.reject(err);
     }
-    if (state._hostToolRunning) {
-      if (state._hostToolRequestId != null) {
-        try {
-          postRpc({
-            jsonrpc: "2.0",
-            method: "notifications/cancelled",
-            params: { requestId: state._hostToolRequestId, reason: why }
-          });
-        } catch (_) {}
+    const hostReqIds = new Set();
+    const hadHostRuns = Boolean(state._hostToolRunning || (state._hostToolRuns instanceof Map && state._hostToolRuns.size > 0));
+    if (state._hostToolRuns instanceof Map) {
+      for (const hr of state._hostToolRuns.values()) {
+        if (hr && hr.requestId != null) hostReqIds.add(hr.requestId);
       }
+      state._hostToolRuns.clear();
+    }
+    if (state._hostToolRequestId != null) hostReqIds.add(state._hostToolRequestId);
+    for (const hid of hostReqIds) {
+      try {
+        postRpc({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: hid, reason: why }
+        });
+      } catch (_) {}
+    }
+    if (hadHostRuns) {
       state._hostToolRunning = false;
       state._hostToolRequestId = null;
       refreshToolRunningState();
     }
-    if (cancelledEntries.length || !state.isToolRunning) {
+    if (cancelledEntries.length || hadHostRuns || !state.isToolRunning) {
       updateLoadingProgressNote(null);
       setStatus("Cancelled", "warning");
       showToast("Operation cancelled", "warning");
@@ -217,7 +351,7 @@
       applyBusyState(state.inFlightCount > 0);
       requestNotifySize();
     }
-    return cancelledEntries.length > 0;
+    return cancelledEntries.length > 0 || hadHostRuns;
   }
 
   let notifySizeRafId = 0;
@@ -312,6 +446,8 @@
       syncFullscreenUi();
       return state.displayMode || "inline";
     }
+    const modeReqSeq = ++state._displayModeSeq;
+    const startHostCtxSeq = state._hostContextSeq || 0;
     const prevMode = state.displayMode || "inline";
     const prevFs = Boolean(state.isFullscreen);
     const prevCtxMode = state.hostContext && state.hostContext.displayMode;
@@ -324,6 +460,9 @@
     requestNotifySize();
     try {
       const res = await sendRequest("ui/request-display-mode", { mode: nextMode });
+      if (modeReqSeq !== state._displayModeSeq || startHostCtxSeq !== (state._hostContextSeq || 0)) {
+        return state.displayMode;
+      }
       if (res && typeof res.mode === "string") {
         state.displayMode = res.mode;
         state.isFullscreen = res.mode === "fullscreen";
@@ -335,6 +474,9 @@
       }
       return state.displayMode;
     } catch (_) {
+      if (modeReqSeq !== state._displayModeSeq || startHostCtxSeq !== (state._hostContextSeq || 0)) {
+        return state.displayMode;
+      }
       state.displayMode = prevMode;
       state.isFullscreen = prevFs;
       if (state.hostContext && typeof state.hostContext === "object") {
@@ -349,6 +491,9 @@
 
   function applyHostContext(ctx) {
     if (!ctx || typeof ctx !== "object") return;
+    if (typeof ctx.displayMode === "string" || ctx.availableDisplayModes !== undefined) {
+      state._hostContextSeq = (state._hostContextSeq || 0) + 1;
+    }
     const prevStyles = (state.hostContext && state.hostContext.styles) || {};
     state.hostContext = Object.assign({}, state.hostContext, ctx, {
       styles: ctx.styles ? Object.assign({}, prevStyles, ctx.styles) : prevStyles
@@ -431,11 +576,13 @@
     const silent = Boolean(opts && opts.silent);
     if (!silent) setBusy(1);
     const params = { name, arguments: args || {} };
+    let progressToken = null;
     if (!silent) {
-      params._meta = { progressToken: "cockpit-" + state.nextId };
+      progressToken = "cockpit-" + state.nextId;
+      params._meta = { progressToken };
     }
     try {
-      return await sendRequest("tools/call", params, { cancellable: !silent, toolName: name });
+      return await sendRequest("tools/call", params, { cancellable: !silent, toolName: name, progressToken });
     } finally {
       if (!silent) setBusy(-1);
     }
@@ -626,7 +773,9 @@
             project: parsed.project || state.projectPath || undefined,
             state_dir: parsed.state_dir || state.stateDir || undefined
           }, gs);
-          if (typeof hydrateGatePolicyFromPayload === "function") hydrateGatePolicyFromPayload(state.tabData.gate);
+          if (state.tabData.gate.policy && !state._gatePolicyUserModified && typeof hydrateGatePolicyFromPolicy === "function") {
+            hydrateGatePolicyFromPolicy(state.tabData.gate.policy);
+          }
           state.tabTimestamps.gate = gateTs;
           markTabDirty("overview");
         } else {
@@ -637,7 +786,9 @@
           if ((!Array.isArray(g.violations) || !g.violations.length) && Array.isArray(gs.violations) && gs.violations.length) {
             g.violations = gs.violations;
           }
-          if (typeof hydrateGatePolicyFromPayload === "function") hydrateGatePolicyFromPayload(g);
+          if (g.policy && !state._gatePolicyUserModified && typeof hydrateGatePolicyFromPolicy === "function") {
+            hydrateGatePolicyFromPolicy(g.policy);
+          }
           if (!state.tabTimestamps.gate && gs.cached_at) state.tabTimestamps.gate = gateTs;
         }
       }
@@ -888,7 +1039,7 @@
       return;
     }
     if (item.uri && typeof openFileInAuxPane === "function") {
-      openFileInAuxPane(item.uri, null);
+      openFileInAuxPane(item.uri, { baseDir: item.baseDir || state.projectPath || state.stateDir || "" });
       return;
     }
     if (item.text) {
@@ -1011,11 +1162,14 @@
       showToast("Unpinned " + (item.label || "item"), "info");
     } else {
       let uri = item.uri || null;
+      let baseDir = item.baseDir || "";
       if (!uri && item.file && state.projectPath) {
         uri = buildSafeFileUri(item.file, state.projectPath);
+        if (uri) baseDir = state.projectPath;
       }
       if (!uri && item.artifactPath && state.stateDir) {
         uri = buildSafeFileUri(item.artifactPath, state.stateDir);
+        if (uri) baseDir = state.stateDir;
       }
       state.pinnedContext.push({
         key: item.key,
@@ -1023,6 +1177,7 @@
         label: item.label || item.key,
         text: item.text,
         uri: uri || undefined,
+        baseDir: baseDir || undefined,
         resourceName: item.resourceName || (item.file ? basenamePath(item.file) : (item.artifactPath ? basenamePath(item.artifactPath) : undefined))
       });
       await syncPinnedModelContext();
@@ -1117,10 +1272,11 @@
       role: "user",
       content: [{ type: "text", text: bodyText }]
     };
+    const targetConvId = opts.conversationId || state.activeAiConversationId || "";
     if (opts.newThread) {
       params._meta = { "com.google.antigravity/message": { target: "new" } };
-    } else if (opts.conversationId) {
-      params._meta = { "com.google.antigravity/message": { conversationId: String(opts.conversationId) } };
+    } else if (targetConvId) {
+      params._meta = { "com.google.antigravity/message": { conversationId: String(targetConvId) } };
     }
     try {
       const resp = await sendRequest("ui/message", params);
