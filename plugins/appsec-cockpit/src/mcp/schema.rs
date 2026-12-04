@@ -543,7 +543,7 @@ pub fn tools_list() -> Vec<Value> {
                     "type": "object",
                     "description": "Saved Gate Policy builder configuration.",
                     "properties": {
-                        "fail_on": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+                        "fail_on": {"type": "string", "enum": ["", "critical", "high", "medium", "low"]},
                         "fail_on_kev": {"type": "boolean"},
                         "fail_on_epss": {"description": "Optional EPSS threshold string or number."},
                         "fail_on_sla_breach": {"type": "boolean"},
@@ -616,7 +616,13 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
                 .as_str()
                 .ok_or_else(|| format!("Argument `{key}` must be a string."))?;
             let min_len = prop.get("minLength").and_then(Value::as_u64).unwrap_or(0);
-            if (min_len > 0 || prop.get("enum").is_some()) && s.trim().is_empty() {
+            let allows_empty_enum = prop
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("")));
+            if (min_len > 0 || (prop.get("enum").is_some() && !allows_empty_enum))
+                && s.trim().is_empty()
+            {
                 return Err(format!("Argument `{key}` must be a non-empty string."));
             }
             if min_len > 1 && s.chars().count() < min_len as usize {
@@ -1276,6 +1282,8 @@ mod tests {
             .is_ok()
         );
         assert!(validate_args(ui_set, &json!({ "savedPresets": [{ "id": "p1" }] })).is_err());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on": "" } })).is_ok());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on": " " } })).is_err());
         assert!(validate_args(ui_set, &json!({ "gatePolicy": { "unknown_key": 1 } })).is_err());
         assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on": "info" } })).is_err());
         assert!(validate_args(ui_set, &json!({ "uiPrefs": { "diffMode": "bogus" } })).is_err());
