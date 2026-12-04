@@ -164,11 +164,28 @@
     const reqId = o.requestId != null ? o.requestId : null;
     const toolName = o.toolName ? String(o.toolName) : "";
     const key = reqId != null ? ("id:" + String(reqId)) : (toolName ? ("tool:" + toolName) : "default");
+    let inheritedTok = null;
+    if (reqId != null) {
+      for (const candKey of ["default", toolName ? ("tool:" + toolName) : ""]) {
+        if (!candKey || !state._hostToolRuns.has(candKey)) continue;
+        const prev = state._hostToolRuns.get(candKey);
+        if (prev && prev.requestId == null) {
+          if (inheritedTok == null && prev.progressToken != null) inheritedTok = prev.progressToken;
+          state._hostToolRuns.delete(candKey);
+        }
+      }
+    } else if (toolName && state._hostToolRuns.has("default")) {
+      const prevDef = state._hostToolRuns.get("default");
+      if (prevDef && prevDef.requestId == null) {
+        if (prevDef.progressToken != null) inheritedTok = prevDef.progressToken;
+        state._hostToolRuns.delete("default");
+      }
+    }
     state._hostToolRuns.set(key, {
       key,
       requestId: reqId,
       toolName,
-      progressToken: o.progressToken != null ? String(o.progressToken) : null,
+      progressToken: o.progressToken != null ? String(o.progressToken) : inheritedTok,
       startedAt: Date.now()
     });
     state._hostToolRunning = state._hostToolRuns.size > 0;
@@ -180,14 +197,19 @@
   function endHostToolRun(opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     if (!(state._hostToolRuns instanceof Map)) state._hostToolRuns = new Map();
+    const reqId = o.requestId != null ? o.requestId : null;
+    const tname = o.toolName ? String(o.toolName) : "";
     if (o.key && state._hostToolRuns.has(o.key)) {
       state._hostToolRuns.delete(o.key);
-    } else if (o.requestId != null) {
-      state._hostToolRuns.delete("id:" + String(o.requestId));
-    } else if (o.toolName) {
-      const tname = String(o.toolName);
+    } else if (reqId != null || tname) {
+      if (reqId != null) state._hostToolRuns.delete("id:" + String(reqId));
       for (const [k, hr] of Array.from(state._hostToolRuns.entries())) {
-        if (hr && hr.toolName === tname) state._hostToolRuns.delete(k);
+        if (!hr) continue;
+        if (reqId != null && hr.requestId == null && (k === "default" || (tname && hr.toolName === tname))) {
+          state._hostToolRuns.delete(k);
+        } else if (reqId == null && tname && (hr.toolName === tname || (hr.requestId == null && k === "default"))) {
+          state._hostToolRuns.delete(k);
+        }
       }
     } else {
       state._hostToolRuns.clear();

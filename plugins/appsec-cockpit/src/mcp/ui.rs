@@ -148,6 +148,22 @@ struct HtmlSection<'a> {
     text: &'a str,
 }
 
+fn find_html_comment_end(s: &str, lt: usize) -> Option<usize> {
+    let after = s.get(lt + 4..)?;
+    if after.starts_with('>') {
+        return Some(lt + 5);
+    }
+    if after.starts_with("->") {
+        return Some(lt + 6);
+    }
+    let end_std = after.find("-->").map(|r| lt + 4 + r + 3);
+    let end_bang = after.find("--!>").map(|r| lt + 4 + r + 4);
+    match (end_std, end_bang) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn find_next_rawtext_open(lower_html: &str, start: usize) -> Option<(usize, &'static str, bool)> {
     let bytes = lower_html.as_bytes();
     let mut pos = start;
@@ -155,9 +171,9 @@ fn find_next_rawtext_open(lower_html: &str, start: usize) -> Option<(usize, &'st
         let rel = lower_html[pos..].find('<')?;
         let lt = pos + rel;
         let rest = &lower_html[lt..];
-        if let Some(after_comment) = rest.strip_prefix("<!--") {
-            if let Some(end_rel) = after_comment.find("-->") {
-                pos = lt + 4 + end_rel + 3;
+        if rest.starts_with("<!--") {
+            if let Some(end) = find_html_comment_end(lower_html, lt) {
+                pos = end;
                 continue;
             }
             return None;
@@ -287,32 +303,28 @@ fn decode_html_entities(input: &str) -> String {
                 let is_hex = matches!(bytes.get(i + 2), Some(b'x' | b'X'));
                 let mut j = i + if is_hex { 3 } else { 2 };
                 let start_digits = j;
-                let max_digits = if is_hex { 6 } else { 7 };
-                while j < bytes.len() && j - start_digits < max_digits {
-                    let ok = if is_hex {
-                        bytes[j].is_ascii_hexdigit()
-                    } else {
-                        bytes[j].is_ascii_digit()
-                    };
-                    if !ok {
+                let radix = if is_hex { 16u32 } else { 10u32 };
+                let mut code = 0u32;
+                while j < bytes.len() {
+                    let Some(d) = (bytes[j] as char).to_digit(radix) else {
                         break;
+                    };
+                    code = code.saturating_mul(radix).saturating_add(d);
+                    if code > 0x10_FFFF {
+                        code = 0x11_0000;
                     }
                     j += 1;
                 }
                 if j > start_digits {
-                    let radix = if is_hex { 16 } else { 10 };
-                    if let Ok(code) = u32::from_str_radix(&input[start_digits..j], radix)
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        if ch != '\0' {
-                            out.push(ch);
-                        }
-                        if bytes.get(j) == Some(&b';') {
-                            j += 1;
-                        }
-                        i = j;
-                        continue;
+                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    if ch != '\0' {
+                        out.push(ch);
                     }
+                    if bytes.get(j) == Some(&b';') {
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
                 }
             } else if let Some(semi_rel) = input[i + 1..].find(';')
                 && semi_rel > 0
@@ -492,7 +504,12 @@ fn extract_inline_style_values(tag: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if lower[i..].starts_with("style")
+        if !b.is_ascii() {
+            let ch_len = lower[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+            continue;
+        }
+        if bytes[i..].starts_with(b"style")
             && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/')
         {
             let mut k = i + 5;
@@ -571,8 +588,8 @@ fn verify_markup_invariants(markup: &str) -> Result<(), String> {
         };
         let lt = i + rel_lt;
         if markup[lt..].starts_with("<!--") {
-            if let Some(end_rel) = markup[lt + 4..].find("-->") {
-                i = lt + 4 + end_rel + 3;
+            if let Some(end) = find_html_comment_end(markup, lt) {
+                i = end;
                 continue;
             }
             break;
@@ -1014,6 +1031,22 @@ mod tests {
                 "css_comment_word_break",
                 "<html><style>td { word-break: /*x*/ break-word; }</style></html>",
             ),
+            (
+                "utf8_attr_inline_style_url",
+                "<html><div data-é=1 style=\"background: url(//evil.example/x.png)\">x</div></html>",
+            ),
+            (
+                "abrupt_comment_close_style_and_data",
+                "<html><!--><style>@import '//evil';</style><iframe src='data:text/html,x'></iframe><!-- --></html>",
+            ),
+            (
+                "abrupt_comment_triple_dash_close",
+                "<html><!---><script>new WebSocket('wss://evil.example');</script><!-- --></html>",
+            ),
+            (
+                "leading_zero_entity_data_uri",
+                "<html><iframe src=\"&#0000000100;&#0000000097;&#0000000116;&#0000000097;:text/html,x\"></iframe></html>",
+            ),
         ];
 
         let tmp = TempDir::new().unwrap();
@@ -1097,7 +1130,7 @@ mod tests {
     #[test]
     fn html_invariants_allow_valid_inline_js_and_catch_script_tag_edge_cases() {
         let valid_html = "<!DOCTYPE html><html><head><style>.a{color:red;content:\"\\00a0\";}</style></head>\
-            <body><!-- // html comment --><div data-tab=\"overview\" style=\"overflow-wrap: break-word; word-break: normal;\">ok</div>\
+            <body><!-- // html comment --><div data-é=1 data-tab=\"overview\" style=\"overflow-wrap: break-word; word-break: normal;\">ok</div>\
             <script>const obj = { data: 123 }; const unc = \"//\" + \"srv\"; const rep = \"</style>\";</script></body></html>";
         verify_cockpit_html_invariants(valid_html).unwrap();
 

@@ -629,7 +629,10 @@ fn minify_js(src: &str) -> String {
                         in_fn_expr_header = false;
                     }
                     b'?' => {
-                        if bytes.get(i + 1) != Some(&b'.') {
+                        if bytes.get(i + 1) == Some(&b'?') {
+                            line_buf.push('?');
+                            i += 1;
+                        } else if bytes.get(i + 1) != Some(&b'.') {
                             ternary_depth += 1;
                         }
                         after_dot = false;
