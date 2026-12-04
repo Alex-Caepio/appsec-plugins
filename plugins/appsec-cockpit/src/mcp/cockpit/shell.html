@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AppSec Cockpit</title>
+<style>
+/* __COCKPIT_CSS__ */
+</style>
+</head>
+<body>
+<main id="app">
+  <div class="header">
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"></path>
+        <path d="M9 12l2 2 4-4"></path>
+      </svg>
+      <span>AppSec Cockpit</span>
+      <span class="mono muted">v__APPSEC_VERSION__</span>
+      <span id="status-pill" class="pill" role="status" aria-live="polite">Ready</span>
+    </div>
+    <div class="header-meta">
+      <span id="pinned-ctx-slot" class="hidden"></span>
+      <span id="ai-threads-slot" class="hidden"></span>
+      <div id="meta-line" class="header-meta"></div>
+      <div class="header-kbd-actions">
+        <button type="button" id="cmd-palette-btn" class="kbd-trigger" title="Open Command Palette (Ctrl/Cmd+K)" aria-label="Open Command Palette">Commands <kbd class="kbd">⌘K</kbd></button>
+        <button type="button" id="fullscreen-btn" class="kbd-trigger" title="Toggle Fullscreen (f)" aria-label="Toggle Fullscreen" aria-pressed="false">⤢</button>
+        <button type="button" id="shortcuts-btn" class="kbd-trigger" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">?</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="loading-shell" class="loading-shell">
+    <div id="loading-bar" class="loading-bar hidden" aria-hidden="true"><div class="loading-bar-fill"></div></div>
+    <div id="loading-progress-note" class="loading-progress-note hidden" aria-live="polite"></div>
+    <button type="button" id="loading-cancel-btn" class="compact danger hidden" title="Cancel running operation">Cancel</button>
+  </div>
+  <div id="banner" class="banner hidden" role="alert" aria-live="assertive"></div>
+
+  <div id="controls" class="toolbar hidden">
+    <label for="project-input" class="sr-only">Target repository directory path</label>
+    <input id="project-input" type="text" class="toolbar-input-grow" placeholder="/path/to/target-repo" title="Target repository directory path" />
+    <button type="button" class="cta busy-lock" data-tool="appsec_scan">Scan</button>
+    <details id="more-tools-menu" class="menu-dropdown">
+      <summary class="menu-trigger" aria-haspopup="menu" aria-expanded="false">Tools ▾</summary>
+      <div class="menu-popover" role="menu">
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_gate">Gate</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_domain_audit">Domain Audit</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_redteam">Red-Team</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_crosswalk" data-asvs="asvs_v5">ASVS Crosswalk</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_portfolio">Portfolio</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_status">Status</button>
+        <button type="button" role="menuitem" id="tool-ensure-engine-btn" class="busy-lock" data-tool="appsec_ensure_engine">Ensure Engine</button>
+        <button type="button" role="menuitem" id="tool-diff-scan-btn" class="busy-lock">Diff Scan…</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_sarif">Export SARIF</button>
+        <button type="button" role="menuitem" id="tool-export-report-btn">Export Report…</button>
+      </div>
+    </details>
+  </div>
+
+  <div id="diff-scan-bar" class="card hidden mb-8 p-8">
+    <div class="toolbar mb-0">
+      <span class="text-sm fw-600">Differential Scan</span>
+      <label for="diff-base-input" class="sr-only">Git base ref or commit</label>
+      <input id="diff-base-input" type="text" list="git-ref-list" class="toolbar-input-compact" placeholder="Base ref (e.g. HEAD~1, main)" title="Git base ref or commit" />
+      <label for="diff-target-input" class="sr-only">Git target ref or commit</label>
+      <input id="diff-target-input" type="text" class="toolbar-input-compact" placeholder="Target ref (optional)" title="Git target ref (default workspace)" />
+      <label for="diff-baseline-input" class="sr-only">Baseline SARIF 2.1.0 or scan JSON file path</label>
+      <input id="diff-baseline-input" type="text" list="baseline-path-list" class="toolbar-input-grow" placeholder="Baseline SARIF/JSON (optional)" title="Baseline SARIF 2.1.0 or scan JSON file path" />
+      <label for="diff-vex-input" class="sr-only">CycloneDX VEX or OpenVEX document path</label>
+      <input id="diff-vex-input" type="text" list="vex-path-list" class="toolbar-input-compact" placeholder="VEX doc path (optional)" title="CycloneDX VEX / OpenVEX document path" />
+      <label class="inline-check"><input id="diff-new-only" type="checkbox" checked /> <span>New only</span></label>
+      <label class="inline-check"><input id="diff-ignore-vex" type="checkbox" /> <span>Ignore VEX not_affected</span></label>
+      <button type="button" id="diff-scan-run-btn" class="compact primary busy-lock">Run Diff Scan</button>
+      <button type="button" id="diff-scan-close-btn" class="compact">Cancel</button>
+    </div>
+  </div>
+
+  <div id="sarif-export-bar" class="banner info hidden flex-row flex-wrap items-center justify-between gap-8"></div>
+  <div id="report-export-bar" class="banner info hidden flex-row flex-wrap items-center justify-between gap-8"></div>
+
+  <div class="tabs" id="tabs" role="tablist" aria-label="AppSec Cockpit Views">
+    <button id="tab-btn-overview" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-tab="overview">Overview</button>
+    <button id="tab-btn-findings" class="tab" role="tab" aria-selected="false" aria-controls="tab-findings" tabindex="-1" data-tab="findings">Findings <span id="tab-count-findings" class="tab-count hidden"></span></button>
+    <button id="tab-btn-crosswalk" class="tab" role="tab" aria-selected="false" aria-controls="tab-crosswalk" tabindex="-1" data-tab="crosswalk">ASVS &amp; Crosswalk <span id="tab-count-crosswalk" class="tab-count hidden"></span></button>
+    <button id="tab-btn-remediation" class="tab" role="tab" aria-selected="false" aria-controls="tab-remediation" tabindex="-1" data-tab="remediation">Remediation &amp; DSSE <span id="tab-count-remediation" class="tab-count hidden"></span></button>
+    <button id="tab-btn-audits" class="tab" role="tab" aria-selected="false" aria-controls="tab-audits" tabindex="-1" data-tab="audits">Audits &amp; Verify <span id="tab-count-audits" class="tab-count hidden"></span></button>
+    <button id="tab-btn-portfolio" class="tab" role="tab" aria-selected="false" aria-controls="tab-portfolio" tabindex="-1" data-tab="portfolio">Portfolio <span id="tab-count-portfolio" class="tab-count hidden"></span></button>
+  </div>
+
+  <section id="tab-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></section>
+  <section id="tab-findings" class="hidden" role="tabpanel" aria-labelledby="tab-btn-findings"></section>
+  <section id="tab-crosswalk" class="hidden" role="tabpanel" aria-labelledby="tab-btn-crosswalk"></section>
+  <section id="tab-remediation" class="hidden" role="tabpanel" aria-labelledby="tab-btn-remediation"></section>
+  <section id="tab-audits" class="hidden" role="tabpanel" aria-labelledby="tab-btn-audits"></section>
+  <section id="tab-portfolio" class="hidden" role="tabpanel" aria-labelledby="tab-btn-portfolio"></section>
+  <div id="sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <datalist id="baseline-path-list"></datalist>
+  <datalist id="vex-path-list"></datalist>
+  <datalist id="git-ref-list"></datalist>
+</main>
+<div id="ui-toast" class="ui-toast hidden" role="status" aria-live="polite"></div>
+
+<div id="cmd-palette-backdrop" class="modal-backdrop hidden" role="presentation">
+  <div id="cmd-palette" class="modal-dialog cmd-palette" role="dialog" aria-modal="true" aria-labelledby="cmd-palette-title">
+    <div class="modal-header">
+      <span id="cmd-palette-title" class="fw-600">Command Palette</span>
+      <div class="actions-row">
+        <kbd class="kbd">Esc</kbd>
+        <button type="button" id="cmd-palette-close-btn" class="popover-close-btn" aria-label="Close command palette">×</button>
+      </div>
+    </div>
+    <div class="cmd-palette-input-wrap">
+      <label for="cmd-palette-input" class="sr-only">Type a command, tab, preset, or finding</label>
+      <input id="cmd-palette-input" type="text" class="cmd-palette-input" placeholder="Jump to tab, run tool, apply preset, or search finding..." autocomplete="off" />
+    </div>
+    <div id="cmd-palette-list" class="cmd-palette-list" role="listbox" aria-label="Commands"></div>
+    <div class="modal-footer">
+      <span><kbd class="kbd">↑</kbd> <kbd class="kbd">↓</kbd> navigate</span>
+      <span><kbd class="kbd">Enter</kbd> run</span>
+      <span><kbd class="kbd">Esc</kbd> close</span>
+    </div>
+  </div>
+</div>
+
+<div id="shortcuts-backdrop" class="modal-backdrop hidden" role="presentation">
+  <div id="shortcuts-dialog" class="modal-dialog shortcuts-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-dialog-title">
+    <div class="modal-header">
+      <span id="shortcuts-dialog-title" class="fw-600">Keyboard Shortcuts</span>
+      <button type="button" id="shortcuts-close-btn" class="popover-close-btn" aria-label="Close keyboard shortcuts">×</button>
+    </div>
+    <div id="shortcuts-body" class="shortcuts-body" tabindex="0">
+      <div class="shortcut-group">
+        <div class="shortcut-group-title">Global</div>
+        <div class="shortcut-row"><span>Open Command Palette</span><span class="shortcut-keys"><kbd class="kbd">Ctrl</kbd>/<kbd class="kbd">⌘</kbd>+<kbd class="kbd">K</kbd></span></div>
+        <div class="shortcut-row"><span>Toggle Keyboard Shortcuts</span><span class="shortcut-keys"><kbd class="kbd">?</kbd></span></div>
+        <div class="shortcut-row"><span>Toggle Fullscreen</span><span class="shortcut-keys"><kbd class="kbd">f</kbd></span></div>
+        <div class="shortcut-row"><span>Focus Search / Filter Input</span><span class="shortcut-keys"><kbd class="kbd">/</kbd></span></div>
+        <div class="shortcut-row"><span>Close Menu / Dialog / Drawer</span><span class="shortcut-keys"><kbd class="kbd">Esc</kbd></span></div>
+      </div>
+      <div class="shortcut-group">
+        <div class="shortcut-group-title">Lists &amp; Navigation</div>
+        <div class="shortcut-row"><span>Next / Previous Row (Across List Tabs)</span><span class="shortcut-keys"><kbd class="kbd">j</kbd> / <kbd class="kbd">k</kbd></span></div>
+        <div class="shortcut-row"><span>Next / Previous Finding in Open Drawer</span><span class="shortcut-keys"><kbd class="kbd">n</kbd> / <kbd class="kbd">p</kbd></span></div>
+        <div class="shortcut-row"><span>Toggle Selection on Focused Row</span><span class="shortcut-keys"><kbd class="kbd">x</kbd></span></div>
+        <div class="shortcut-row"><span>Open Focused Row / Menu Item</span><span class="shortcut-keys"><kbd class="kbd">Enter</kbd></span></div>
+        <div class="shortcut-row"><span>Switch Cockpit Tabs (when focused)</span><span class="shortcut-keys"><kbd class="kbd">←</kbd> / <kbd class="kbd">→</kbd></span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="copy-fallback-backdrop" class="modal-backdrop hidden" role="presentation">
+  <div id="copy-fallback-dialog" class="modal-dialog copy-fallback-dialog" role="dialog" aria-modal="true" aria-labelledby="copy-fallback-title">
+    <div class="modal-header">
+      <span id="copy-fallback-title" class="fw-600">Copy Text</span>
+      <button type="button" id="copy-fallback-close-btn" class="popover-close-btn" aria-label="Close copy dialog">×</button>
+    </div>
+    <div class="copy-fallback-body">
+      <label for="copy-fallback-text" class="popover-field-label">Clipboard access is restricted. Select and copy manually (<kbd class="kbd">Ctrl</kbd>/<kbd class="kbd">⌘</kbd>+<kbd class="kbd">C</kbd>):</label>
+      <textarea id="copy-fallback-text" class="copy-fallback-text" readonly></textarea>
+    </div>
+    <div class="modal-footer justify-between">
+      <span><kbd class="kbd">Esc</kbd> close</span>
+      <div class="actions-row">
+        <button type="button" id="copy-fallback-select-btn" class="compact primary">Select All</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  "use strict";
+/* __COCKPIT_JS__ */
+})();
+</script>
+</body>
+</html>

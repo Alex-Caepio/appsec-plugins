@@ -5,8 +5,8 @@ use appsec_cockpit::engine::{
 };
 use appsec_cockpit::hooks::policy::check_bash_command;
 use appsec_cockpit::mcp::{
-    UI_MIME_TYPE, UI_PAGE_TOOL_NAME, UI_RESOURCE_URI, call_tool, read_resource, resources_list,
-    tools_list,
+    UI_HISTORY_TOOL_NAME, UI_MIME_TYPE, UI_PAGE_TOOL_NAME, UI_RESOURCE_URI, UI_STATE_GET_TOOL_NAME,
+    UI_STATE_SET_TOOL_NAME, call_tool, read_resource, resources_list, tools_list,
 };
 use serde_json::{Value, json};
 use std::{
@@ -302,6 +302,7 @@ fn engine_locator_priority_path_filter_offline_and_sha256_verification() {
     assert!(check_path.status.success());
     let parsed: Value = serde_json::from_slice(&check_path.stdout).unwrap();
     assert_eq!(parsed["ready"], true);
+    assert_eq!(parsed["engine_ready"], true);
     assert_eq!(parsed["source"], "path_env");
 
     // 4. `APPSEC_INFRA_ENGINE` overrides PATH (and must support `appsec`).
@@ -343,6 +344,7 @@ fn engine_locator_priority_path_filter_offline_and_sha256_verification() {
         );
         let dl_json: Value = serde_json::from_slice(&dl.stdout).unwrap();
         assert_eq!(dl_json["ready"], true);
+        assert_eq!(dl_json["engine_ready"], true);
         assert_eq!(dl_json["source"], "downloaded_release");
         assert_eq!(dl_json["expected_sha256"], INFRA_ENGINE_SHA256);
         let cached = xdg_data.join("appsec-cockpit/v0.1.1/bin/infra-engine");
@@ -742,9 +744,9 @@ fn read_rpc_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
 }
 
 #[test]
-fn mcp_tools_list_has_exact_16_tools_and_protocol_handshake() {
+fn mcp_tools_list_has_exact_20_tools_and_protocol_handshake() {
     let list = tools_list();
-    assert_eq!(list.len(), 16);
+    assert_eq!(list.len(), 20);
     let names: Vec<&str> = list.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -764,7 +766,11 @@ fn mcp_tools_list_has_exact_16_tools_and_protocol_handshake() {
             "appsec_cockpit_url",
             "appsec_cockpit_stop",
             "appsec_ensure_engine",
+            "appsec_threat_model",
             UI_PAGE_TOOL_NAME,
+            UI_STATE_GET_TOOL_NAME,
+            UI_STATE_SET_TOOL_NAME,
+            UI_HISTORY_TOOL_NAME,
         ]
     );
 
@@ -854,7 +860,7 @@ fn mcp_tools_list_has_exact_16_tools_and_protocol_handshake() {
     );
     let list_resp = read_rpc_line(&mut reader);
     assert_eq!(list_resp["id"], 3);
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 20);
 
     // Calling `appsec_status` without explicit `project` inherits `negotiated_root`.
     send_rpc_line(
@@ -1183,6 +1189,18 @@ fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
         }),
     );
     assert_eq!(intel["result"]["isError"], false);
+
+    let tm = rpc(
+        17,
+        "tools/call",
+        json!({
+            "name": "appsec_threat_model",
+            "arguments": { "project": repo }
+        }),
+    );
+    assert_eq!(tm["result"]["isError"], false);
+    assert!(tm["result"]["structuredContent"]["attack_surface_summary"].is_object());
+    assert!(tm["result"]["structuredContent"]["stride_counts"].is_object());
 
     // 8. appsec_cockpit_url -> start=false returns stopped cleanly; if source tree exists, start live server!
     let url_check = rpc(
@@ -3369,4 +3387,621 @@ exit 0
     assert!(html.contains(VERSION));
     assert!(!html.contains("http://"));
     assert!(!html.contains("https://"));
+}
+
+#[test]
+fn wave6_backend_contracts_vex_sarif_path_custody_and_audit_paging() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_data = tmp.path().join("data");
+    let xdg_state = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    let git_repo = tmp.path().join("unregistered-git");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_data).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    make_sample_vuln_repo(&repo);
+    fs::create_dir_all(git_repo.join(".git")).unwrap();
+
+    let mock_engine = tmp.path().join("mock-wave6-engine");
+    write_executable(
+        &mock_engine,
+        r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "Commands: memory, appsec, serve"
+  exit 0
+fi
+if [ "$1" = "appsec" ]; then
+  sub="$2"
+  shift 2
+  case "$sub" in
+    scan)
+      echo '{"ok":true,"findings_count":4,"findings":[{"id":"v1","severity":"high","vex":"not_affected"},{"id":"v2","severity":"high","vex":{"state":"under_investigation"}},{"id":"v3","severity":"medium","properties":{"vex":{"status":"in_triage"}}},{"id":"v4","severity":"high","status":"open"}]}'
+      exit 0
+      ;;
+    sarif)
+      awk 'BEGIN{
+        pad=sprintf("%0700d",0); gsub(/0/,"s",pad);
+        printf "{\"version\":\"2.1.0\",\"runs\":[{\"results\":[";
+        for(i=0;i<1400;i++){
+          if(i>0) printf ",";
+          printf "{\"ruleId\":\"r.%d\",\"message\":{\"text\":\"%s\"}}", i, pad;
+        }
+        printf "]}]}\n";
+      }'
+      exit 0
+      ;;
+    domain-audit)
+      echo '{"ok":true,"checks":[{"id":"da-1","status":"fail","severity":"high"},{"id":"da-2","status":"pass","severity":"low"}]}'
+      exit 0
+      ;;
+    redteam)
+      echo '{"ok":true,"probes":[{"probe_id":"rt-1","verdict":"vulnerable","severity":"critical"},{"probe_id":"rt-2","verdict":"blocked","severity":"info"}]}'
+      exit 0
+      ;;
+    verify-fix)
+      echo '{"ok":true,"closed":true}'
+      exit 0
+      ;;
+    portfolio)
+      echo '{"ok":true,"projects_total":1,"projects":[{"path":"/repos/r-0","open_findings":1}]}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#,
+    );
+
+    let mut mcp = Command::new(bin_path())
+        .arg("mcp")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("APPSEC_INFRA_ENGINE", &mock_engine)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut reader = BufReader::new(mcp.stdout.take().unwrap());
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        send_rpc_line(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
+        );
+        read_rpc_line(&mut reader)
+    };
+
+    let init = rpc(
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+    // 1. Scan + VEX UI paging parity (`vex` string, `vex.state`, `/properties/vex/status`).
+    let scan = rpc(
+        2,
+        "tools/call",
+        json!({ "name": "appsec_scan", "arguments": { "project": repo } }),
+    );
+    assert_eq!(scan["result"]["isError"], false);
+
+    let vex_page = rpc(
+        3,
+        "tools/call",
+        json!({
+            "name": UI_PAGE_TOOL_NAME,
+            "arguments": { "project": repo, "kind": "findings", "vex_only": true }
+        }),
+    );
+    let vex_sc = &vex_page["result"]["structuredContent"];
+    assert_eq!(vex_sc["total"], 4);
+    assert_eq!(vex_sc["filtered_total"], 3);
+    assert_eq!(vex_sc["returned"], 3);
+
+    // 2. Oversized SARIF sets `sarif_results_truncated: true` in `structuredContent` AND text note.
+    let sarif = rpc(
+        4,
+        "tools/call",
+        json!({ "name": "appsec_sarif", "arguments": { "project": repo } }),
+    );
+    assert_eq!(sarif["result"]["isError"], false);
+    assert_eq!(
+        sarif["result"]["structuredContent"]["sarif_results_truncated"],
+        true
+    );
+    assert!(
+        sarif["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("sarif_results_truncated=true")
+    );
+
+    // 3. `appsec_verify_fix` blocks sensitive `--file` and traversal, accepts valid repo-relative path.
+    let vf_bad_secret = rpc(
+        5,
+        "tools/call",
+        json!({
+            "name": "appsec_verify_fix",
+            "arguments": { "project": repo, "rule_id": "CWE-798", "file": ".env" }
+        }),
+    );
+    assert_eq!(vf_bad_secret["result"]["isError"], true);
+
+    let vf_bad_trav = rpc(
+        6,
+        "tools/call",
+        json!({
+            "name": "appsec_verify_fix",
+            "arguments": { "project": repo, "rule_id": "CWE-22", "file": "../../etc/passwd" }
+        }),
+    );
+    assert_eq!(vf_bad_trav["result"]["isError"], true);
+
+    let vf_ok = rpc(
+        7,
+        "tools/call",
+        json!({
+            "name": "appsec_verify_fix",
+            "arguments": { "project": repo, "rule_id": "CWE-89", "file": "./src/UserController.php" }
+        }),
+    );
+    assert_eq!(vf_ok["result"]["isError"], false);
+
+    // 4. `appsec_ci_init` without `project` blocks writing into a `.git` repository or sensitive secret target.
+    let ci_bad_git = rpc(
+        8,
+        "tools/call",
+        json!({
+            "name": "appsec_ci_init",
+            "arguments": { "platform": "github", "out": git_repo.join(".github/workflows/ci.yml"), "dry_run": false }
+        }),
+    );
+    assert_eq!(ci_bad_git["result"]["isError"], true);
+
+    let ci_bad_ssh = rpc(
+        9,
+        "tools/call",
+        json!({
+            "name": "appsec_ci_init",
+            "arguments": { "platform": "github", "out": home.join(".ssh/id_rsa"), "dry_run": false }
+        }),
+    );
+    assert_eq!(ci_bad_ssh["result"]["isError"], true);
+
+    // 5. `appsec_domain_audit` & `appsec_redteam` pagination + UI paging.
+    let da = rpc(
+        10,
+        "tools/call",
+        json!({ "name": "appsec_domain_audit", "arguments": { "project": repo, "limit": 1, "offset": 0 } }),
+    );
+    assert_eq!(da["result"]["isError"], false);
+    assert_eq!(da["result"]["structuredContent"]["total_checks"], 2);
+    assert_eq!(da["result"]["structuredContent"]["returned_checks"], 1);
+    assert_eq!(da["result"]["structuredContent"]["truncated"], true);
+
+    let rt = rpc(
+        11,
+        "tools/call",
+        json!({ "name": "appsec_redteam", "arguments": { "project": repo, "summary_only": true } }),
+    );
+    assert_eq!(rt["result"]["isError"], false);
+    assert_eq!(rt["result"]["structuredContent"]["total_probes"], 2);
+    assert_eq!(rt["result"]["structuredContent"]["returned_probes"], 0);
+    assert_eq!(rt["result"]["structuredContent"]["truncated"], true);
+
+    let rt_ui = rpc(
+        12,
+        "tools/call",
+        json!({
+            "name": UI_PAGE_TOOL_NAME,
+            "arguments": { "project": repo, "kind": "redteam", "severity": "high" }
+        }),
+    );
+    assert_eq!(rt_ui["result"]["structuredContent"]["cached"], true);
+    assert_eq!(rt_ui["result"]["structuredContent"]["filtered_total"], 1);
+    assert_eq!(
+        rt_ui["result"]["structuredContent"]["items"][0]["probe_id"],
+        "rt-1"
+    );
+
+    drop(stdin);
+    let st = mcp.wait().unwrap();
+    assert!(st.success());
+}
+
+#[test]
+fn wave7_backend_parity_hardening_progress_state_history_and_threat_model() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_data = tmp.path().join("data");
+    let xdg_state = tmp.path().join("state");
+    let repo = tmp.path().join("w7-repo");
+    let ext_out_dir = tmp.path().join("ext-out");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_data).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    fs::create_dir_all(&ext_out_dir).unwrap();
+    make_sample_vuln_repo(&repo);
+    fs::create_dir_all(repo.join(".appsec")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        repo.join(".appsec/baseline.sarif"),
+        "{\"version\":\"2.1.0\",\"runs\":[]}",
+    )
+    .unwrap();
+    fs::write(repo.join(".appsec/my.openvex.json"), "{\"statements\":[]}").unwrap();
+    fs::write(
+        repo.join(".appsec/threat-model-api.json"),
+        r#"{"summary":{"title":"API Threat Model"},"detail":{"diagrams":[{"id":"d1"}]}}"#,
+    )
+    .unwrap();
+
+    let mock_engine = tmp.path().join("mock-wave7-engine");
+    write_executable(
+        &mock_engine,
+        r##"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "Commands: memory, appsec, serve"
+  exit 0
+fi
+if [ "$1" = "appsec" ]; then
+  sub="$2"
+  shift 2
+  case "$sub" in
+    scan)
+      fmt="json"
+      has_publish="false"
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--format" ]; then fmt="$arg"; fi
+        if [ "$arg" = "--publish" ]; then has_publish="true"; fi
+        prev="$arg"
+      done
+      echo "scan phase=taint_graph" >&2
+      if [ "$fmt" = "sarif" ]; then
+        echo '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"infra-engine"}},"results":[{"ruleId":"CWE-89","level":"error","message":{"text":"SQLi in UserController"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/UserController.php"},"region":{"startLine":4}}}]}]}]}'
+        exit 0
+      fi
+      sleep 0.65
+      echo '{"ok":true,"publish_called":'"$has_publish"',"attack_surface_summary":{"entrypoints":3,"routes":3,"unguarded_routes":1,"guards":2,"sinks":1,"sanitizers":0,"reached_unguarded":1,"reached_guarded":0,"missing_authz_paths":1,"taint_paths":1,"trust_zone_edges":2,"reachable_cves":0,"vulnerable_packages":0},"findings_count":2,"findings":[{"id":"f-low","rule_id":"r.low","severity":"low","risk_score":10,"file":"src/a.php","cwe":"CWE-200"},{"id":"f-crit","rule_id":"r.sqli","severity":"critical","risk_score":95,"file":"src/UserController.php","cwe":"CWE-89"}]}'
+      exit 0
+      ;;
+    domain-audit)
+      echo "audit warning: heuristic mode" >&2
+      echo '{"ok":true,"mode":"all","findings_count":2,"summary":{"total":2,"ai_mcp_configs":[".mcp.json"],"iac_cicd_files":[".github/workflows/ci.yml"],"skipped_or_unreadable":0},"markdown_report":"# Domain Audit","findings":[{"id":"da-1","severity":"high","status":"fail","file":".mcp.json"},{"id":"da-2","severity":"low","status":"pass","file":".github/workflows/ci.yml"}]}'
+      exit 0
+      ;;
+    gate)
+      echo "gate: policy threshold tripped" >&2
+      echo '{"ok":false,"decision":"blocked","findings_count":1,"findings":[{"id":"f-crit","severity":"critical"}]}'
+      exit 2
+      ;;
+    redteam)
+      has_nosb="false"
+      for arg in "$@"; do
+        if [ "$arg" = "--no-sandbox" ]; then has_nosb="true"; fi
+      done
+      echo '{"ok":true,"no_sandbox":'"$has_nosb"',"probes":[{"probe_id":"rt-1","verdict":"blocked","severity":"low"}]}'
+      exit 0
+      ;;
+    sync-threat-intel)
+      echo '{"ok":true,"synced":true}'
+      exit 0
+      ;;
+    portfolio)
+      out_path=""
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--out" ]; then out_path="$arg"; fi
+        prev="$arg"
+      done
+      if [ -n "$out_path" ]; then
+        echo '{"ok":true,"written":true}' > "$out_path"
+        exit 0
+      fi
+      echo '{"ok":true,"projects_total":1,"projects":[{"path":"/repos/a","open_findings":1}]}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"##,
+    );
+
+    let mut mcp = Command::new(bin_path())
+        .arg("mcp")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("APPSEC_INFRA_ENGINE", &mock_engine)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut reader = BufReader::new(mcp.stdout.take().unwrap());
+    fn rpc_call(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        send_rpc_line(
+            stdin,
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
+        );
+        read_rpc_line(reader)
+    }
+
+    let init = rpc_call(
+        &mut stdin,
+        &mut reader,
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+    // 1. `appsec_ensure_engine` returns `engine_ready` alongside `ready`.
+    let ens = rpc_call(
+        &mut stdin,
+        &mut reader,
+        2,
+        "tools/call",
+        json!({ "name": "appsec_ensure_engine", "arguments": { "check_only": true } }),
+    );
+    assert_eq!(ens["result"]["isError"], false);
+    assert_eq!(ens["result"]["structuredContent"]["ready"], true);
+    assert_eq!(ens["result"]["structuredContent"]["engine_ready"], true);
+
+    // 2. `appsec_scan` with `progressToken` emits 0, intermediate 1..95, and 100 before response,
+    //    passes `--publish`, and surfaces sanitized `stderr` in `warnings`.
+    send_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "_meta": { "progressToken": "scan-tok-1" },
+                "name": "appsec_scan",
+                "arguments": {
+                    "project": repo,
+                    "baseline": ".appsec/baseline.sarif",
+                    "publish": true
+                }
+            }
+        })
+        .to_string(),
+    );
+    let mut progress_vals = Vec::new();
+    let mut progress_msgs = Vec::new();
+    let scan_resp = loop {
+        let msg = read_rpc_line(&mut reader);
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+            assert_eq!(msg["params"]["progressToken"], "scan-tok-1");
+            progress_vals.push(msg["params"]["progress"].as_u64().unwrap());
+            progress_msgs.push(msg["params"]["message"].as_str().unwrap_or("").to_string());
+            continue;
+        }
+        break msg;
+    };
+    assert_eq!(scan_resp["id"], 3);
+    assert_eq!(scan_resp["result"]["isError"], false);
+    assert_eq!(progress_vals.first().copied(), Some(0));
+    assert_eq!(progress_vals.last().copied(), Some(100));
+    assert!(
+        progress_vals.iter().any(|&p| (1..=95).contains(&p)),
+        "expected intermediate progress update in 1..=95, got: {progress_vals:?}"
+    );
+    assert!(
+        progress_msgs
+            .iter()
+            .any(|m| m.contains("phase=taint_graph")),
+        "expected stderr stage hint in progress messages: {progress_msgs:?}"
+    );
+    let scan_sc = &scan_resp["result"]["structuredContent"];
+    assert_eq!(scan_sc["publish_called"], true);
+    assert_eq!(scan_sc["warnings"], json!(["scan phase=taint_graph"]));
+
+    // 3. `validate_input_file_path` rejects `.env` and `.git/HEAD` for baseline/vex.
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        rpc_call(&mut stdin, &mut reader, id, method, params)
+    };
+    let bad_base = rpc(
+        4,
+        "tools/call",
+        json!({ "name": "appsec_scan", "arguments": { "project": repo, "baseline": ".env" } }),
+    );
+    assert_eq!(bad_base["result"]["isError"], true);
+    let bad_git_vex = rpc(
+        5,
+        "tools/call",
+        json!({ "name": "appsec_gate", "arguments": { "project": repo, "vex": ".git/HEAD" } }),
+    );
+    assert_eq!(bad_git_vex["result"]["isError"], true);
+
+    // 4. `appsec_domain_audit` with `findings` field parity + `appsec_ui_findings_page` sorting.
+    let da = rpc(
+        6,
+        "tools/call",
+        json!({ "name": "appsec_domain_audit", "arguments": { "project": repo, "limit": 1, "offset": 0 } }),
+    );
+    let da_sc = &da["result"]["structuredContent"];
+    assert_eq!(da_sc["total_checks"], 2);
+    assert_eq!(da_sc["returned_checks"], 1);
+    assert_eq!(da_sc["total_findings"], 2);
+    assert_eq!(da_sc["returned_findings"], 1);
+    assert_eq!(da_sc["ui_page_available"], true);
+    assert_eq!(da_sc["warnings"], json!(["audit warning: heuristic mode"]));
+
+    let sorted_findings = rpc(
+        7,
+        "tools/call",
+        json!({
+            "name": UI_PAGE_TOOL_NAME,
+            "arguments": { "project": repo, "kind": "findings", "sort": "risk", "sort_dir": "desc", "limit": 1 }
+        }),
+    );
+    assert_eq!(
+        sorted_findings["result"]["structuredContent"]["items"][0]["id"],
+        "f-crit"
+    );
+
+    // 5. `appsec_gate` exit 2 preserves `warnings`, `appsec_redteam` passes `--no-sandbox`,
+    //    `appsec_sync_threat_intel` validates HTTPS URL, `appsec_portfolio` supports `--out` outside repo.
+    let gate = rpc(
+        8,
+        "tools/call",
+        json!({ "name": "appsec_gate", "arguments": { "project": repo, "publish": true } }),
+    );
+    assert_eq!(gate["result"]["isError"], false);
+    assert_eq!(gate["result"]["structuredContent"]["exit_code"], 2);
+    assert_eq!(
+        gate["result"]["structuredContent"]["warnings"],
+        json!(["gate: policy threshold tripped"])
+    );
+
+    let rt = rpc(
+        9,
+        "tools/call",
+        json!({ "name": "appsec_redteam", "arguments": { "project": repo, "no_sandbox": true } }),
+    );
+    assert_eq!(rt["result"]["structuredContent"]["no_sandbox"], true);
+
+    let bad_sync = rpc(
+        10,
+        "tools/call",
+        json!({
+            "name": "appsec_sync_threat_intel",
+            "arguments": { "project": repo, "feed": "kev", "url": "http://insecure.invalid/feed.json" }
+        }),
+    );
+    assert_eq!(bad_sync["result"]["isError"], true);
+
+    let ok_sync = rpc(
+        11,
+        "tools/call",
+        json!({
+            "name": "appsec_sync_threat_intel",
+            "arguments": { "project": repo, "feed": "kev", "url": "https://example.invalid/feed.json", "dry_run": true }
+        }),
+    );
+    assert_eq!(ok_sync["result"]["isError"], false);
+
+    let port_out_file = ext_out_dir.join("portfolio.intoto.json");
+    let port_bad_out = rpc(
+        12,
+        "tools/call",
+        json!({
+            "name": "appsec_portfolio",
+            "arguments": { "projects": [repo], "format": "intoto", "out": repo.join("leak.json") }
+        }),
+    );
+    assert_eq!(port_bad_out["result"]["isError"], true);
+
+    let port_ok_out = rpc(
+        13,
+        "tools/call",
+        json!({
+            "name": "appsec_portfolio",
+            "arguments": { "projects": [repo], "format": "intoto", "out": port_out_file }
+        }),
+    );
+    assert_eq!(port_ok_out["result"]["isError"], false);
+    assert!(port_out_file.is_file());
+
+    // 6. `appsec_threat_model` aggregates attack_surface_summary, STRIDE, domain_audit, and `.appsec/threat-model*.json`.
+    let tm = rpc(
+        14,
+        "tools/call",
+        json!({ "name": "appsec_threat_model", "arguments": { "project": repo } }),
+    );
+    assert_eq!(tm["result"]["isError"], false);
+    let tm_sc = &tm["result"]["structuredContent"];
+    assert_eq!(tm_sc["attack_surface_summary"]["unguarded_routes"], 1);
+    assert!(tm_sc["stride_counts"]["Tampering"].as_u64().unwrap() >= 1);
+    assert_eq!(tm_sc["threat_models"][0]["title"], "API Threat Model");
+    assert_eq!(
+        tm_sc["domain_audit_surfaces"]["ai_mcp_configs"],
+        json!([".mcp.json"])
+    );
+
+    // 7. `appsec_ui_state_get` / `set` + `appsec_ui_history` round-trip over MCP stdio.
+    let set_state = rpc(
+        15,
+        "tools/call",
+        json!({
+            "name": UI_STATE_SET_TOOL_NAME,
+            "arguments": {
+                "project": repo,
+                "savedPresets": [{ "id": "w7", "name": "Wave7" }],
+                "uiPrefs": { "drawerWidth": 460 }
+            }
+        }),
+    );
+    assert_eq!(set_state["result"]["isError"], false);
+    assert_eq!(set_state["result"]["structuredContent"]["saved"], true);
+
+    let get_state = rpc(
+        16,
+        "tools/call",
+        json!({ "name": UI_STATE_GET_TOOL_NAME, "arguments": { "project": repo } }),
+    );
+    assert_eq!(get_state["result"]["structuredContent"]["exists"], true);
+    assert_eq!(
+        get_state["result"]["structuredContent"]["uiPrefs"]["drawerWidth"],
+        460
+    );
+
+    let hist = rpc(
+        17,
+        "tools/call",
+        json!({ "name": UI_HISTORY_TOOL_NAME, "arguments": { "project": repo } }),
+    );
+    assert_eq!(hist["result"]["isError"], false);
+    assert!(
+        hist["result"]["structuredContent"]["baselines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().ends_with("baseline.sarif"))
+    );
+    assert!(
+        hist["result"]["structuredContent"]["vex_docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().ends_with("my.openvex.json"))
+    );
+
+    // 8. `appsec_scan` with `format: "sarif"` stays clean SARIF root and caches findings for UI paging.
+    let sarif = rpc(
+        18,
+        "tools/call",
+        json!({ "name": "appsec_scan", "arguments": { "project": repo, "format": "sarif" } }),
+    );
+    assert_eq!(sarif["result"]["isError"], false);
+    let sarif_obj = sarif["result"]["structuredContent"].as_object().unwrap();
+    assert!(!sarif_obj.contains_key("warnings"));
+    assert!(!sarif_obj.contains_key("state_dir"));
+    assert!(
+        sarif["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("sarif_runs=1")
+    );
+
+    drop(stdin);
+    let st = mcp.wait().unwrap();
+    assert!(st.success());
 }

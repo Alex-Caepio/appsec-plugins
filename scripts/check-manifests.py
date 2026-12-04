@@ -23,12 +23,21 @@ EXPECTED_ANTIGRAVITY_PLUGIN_KEYS = {
     "disabled",
 }
 
-def parse_schema_mcp_tools(repo_root: pathlib.Path) -> tuple[list[str], str]:
+def parse_schema_mcp_tools(repo_root: pathlib.Path) -> tuple[list[str], list[str]]:
     schema_path = repo_root / "plugins" / "appsec-cockpit" / "src" / "mcp" / "schema.rs"
     text = schema_path.read_text(encoding="utf-8")
-    ui_match = re.search(r'pub\s+const\s+UI_PAGE_TOOL_NAME:\s*&str\s*=\s*"([^"]+)"', text)
-    if not ui_match:
-        raise AssertionError("Unable to parse UI_PAGE_TOOL_NAME from schema.rs")
+    ui_const_names = (
+        "UI_PAGE_TOOL_NAME",
+        "UI_STATE_GET_TOOL_NAME",
+        "UI_STATE_SET_TOOL_NAME",
+        "UI_HISTORY_TOOL_NAME",
+    )
+    ui_tools: list[str] = []
+    for cname in ui_const_names:
+        ui_match = re.search(rf'pub\s+const\s+{cname}:\s*&str\s*=\s*"([^"]+)"', text)
+        if not ui_match:
+            raise AssertionError(f"Unable to parse {cname} from schema.rs")
+        ui_tools.append(ui_match.group(1))
     tools_block_match = re.search(
         r"pub\s+fn\s+tools_list\(\)\s*->\s*Vec<Value>\s*\{(.*?)\n\}",
         text,
@@ -36,14 +45,16 @@ def parse_schema_mcp_tools(repo_root: pathlib.Path) -> tuple[list[str], str]:
     )
     if not tools_block_match:
         raise AssertionError("Unable to parse tools_list() block from schema.rs")
-    model_tools = re.findall(r'name:\s*"(appsec_[a-z0-9_]+)"', tools_block_match.group(1))
-    if len(model_tools) != 15 or len(set(model_tools)) != 15:
+    block = tools_block_match.group(1)
+    model_tools = re.findall(r'name:\s*"(appsec_[a-z0-9_]+)"', block)
+    if len(model_tools) != 16 or len(set(model_tools)) != 16:
         raise AssertionError(
-            f"Expected 15 unique model MCP tools in schema.rs, found {len(model_tools)}: {model_tools}"
+            f"Expected 16 unique model MCP tools in schema.rs, found {len(model_tools)}: {model_tools}"
         )
-    if "name: UI_PAGE_TOOL_NAME" not in tools_block_match.group(1):
-        raise AssertionError("schema.rs tools_list() missing UI_PAGE_TOOL_NAME entry")
-    return model_tools, ui_match.group(1)
+    for cname in ui_const_names:
+        if f"name: {cname}" not in block:
+            raise AssertionError(f"schema.rs tools_list() missing {cname} entry")
+    return model_tools, ui_tools
 
 
 def split_matcher_tokens(matcher: str, rel: str) -> set[str]:
@@ -476,7 +487,7 @@ def main() -> int:
     validate_antigravity_hooks(manifests["antigravity/appsec-cockpit/hooks.json"])
     print("[OK] Hook schemas and matchers validated across Claude, Codex, and Antigravity")
 
-    expected_mcp_tools, ui_page_tool = parse_schema_mcp_tools(repo_root)
+    expected_mcp_tools, ui_helper_tools = parse_schema_mcp_tools(repo_root)
     agents_md = repo_root / "antigravity" / "appsec-cockpit" / "rules" / "AGENTS.md"
     agents_bytes = agents_md.read_bytes()
     if len(agents_bytes) > 24000:
@@ -484,12 +495,12 @@ def main() -> int:
     agents_text = agents_bytes.decode("utf-8")
     if agents_text.startswith("---"):
         raise AssertionError("antigravity/appsec-cockpit/rules/AGENTS.md must not contain YAML frontmatter")
-    for tool in [*expected_mcp_tools, ui_page_tool]:
+    for tool in [*expected_mcp_tools, *ui_helper_tools]:
         if tool not in agents_text:
             raise AssertionError(f"AGENTS.md missing MCP tool `{tool}`")
     if "ui://appsec-cockpit/cockpit.html" not in agents_text:
         raise AssertionError("AGENTS.md missing `ui://appsec-cockpit/cockpit.html`")
-    print("[OK] antigravity/appsec-cockpit/rules/AGENTS.md lists all schema.rs MCP tools & MCP App URI")
+    print("[OK] antigravity/appsec-cockpit/rules/AGENTS.md lists all 20 schema.rs MCP tools & MCP App URI")
 
     p_launch = repo_root / "plugins" / "appsec-cockpit" / "scripts" / "run-appsec-cockpit"
     a_launch = repo_root / "antigravity" / "appsec-cockpit" / "scripts" / "run-appsec-cockpit"

@@ -1,4 +1,4 @@
-//! MCP tool specifications (15 model-visible tools + 1 app-only UI paging helper), Antigravity UI entrypoints, and schema-driven validation.
+//! MCP tool specifications (16 model-visible tools + 4 app-only UI helpers), Antigravity UI entrypoints, and schema-driven validation.
 
 use super::ui::UI_RESOURCE_URI;
 use serde_json::{Map, Value, json};
@@ -7,6 +7,9 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_COCKPIT_PORT: u16 = 18766;
 pub const UI_PAGE_TOOL_NAME: &str = "appsec_ui_findings_page";
+pub const UI_STATE_GET_TOOL_NAME: &str = "appsec_ui_state_get";
+pub const UI_STATE_SET_TOOL_NAME: &str = "appsec_ui_state_set";
+pub const UI_HISTORY_TOOL_NAME: &str = "appsec_ui_history";
 
 struct ToolMetaCfg<'a> {
     name: &'a str,
@@ -102,7 +105,7 @@ pub fn canonical_tool_name(name: &str) -> &str {
     }
 }
 
-/// Exact 15 model-visible `appsec_*` MCP tools plus the `appsec_ui_findings_page` UI-only helper advertised via `tools/list`.
+/// Exact 16 model-visible `appsec_*` MCP tools plus 4 UI-only helpers advertised via `tools/list`.
 pub fn tools_list() -> Vec<Value> {
     vec![
         tool_spec(ToolMetaCfg {
@@ -136,8 +139,10 @@ pub fn tools_list() -> Vec<Value> {
                 "presets": {"type": "array", "items": {"type": "string"}, "description": "Optional external scanner presets."},
                 "vex": {"type": "string", "description": "CycloneDX VEX / OpenVEX document path."},
                 "ignore_vex_not_affected": {"type": "boolean", "description": "Exclude VEX not_affected findings."},
+                "publish": {"type": "boolean", "description": "Publish results to configured external integrations."},
                 "standard": {"type": "string", "enum": ["asvs_v4", "asvs_v5"], "description": "OWASP ASVS taxonomy version."},
                 "format": {"type": "string", "enum": ["json", "sarif"], "description": "Output format (default: json)."},
+                "out": {"type": "string", "description": "Optional external output report file path outside project."},
                 "summary_only": {"type": "boolean", "description": "Return counts and summary metadata without full findings list."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter findings to severity >= threshold."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum findings to return (1-500)."},
@@ -159,7 +164,11 @@ pub fn tools_list() -> Vec<Value> {
             properties: json!({
                 "project": {"type": "string", "description": "Existing target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
-                "mode": {"type": "string", "enum": ["ai_mcp", "iac_cicd", "all"], "description": "Audit scope (default: all)."}
+                "mode": {"type": "string", "enum": ["ai_mcp", "iac_cicd", "all"], "description": "Audit scope (default: all)."},
+                "summary_only": {"type": "boolean", "description": "Return summary metadata without full check rows."},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter checks to severity >= threshold when severity is present."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum check rows to return (1-500)."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into check rows."}
             }),
             required: vec!["project"],
             read_only: true,
@@ -178,10 +187,15 @@ pub fn tools_list() -> Vec<Value> {
                 "project": {"type": "string", "description": "Existing target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
                 "probe_live": {"type": "boolean", "description": "Execute isolated JSON-RPC stdio probes against allowlisted servers."},
+                "no_sandbox": {"type": "boolean", "description": "Force static_fallback mode without OS sandbox probes."},
                 "stdio_allowlist": {"type": "array", "items": {"type": "string"}, "description": "Allowlisted MCP server names for live stdio probing."},
                 "families": {"type": "array", "items": {"type": "string"}, "description": "Optional red-team probe families."},
                 "target_servers": {"type": "array", "items": {"type": "string"}, "description": "Optional target MCP server names."},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Sandbox timeout in seconds (1-30)."}
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Sandbox timeout in seconds (1-30)."},
+                "summary_only": {"type": "boolean", "description": "Return summary metadata without full probe rows."},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter probes to severity >= threshold when severity is present."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum probe rows to return (1-500)."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset into probe rows."}
             }),
             required: vec!["project"],
             read_only: false,
@@ -307,8 +321,10 @@ pub fn tools_list() -> Vec<Value> {
                 "fail_on": {"type": "string", "enum": ["critical", "high", "medium", "low"], "description": "Fail when open findings meet/exceed severity."},
                 "max_open": {"type": "integer", "minimum": 0, "description": "Fail when open findings exceed count."},
                 "presets": {"type": "array", "items": {"type": "string"}, "description": "Optional scanner presets."},
+                "publish": {"type": "boolean", "description": "Publish gate summary/notifications to configured integrations."},
                 "standard": {"type": "string", "enum": ["asvs_v4", "asvs_v5"], "description": "OWASP ASVS standard version."},
                 "format": {"type": "string", "enum": ["json", "sarif"], "description": "Output format (default: json)."},
+                "out": {"type": "string", "description": "Optional external output report file path outside project."},
                 "summary_only": {"type": "boolean", "description": "Return gate verdict and counts without full findings list."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter findings to severity >= threshold."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum findings to return (1-500)."},
@@ -339,6 +355,7 @@ pub fn tools_list() -> Vec<Value> {
                 "dsse": {"type": "boolean", "description": "Include signed DSSE/in-toto portfolio attestation."},
                 "scan": {"type": "boolean", "description": "Force headless scan of passed projects before rollup."},
                 "format": {"type": "string", "enum": ["json", "md", "dsse", "intoto"], "description": "Output format."},
+                "out": {"type": "string", "description": "Optional external output file path outside all target repositories."},
                 "summary_only": {"type": "boolean", "description": "Return aggregate summary without per-project rows."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Optional minimum severity filter when findings are embedded."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum projects to return (1-500)."},
@@ -362,6 +379,8 @@ pub fn tools_list() -> Vec<Value> {
                 "project": {"type": "string", "description": "Optional target project path for per-project state."},
                 "preset": {"type": "string", "enum": ["canonical", "offline"], "description": "Feed preset (canonical or offline)."},
                 "feeds": {"type": "array", "items": {"type": "string"}, "description": "Feed list (cisa_kev, first_epss, osv_dev)."},
+                "feed": {"type": "string", "enum": ["cisa_kev", "first_epss", "osv_dev", "kev", "epss", "osv"], "description": "Single feed kind (cisa_kev, first_epss, osv_dev, kev, epss, or osv)."},
+                "url": {"type": "string", "description": "Explicit HTTPS feed URL."},
                 "bundle": {"type": "string", "description": "Optional offline JSON/CSV bundle file path."},
                 "dry_run": {"type": "boolean", "description": "Validate/preview feeds without persisting changes."}
             }),
@@ -382,7 +401,13 @@ pub fn tools_list() -> Vec<Value> {
                 "platform": {"type": "string", "enum": ["github", "gitlab"], "description": "Target CI platform (github or gitlab)."},
                 "project": {"type": "string", "description": "Optional target project root (enforces external-only `out` custody)."},
                 "out": {"type": "string", "description": "Optional external output YAML file path outside target project."},
-                "dry_run": {"type": "boolean", "description": "Preview generated workflow template without writing a file."}
+                "dry_run": {"type": "boolean", "description": "Preview generated workflow template without writing a file."},
+                "fail_on": {"type": "string", "enum": ["critical", "high", "medium", "low"], "description": "Optional Gate severity threshold to embed in generated CI workflow (default: high)."},
+                "fail_on_kev": {"type": "boolean", "description": "Optional CISA KEV failure flag for generated CI Gate command (default: true)."},
+                "fail_on_sla_breach": {"type": "boolean", "description": "Optional SLA breach failure flag for generated CI Gate command (default: true)."},
+                "fail_on_epss": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Optional EPSS threshold (0.0-1.0) for generated CI Gate command."},
+                "deny_license": {"type": "array", "items": {"type": "string"}, "description": "Optional denied SPDX license expressions for generated CI Gate command."},
+                "max_open": {"type": "integer", "minimum": 0, "description": "Optional maximum open findings count for generated CI Gate command."}
             }),
             required: vec!["platform"],
             read_only: false,
@@ -447,17 +472,102 @@ pub fn tools_list() -> Vec<Value> {
             ui_visibility: None,
         }),
         tool_spec(ToolMetaCfg {
+            name: "appsec_threat_model",
+            title: "Threat Model & Attack Surface Summary",
+            description: "Inspect repository attack_surface_summary, domain-audit AI/MCP/IaC trust surfaces, STRIDE distribution, and read-only threat-model artifacts without modifying the target repository.",
+            properties: json!({
+                "project": {"type": "string", "description": "Existing target project root directory."},
+                "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
+                "scope": {"type": "string", "description": "Optional scope or component filter token."},
+                "refresh": {"type": "boolean", "description": "Re-run headless scan to refresh attack surface telemetry (default: false)."}
+            }),
+            required: vec!["project"],
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+            ui_uri: Some(UI_RESOURCE_URI),
+            ui_entrypoints: false,
+            ui_visibility: None,
+        }),
+        tool_spec(ToolMetaCfg {
             name: UI_PAGE_TOOL_NAME,
             title: "AppSec Cockpit UI Page",
-            description: "App-only pagination and filtering over cached AppSec scan, gate, secret receipt, and portfolio payloads.",
+            description: "App-only pagination, sorting, and filtering over cached AppSec scan, gate, secret receipt, crosswalk, portfolio, domain audit, and red-team payloads.",
             properties: json!({
                 "project": {"type": "string", "description": "Optional target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory."},
-                "kind": {"type": "string", "enum": ["findings", "secret_receipts", "portfolio"], "description": "Cached dataset slice to query (default: findings)."},
+                "kind": {"type": "string", "enum": ["findings", "secret_receipts", "portfolio", "crosswalk", "domain_audit", "redteam"], "description": "Cached dataset slice to query (default: findings)."},
                 "search": {"type": "string", "description": "Case-insensitive substring filter."},
                 "severity": {"type": "string", "enum": ["all", "critical", "high", "medium", "low", "info"], "description": "Minimum or exact severity filter."},
+                "kev_only": {"type": "boolean", "description": "When true (with kind=findings), retain only CISA KEV findings."},
+                "sla_breached": {"type": "boolean", "description": "When true (with kind=findings), retain only findings with breached SLA."},
+                "reintroduced": {"type": "boolean", "description": "When true (with kind=findings), retain only reintroduced/regressed findings."},
+                "vex_only": {"type": "boolean", "description": "When true (with kind=findings), retain only findings carrying a VEX state (such as not_affected or under_investigation)."},
+                "exclude_vex": {"type": "boolean", "description": "When true (with kind=findings), exclude findings carrying a VEX state."},
+                "standard": {"type": "string", "enum": ["asvs_v4", "asvs_v5"], "description": "OWASP ASVS standard version filter when kind=crosswalk."},
+                "asvs_version": {"type": "string", "enum": ["asvs_v4", "asvs_v5", "v4", "v5", "4", "5", "4.0", "5.0"], "description": "OWASP ASVS version alias when kind=crosswalk."},
+                "framework": {"type": "string", "enum": ["nist_ssdf", "pci_dss_v4", "soc2", "iso_27001", "all"], "description": "Compliance framework filter when kind=crosswalk."},
+                "status": {"type": "string", "enum": ["all", "satisfied", "partial", "gap", "not_tested", "fail", "warn", "pass", "info", "vulnerable", "blocked"], "description": "Control/check status filter when kind=crosswalk, domain_audit, or redteam."},
+                "sort": {"type": "string", "enum": ["default", "none", "severity", "rule", "file", "risk", "location", "key", "git", "severity_desc", "severity_asc", "risk_desc", "risk_asc", "rule_asc", "rule_desc", "file_asc", "file_desc", "location_asc", "location_desc", "key_asc", "key_desc", "git_asc", "git_desc", "open_desc", "asvs_asc", "name_asc", "sla_desc", "kev_desc"], "description": "Optional sort field (optionally suffixed with _asc or _desc) applied before slicing."},
+                "sort_dir": {"type": "string", "enum": ["asc", "desc"], "description": "Optional sort direction when `sort` omits `_asc`/`_desc`."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based pagination offset (default: 0)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Page size (default: 50, max: 200)."}
+            }),
+            required: vec![],
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+            ui_uri: None,
+            ui_entrypoints: false,
+            ui_visibility: Some(&["app"]),
+        }),
+        tool_spec(ToolMetaCfg {
+            name: UI_STATE_GET_TOOL_NAME,
+            title: "AppSec Cockpit UI State Get",
+            description: "App-only loader for bounded Cockpit UI preferences, saved triage presets, and gate policy in external state_dir.",
+            properties: json!({
+                "project": {"type": "string", "description": "Optional target project root directory."},
+                "state_dir": {"type": "string", "description": "Optional external state directory outside project."}
+            }),
+            required: vec![],
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+            ui_uri: None,
+            ui_entrypoints: false,
+            ui_visibility: Some(&["app"]),
+        }),
+        tool_spec(ToolMetaCfg {
+            name: UI_STATE_SET_TOOL_NAME,
+            title: "AppSec Cockpit UI State Set",
+            description: "App-only saver for bounded Cockpit UI preferences, saved triage presets, and gate policy (max 64 KiB) in external state_dir.",
+            properties: json!({
+                "project": {"type": "string", "description": "Optional target project root directory."},
+                "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
+                "savedPresets": {"type": "array", "description": "Saved triage filter presets."},
+                "gatePolicy": {"type": "object", "description": "Saved Gate Policy builder configuration."},
+                "uiPrefs": {"type": "object", "description": "Saved UI preferences (view options, drawer width, etc.)."}
+            }),
+            required: vec![],
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+            ui_uri: None,
+            ui_entrypoints: false,
+            ui_visibility: Some(&["app"]),
+        }),
+        tool_spec(ToolMetaCfg {
+            name: UI_HISTORY_TOOL_NAME,
+            title: "AppSec Cockpit UI History & Artifacts",
+            description: "App-only discovery of recent external baselines, VEX documents, Git refs, and posture_snapshots telemetry for trend sparklines and pickers.",
+            properties: json!({
+                "project": {"type": "string", "description": "Optional target project root directory."},
+                "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum history snapshots and artifact paths per list (default: 20)."}
             }),
             required: vec![],
             read_only: true,
@@ -541,6 +651,9 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
                 }
             }
         }
+        Some("object") if !val.is_object() => {
+            return Err(format!("Argument `{key}` must be a JSON object."));
+        }
         _ => {}
     }
 
@@ -616,9 +729,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tools_list_has_16_tools_with_accurate_annotations_and_ui_meta() {
+    fn tools_list_has_exact_tools_with_accurate_annotations_and_ui_meta() {
         let list = tools_list();
-        assert_eq!(list.len(), 16);
+        assert_eq!(list.len(), 20);
         let find = |n: &str| list.iter().find(|t| t["name"] == n).unwrap().clone();
 
         assert_eq!(find("appsec_redteam")["annotations"]["readOnlyHint"], false);
@@ -648,6 +761,10 @@ mod tests {
             find("appsec_cockpit_stop")["annotations"]["idempotentHint"],
             true
         );
+        assert_eq!(
+            find("appsec_threat_model")["annotations"]["readOnlyHint"],
+            true
+        );
 
         for ui_tool in [
             "appsec_status",
@@ -659,6 +776,7 @@ mod tests {
             "appsec_remediate",
             "appsec_gate",
             "appsec_portfolio",
+            "appsec_threat_model",
         ] {
             assert_eq!(find(ui_tool)["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
         }
@@ -667,15 +785,15 @@ mod tests {
                 .as_array()
                 .is_some()
         );
-        assert_eq!(
-            find(UI_PAGE_TOOL_NAME)["_meta"]["ui"]["visibility"],
-            json!(["app"])
-        );
-        assert!(
-            find(UI_PAGE_TOOL_NAME)["_meta"]["ui"]
-                .get("resourceUri")
-                .is_none()
-        );
+        for app_tool in [
+            UI_PAGE_TOOL_NAME,
+            UI_STATE_GET_TOOL_NAME,
+            UI_STATE_SET_TOOL_NAME,
+            UI_HISTORY_TOOL_NAME,
+        ] {
+            assert_eq!(find(app_tool)["_meta"]["ui"]["visibility"], json!(["app"]));
+            assert!(find(app_tool)["_meta"]["ui"].get("resourceUri").is_none());
+        }
     }
 
     #[test]
@@ -722,5 +840,245 @@ mod tests {
         assert!(vf["description"].as_str().unwrap().contains("finding_id"));
         assert!(vf["description"].as_str().unwrap().contains("rule_id"));
         assert!(validate_args(ui_page, &json!({"kind": "unknown"})).is_err());
+        assert_eq!(ui_page["annotations"]["readOnlyHint"], true);
+        assert_eq!(ui_page["inputSchema"]["additionalProperties"], false);
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({
+                    "kind": "findings",
+                    "kev_only": true,
+                    "sla_breached": false,
+                    "reintroduced": true
+                })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(ui_page, &json!({"kev_only": "true"})).is_err());
+        assert!(validate_args(ui_page, &json!({"sla_breached": 1})).is_err());
+        assert!(validate_args(ui_page, &json!({"reintroduced": null})).is_err());
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({
+                    "kind": "crosswalk",
+                    "standard": "asvs_v5",
+                    "asvs_version": "5.0",
+                    "framework": "nist_ssdf",
+                    "status": "gap",
+                    "search": ""
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({"kind": "crosswalk", "standard": "asvs_v9"})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(ui_page, &json!({"kind": "crosswalk", "framework": "hipaa"})).is_err()
+        );
+        assert!(validate_args(ui_page, &json!({"unknown_filter": true})).is_err());
+
+        // Wave 4: `vex_only` / `exclude_vex` on `appsec_ui_findings_page`.
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({
+                    "kind": "findings",
+                    "vex_only": true,
+                    "exclude_vex": false
+                })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(ui_page, &json!({"vex_only": "true"})).is_err());
+        assert!(validate_args(ui_page, &json!({"exclude_vex": 1})).is_err());
+        assert!(validate_args(ui_page, &json!({"vex_only": null})).is_err());
+
+        // Wave 4 & 5: optional Gate policy flags on `appsec_ci_init`.
+        let ci_init = list.iter().find(|t| t["name"] == "appsec_ci_init").unwrap();
+        assert!(
+            validate_args(
+                ci_init,
+                &json!({
+                    "platform": "github",
+                    "dry_run": true,
+                    "fail_on": "critical",
+                    "fail_on_kev": true,
+                    "fail_on_sla_breach": false,
+                    "fail_on_epss": 0.7,
+                    "deny_license": ["GPL-3.0", "AGPL-3.0"],
+                    "max_open": 5
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_args(ci_init, &json!({ "platform": "gitlab", "fail_on": "info" })).is_err()
+        );
+        assert!(
+            validate_args(
+                ci_init,
+                &json!({ "platform": "github", "fail_on_kev": "yes" })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ci_init,
+                &json!({ "platform": "github", "fail_on_sla_breach": null })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ci_init,
+                &json!({ "platform": "github", "fail_on_epss": 1.5 })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ci_init,
+                &json!({ "platform": "github", "fail_on_epss": -0.1 })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ci_init,
+                &json!({ "platform": "github", "deny_license": [""] })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ci_init,
+                &json!({ "platform": "github", "deny_license": "GPL-3.0" })
+            )
+            .is_err()
+        );
+        assert!(validate_args(ci_init, &json!({ "platform": "github", "max_open": -1 })).is_err());
+        assert!(validate_args(ci_init, &json!({ "platform": "github", "max_open": 1.5 })).is_err());
+
+        // Wave 6: DomainAudit / Redteam pagination args and ui_page audit kinds.
+        let da = list
+            .iter()
+            .find(|t| t["name"] == "appsec_domain_audit")
+            .unwrap();
+        assert!(
+            validate_args(
+                da,
+                &json!({ "project": "/tmp", "mode": "ai_mcp", "min_severity": "high", "limit": 25, "offset": 0, "summary_only": false })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(da, &json!({ "project": "/tmp", "limit": 0 })).is_err());
+        assert!(
+            validate_args(
+                rt,
+                &json!({ "project": "/tmp", "families": ["prompt_injection"], "min_severity": "medium", "limit": 10, "offset": 5, "summary_only": true })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(rt, &json!({ "project": "/tmp", "offset": -1 })).is_err());
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({ "kind": "domain_audit", "status": "gap", "limit": 50 })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({ "kind": "redteam", "severity": "high", "limit": 50 })
+            )
+            .is_ok()
+        );
+
+        // Wave 7: sort/sort_dir, CLI parity flags, appsec_threat_model, and UI state/history schemas.
+        assert!(
+            validate_args(
+                ui_page,
+                &json!({ "kind": "findings", "sort": "risk", "sort_dir": "desc" })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(ui_page, &json!({ "sort": "bogus_col" })).is_err());
+        assert!(validate_args(ui_page, &json!({ "sort_dir": "sideways" })).is_err());
+
+        let port = list
+            .iter()
+            .find(|t| t["name"] == "appsec_portfolio")
+            .unwrap();
+        let sync = list
+            .iter()
+            .find(|t| t["name"] == "appsec_sync_threat_intel")
+            .unwrap();
+        let tm = list
+            .iter()
+            .find(|t| t["name"] == "appsec_threat_model")
+            .unwrap();
+        let ui_set = list
+            .iter()
+            .find(|t| t["name"] == UI_STATE_SET_TOOL_NAME)
+            .unwrap();
+        let ui_hist = list
+            .iter()
+            .find(|t| t["name"] == UI_HISTORY_TOOL_NAME)
+            .unwrap();
+
+        assert!(
+            validate_args(
+                scan,
+                &json!({ "project": "/tmp", "publish": true, "out": "/tmp/out.json" })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_args(
+                gate,
+                &json!({ "project": "/tmp", "publish": true, "out": "/tmp/gate.json" })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(rt, &json!({ "project": "/tmp", "no_sandbox": true })).is_ok());
+        assert!(
+            validate_args(
+                port,
+                &json!({ "format": "intoto", "out": "/tmp/port.json" })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_args(
+                sync,
+                &json!({ "feed": "kev", "url": "https://example.invalid/feed.json" })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(sync, &json!({ "feed": "unknown_feed" })).is_err());
+        assert!(
+            validate_args(
+                tm,
+                &json!({ "project": "/tmp", "refresh": true, "scope": "api" })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_args(
+                ui_set,
+                &json!({ "savedPresets": [], "gatePolicy": {}, "uiPrefs": {} })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": "not-an-object" })).is_err());
+        assert!(validate_args(ui_hist, &json!({ "limit": 25 })).is_ok());
+        assert!(validate_args(ui_hist, &json!({ "limit": 0 })).is_err());
     }
 }

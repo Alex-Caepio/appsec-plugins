@@ -74,6 +74,8 @@ Never mark a CVE or finding `not_affected` without verified reachability/mitigat
 ```
 Pass `vex: "<state_dir>/artifacts/triage.openvex.json"` (or `.cdx-vex.json`) and `ignore_vex_not_affected: true` to `appsec_scan`, `appsec_sarif`, or `appsec_gate`.
 
+**UI & Server VEX Parity**: Both Rust `appsec_ui_findings_page` (`vex_only` / `exclude_vex` via `finding_has_vex_state`) and Cockpit UI `Findings` (`findingHasVexState` / `getFindingVexState`) recognize `vex_state`, nested `vex.state`/`vex.status`, string `vex`, `/properties/vex/*`, and normalized VEX status tokens consistently; the UI also generates reviewable OpenVEX v0.2.0 / CycloneDX 1.5 (`components[]`) JSON drafts for selected rows with live gate-blocker impact preview (`.vex-impact-preview`), drawer stepping (`n`/`p`), and `<datalist>` baseline/VEX path discovery via `appsec_ui_history` without mutating target files.
+
 **Four-Eyes Governance**: Never auto-approve `suppression`, `accepted_risk`, or VEX waivers autonomously; present the draft and evidence for explicit human security-reviewer sign-off (or via Cockpit Web UI `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set).
 
 ## 4. Bulk Cross-Scanner Deduplication & Prioritization

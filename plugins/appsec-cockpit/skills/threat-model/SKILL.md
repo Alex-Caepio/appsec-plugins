@@ -16,7 +16,7 @@ Follow [../appsec-cockpit/references/audit-standards.md](../appsec-cockpit/refer
 ## Procedure
 
 1. **Load Baseline Posture & Architecture Surfaces**:
-   - Call `appsec_status`, `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos), and `appsec_domain_audit` (`project: "<repo-root>"`) to gather baseline AST graph, secret hygiene, SBOM, and AI/MCP/IaC surfaces.
+   - Call `appsec_status`, `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos), `appsec_domain_audit` (`project: "<repo-root>"`), and `appsec_threat_model` (`project: "<repo-root>"`, `scope?`) to gather baseline AST graph, attack surface (`attack_surface_summary`), STRIDE distribution (`stride_counts`), read-only `.appsec/threat-model*` / `<state_dir>/artifacts/` models, secret hygiene, SBOM, and AI/MCP/IaC surfaces.
    - Optionally inspect `appsec_portfolio` (`projects: ["<repo-root>"]`, `scan: true` if needed) for multi-service posture (or `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set).
 2. **Inventory Runtime Surfaces & Crown Jewels**:
    - Identify package/build manifests (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `pom.xml`, `Gemfile`, `composer.json`, `Dockerfile`, Terraform/K8s) plus optional `docs/`, `architecture/`, `docker-compose*`, `openapi*`, or `*.proto` specs.
