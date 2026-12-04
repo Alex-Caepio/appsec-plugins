@@ -392,8 +392,10 @@
           ? (Array.isArray(data.checks) ? "checks" : (Array.isArray(data.findings) ? "findings" : (Array.isArray(data.results) ? "results" : "checks")))
           : (Array.isArray(data.probes) ? "probes" : (Array.isArray(data.results) ? "results" : (Array.isArray(data.findings) ? "findings" : "probes")));
         const targetArr = Array.isArray(data[arrKey]) ? data[arrKey].slice() : [];
+        let added = 0;
         if (offset === 0 && targetArr.length === 0) {
           data[arrKey] = parsed.items.slice();
+          added = data[arrKey].length;
         } else {
           const itemKey = (it) => {
             if (!it || typeof it !== "object") return "";
@@ -409,15 +411,31 @@
             if (k && seenKeys.has(k)) continue;
             if (k) seenKeys.add(k);
             targetArr.push(it);
+            added++;
           }
           data[arrKey] = targetArr;
         }
-        data.truncated = Boolean(parsed.has_more);
-        if (parsed.total != null) {
+        const exhausted = !parsed.has_more || parsed.items.length === 0 || (offset > 0 && added === 0);
+        if (exhausted) {
+          data.truncated = false;
+          data.dropped_items = 0;
+          data.ui_page_available = false;
           if (isDa) {
-            if (data.total_checks == null && data.total_findings == null) data.total_checks = parsed.total;
-          } else if (data.total_probes == null) {
-            data.total_probes = parsed.total;
+            data.total_checks = data[arrKey].length;
+            if (data.total_findings != null) data.total_findings = data[arrKey].length;
+            if (data.findings_count != null) data.findings_count = data[arrKey].length;
+          } else {
+            data.total_probes = data[arrKey].length;
+            if (data.probes_count != null) data.probes_count = data[arrKey].length;
+          }
+        } else {
+          data.truncated = Boolean(parsed.has_more);
+          if (parsed.total != null) {
+            if (isDa) {
+              if (data.total_checks == null && data.total_findings == null) data.total_checks = parsed.total;
+            } else if (data.total_probes == null) {
+              data.total_probes = parsed.total;
+            }
           }
         }
         if (isDa && data[arrKey].length > 150) state.auditFilter.daShowAll = true;
@@ -655,7 +673,7 @@
         return;
       }
 
-      if (target.closest("#au-vf-rerun-gate-btn")) {
+      if (target.closest(".au-vf-rerun-gate-btn, #au-vf-rerun-gate-btn")) {
         closeOpenMenus(null);
         const proj = resolveActiveAuditsProject();
         if (!proj) {
@@ -1278,7 +1296,7 @@
         vf.file ? "<button type='button' role='menuitem' class='open-file-btn' data-file='" + esc(vf.file) + "'>" + (state.auxPaneSupported !== false ? "Open File" : "Copy Path") + "</button>" : "",
         vf.finding_id ? "<button type='button' role='menuitem' class='au-fid-jump' data-fid='" + esc(vf.finding_id) + "' data-fallback='" + esc(vf.rule_id || vf.file || "") + "'>Inspect Finding</button>" : "",
         (vf.finding_id && !verdictClosed) ? "<button type='button' role='menuitem' class='au-rem-jump' data-fid='" + esc(vf.finding_id) + "' data-fallback='" + esc(vf.rule_id || vf.file || "") + "'>Remediate</button>" : "",
-        hasProjTools ? "<button type='button' role='menuitem' id='au-vf-rerun-gate-btn' class='busy-lock'>Re-run Gate</button>" : "",
+        hasProjTools ? "<button type='button' role='menuitem' class='au-vf-rerun-gate-btn busy-lock'>Re-run Gate</button>" : "",
         "<button type='button' role='menuitem' class='au-gate-jump'>Gate Policy \u2192</button>",
         canPin ? "<button type='button' role='menuitem' id='au-vf-pin-btn'>" + (isPinnedKey(vfPinKey) ? "Unpin Context" : "Pin to Context") + "</button>" : "",
         canMsg ? "<button type='button' role='menuitem' id='au-vf-ai-explain-btn'>Ask AI to Explain</button>" : "",
@@ -1310,7 +1328,7 @@
             vfFreshness +
             revTargetControl +
             (vfCanReverify ? "<button type='button' id='au-reverify-btn' class='compact primary busy-lock'>Re-verify</button>" : "") +
-            (hasProjTools ? "<button type='button' id='au-vf-rerun-gate-btn' class='compact busy-lock'>Re-run Gate</button>" : "") +
+            (hasProjTools ? "<button type='button' id='au-vf-rerun-gate-btn' class='au-vf-rerun-gate-btn compact busy-lock'>Re-run Gate</button>" : "") +
             (hasTools ? "<button type='button' id='au-vf-another-btn' class='compact' aria-expanded='" + (af.vfFormOpen ? "true" : "false") + "'>" + (af.vfFormOpen ? "Hide Form" : "Verify Another") + "</button>" : "") +
             vfMenuHtml +
           "</div>" +

@@ -25,7 +25,10 @@
   function formatIntraLinePair(delLine, addLine) {
     const pairKey = String(delLine || "") + "\u0000" + String(addLine || "");
     if (_diffPairCache.has(pairKey)) {
-      return _diffPairCache.get(pairKey);
+      const hit = _diffPairCache.get(pairKey);
+      _diffPairCache.delete(pairKey);
+      _diffPairCache.set(pairKey, hit);
+      return hit;
     }
 
     const delSign = delLine.slice(0, 1);
@@ -158,12 +161,42 @@
     return p;
   }
 
+  function parseDiffGitFallbackPath(line) {
+    const rest = line.slice("diff --git ".length).trim();
+    if (!rest) return "";
+    const parts = [];
+    let i = 0;
+    while (i < rest.length && parts.length < 2) {
+      while (i < rest.length && /\s/.test(rest[i])) i++;
+      if (i >= rest.length) break;
+      if (rest[i] === "\"") {
+        i++;
+        let tok = "";
+        while (i < rest.length && rest[i] !== "\"") {
+          if (rest[i] === "\\" && i + 1 < rest.length) i++;
+          tok += rest[i++];
+        }
+        if (i < rest.length && rest[i] === "\"") i++;
+        parts.push(tok);
+      } else {
+        const start = i;
+        while (i < rest.length && !/\s/.test(rest[i])) i++;
+        parts.push(rest.slice(start, i));
+      }
+    }
+    const stripSide = (tok, side) => (tok && tok.startsWith(side + "/")) ? tok.slice(2) : "";
+    return stripSide(parts[1], "b") || stripSide(parts[0], "a") || "";
+  }
+
   function parseUnifiedDiffGroups(diffText, targetFileFallback) {
     const rawStr = String(diffText || "");
     const fbKey = String(targetFileFallback || "");
     const cacheKey = rawStr + "\u0000" + fbKey;
     if (_diffParseCache.has(cacheKey)) {
-      return _diffParseCache.get(cacheKey);
+      const hit = _diffParseCache.get(cacheKey);
+      _diffParseCache.delete(cacheKey);
+      _diffParseCache.set(cacheKey, hit);
+      return hit;
     }
 
     const normalized = rawStr.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -214,10 +247,8 @@
         if (cur.entries.length || cur.oldPath || cur.newPath) {
           flushCurrent();
         }
-        const m = line.match(/^diff --git\s+(?:"?a\/(.+?)"?|\S+)\s+(?:"?b\/(.+?)"?|\S+)$/);
-        if (m && (m[2] || m[1])) {
-          cur.fallbackPath = m[2] || m[1];
-        }
+        const gp = parseDiffGitFallbackPath(line);
+        if (gp) cur.fallbackPath = gp;
         inHunk = false;
         continue;
       }
@@ -458,7 +489,10 @@
     const fbStr = String(targetFileFallback || "");
     const htmlKey = rawStr + "\u0000" + fbStr + "\u0000" + requestedViewMode + (effectiveSplit ? "S" : "U") + (wrapLines ? "W" : "N") + (showFull ? "F" : String(maxLines));
     if (_diffHtmlCache.has(htmlKey)) {
-      return _diffHtmlCache.get(htmlKey);
+      const hit = _diffHtmlCache.get(htmlKey);
+      _diffHtmlCache.delete(htmlKey);
+      _diffHtmlCache.set(htmlKey, hit);
+      return hit;
     }
 
     const groups = parseUnifiedDiffGroups(rawStr, fbStr);

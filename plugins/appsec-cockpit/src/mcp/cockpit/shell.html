@@ -21,8 +21,8 @@
       <span id="status-pill" class="pill" role="status" aria-live="polite">Ready</span>
     </div>
     <div class="header-meta">
-      <span id="pinned-ctx-slot" class="hidden"></span>
-      <span id="ai-threads-slot" class="hidden"></span>
+      <div id="pinned-ctx-slot" class="hidden"></div>
+      <div id="ai-threads-slot" class="hidden"></div>
       <div id="meta-line" class="header-meta"></div>
       <div class="header-kbd-actions">
         <button type="button" id="cmd-palette-btn" class="kbd-trigger" title="Open Command Palette (Ctrl/Cmd+K)" aria-label="Open Command Palette">Commands <kbd class="kbd">⌘K</kbd></button>
@@ -114,7 +114,7 @@
     </div>
     <div class="cmd-palette-input-wrap">
       <label for="cmd-palette-input" class="sr-only">Type a command, tab, preset, or finding</label>
-      <input id="cmd-palette-input" type="text" class="cmd-palette-input" placeholder="Jump to tab, run tool, apply preset, or search finding..." autocomplete="off" />
+      <input id="cmd-palette-input" type="text" class="cmd-palette-input" role="combobox" aria-autocomplete="list" aria-controls="cmd-palette-list" aria-expanded="false" placeholder="Jump to tab, run tool, apply preset, or search finding..." autocomplete="off" />
     </div>
     <div id="cmd-palette-list" class="cmd-palette-list" role="listbox" aria-label="Commands"></div>
     <div class="modal-footer">

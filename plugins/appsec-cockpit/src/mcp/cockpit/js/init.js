@@ -45,28 +45,35 @@
         updateLoadingProgressNote(msg.params);
       } else if (msg.method === "ui/notifications/tool-input" || msg.method === "ui/notifications/tool-input-partial") {
         const p = msg.params || {};
+        const isPartial = msg.method.endsWith("partial");
         const tname = canonicalToolName(p.toolName || p.name || (p.tool && p.tool.name));
-        if (tname) state.toolName = tname;
         const args = (p.arguments && typeof p.arguments === "object") ? Object.assign({}, p.arguments) : {};
+        const wasRunning = state.isToolRunning;
+        if (!isPartial) {
+          syncProjectContext(
+            typeof args.project === "string" ? args.project : "",
+            typeof args.state_dir === "string" ? args.state_dir : ""
+          );
+        }
+        if (tname) state.toolName = tname;
         state.toolInput = args;
         if (tname && state.hostInputsByTool) state.hostInputsByTool[tname] = args;
         state.lastHostToolInput = { toolName: tname || "", toolInput: args };
-        state._hostToolRequestId = p.requestId != null ? p.requestId : null;
-        const wasRunning = state.isToolRunning;
-        setToolRunning(true);
-        syncProjectContext(
-          typeof args.project === "string" ? args.project : "",
-          typeof args.state_dir === "string" ? args.state_dir : ""
-        );
-        setStatus(msg.method.endsWith("partial") ? "Preparing..." : "Running...", "info");
+        const hostReqId = p.requestId != null ? p.requestId : null;
+        const hostProgTok = (p._meta && p._meta.progressToken != null) ? p._meta.progressToken : (p.progressToken != null ? p.progressToken : null);
+        setToolRunning(true, { requestId: hostReqId, toolName: tname || "", progressToken: hostProgTok });
+        setStatus(isPartial ? "Preparing..." : "Running...", "info");
         showBanner("", false);
         if (!wasRunning) renderAll();
       } else if (msg.method === "ui/notifications/tool-cancelled") {
-        state._hostToolRequestId = null;
-        setToolRunning(false);
-        updateLoadingProgressNote(null);
-        const reason = msg.params && msg.params.reason ? ": " + msg.params.reason : "";
-        setStatus("Cancelled", "warning");
+        const p = msg.params || {};
+        const cancelName = canonicalToolName(p.toolName || p.name || (p.tool && p.tool.name));
+        setToolRunning(false, { requestId: p.requestId != null ? p.requestId : null, toolName: cancelName || "" });
+        if (!state.isToolRunning) {
+          updateLoadingProgressNote(null);
+          setStatus("Cancelled", "warning");
+        }
+        const reason = p && p.reason ? ": " + p.reason : "";
         if (reason) showBanner("Tool cancelled" + reason, "warning");
         renderAll();
       } else if (msg.method === "ui/notifications/tool-result") {
@@ -84,9 +91,10 @@
         if (state.lastHostToolInput && (!tname || state.lastHostToolInput.toolName === tname)) {
           state.lastHostToolInput = null;
         }
-        state._hostToolRequestId = null;
-        updateLoadingProgressNote(null);
-        applyToolResult(p, { toolName: tname, toolInput: matchedInput });
+        const hostReqId = p.requestId != null ? p.requestId : null;
+        setToolRunning(false, { requestId: hostReqId, toolName: tname || "" });
+        if (!state.isToolRunning) updateLoadingProgressNote(null);
+        applyToolResult(p, { toolName: tname, toolInput: matchedInput, hostRunFinished: true, hostRunRequestId: hostReqId });
       }
     });
 
@@ -336,12 +344,16 @@
           if (typeof closeFindingDrawerInPlace === "function") closeFindingDrawerInPlace(state.findingsView.selectedId);
           return;
         }
-        if (state.activeTab === "crosswalk" && state.crosswalkFilter.viewMode === "md") {
+        if (state.activeTab === "crosswalk" && (state.crosswalkFilter.viewMode === "md" || (state.tabData.crosswalk && state.tabData.crosswalk.markdown))) {
           ev.preventDefault();
-          state.crosswalkFilter.viewMode = "table";
-          if (typeof renderCrosswalk === "function") renderCrosswalk();
-          applyBusyState(state.inFlightCount > 0);
-          notifySize();
+          if (typeof exitCrosswalkMarkdownView === "function") {
+            exitCrosswalkMarkdownView();
+          } else {
+            state.crosswalkFilter.viewMode = "table";
+            if (typeof renderCrosswalk === "function") renderCrosswalk();
+            applyBusyState(state.inFlightCount > 0);
+            notifySize();
+          }
           return;
         }
         if (state.reportBarOpen) {
@@ -380,7 +392,15 @@
           else if (ev.key === "Home") nextIdx = 0;
           else if (ev.key === "End") nextIdx = items.length - 1;
           state.commandPalette.activeIdx = nextIdx;
-          renderCommandPaletteList(true);
+          if (typeof syncCommandPaletteSelectionDom === "function") {
+            syncCommandPaletteSelectionDom(true);
+          } else {
+            renderCommandPaletteList(true);
+          }
+          const inp = document.getElementById("cmd-palette-input");
+          if (inp && document.activeElement !== inp && typeof inp.focus === "function") {
+            try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
+          }
           return;
         }
         if (ev.key === "Enter") {

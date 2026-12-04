@@ -188,8 +188,8 @@
     let maxRisk = 100;
     for (const p of projects) {
       const f = getPortfolioProjectFields(p);
-      const asvs = f.asvs != null && Number.isFinite(Number(f.asvs)) ? Math.max(0, Math.min(100, Number(f.asvs))) : null;
-      const risk = f.risk != null && Number.isFinite(Number(f.risk)) ? Math.max(0, Number(f.risk)) : null;
+      const asvs = f.asvs != null && String(f.asvs).trim() !== "" && Number.isFinite(Number(f.asvs)) ? Math.max(0, Math.min(100, Number(f.asvs))) : null;
+      const risk = f.risk != null && String(f.risk).trim() !== "" && Number.isFinite(Number(f.risk)) ? Math.max(0, Number(f.risk)) : null;
       if (asvs == null && risk == null) continue;
       if (risk != null && risk > maxRisk) maxRisk = risk;
       pts.push({
@@ -250,7 +250,6 @@
       let target = null;
       let bestDist = CLUSTER_DIST;
       for (const cl of nodes) {
-        if (cl.qRight !== pt.qRight || cl.qBottom !== pt.qBottom) continue;
         const dist = Math.hypot(pt.cx - cl.cx, pt.cy - cl.cy);
         if (dist < bestDist) {
           bestDist = dist;
@@ -262,22 +261,20 @@
         const n = target.members.length;
         const avgX = ((target.cx * (n - 1)) + pt.cx) / n;
         const avgY = ((target.cy * (n - 1)) + pt.cy) / n;
-        target.cx = Math.max(target.qXMin + 7, Math.min(target.qXMax - 7, avgX));
-        target.cy = Math.max(target.qYMin + 7, Math.min(target.qYMax - 7, avgY));
+        target.cx = Math.max(xMin + 7, Math.min(xMax - 7, avgX));
+        target.cy = Math.max(yMin + 7, Math.min(yMax - 7, avgY));
+        target.qRight = target.cx >= midX;
+        target.qBottom = target.cy >= midY;
       } else {
-        const qXMin = pt.qRight ? (midX + 3) : xMin;
-        const qXMax = pt.qRight ? xMax : (midX - 3);
-        const qYMin = pt.qBottom ? (midY + 3) : yMin;
-        const qYMax = pt.qBottom ? yMax : (midY - 3);
         nodes.push({
           cx: pt.cx,
           cy: pt.cy,
           qRight: pt.qRight,
           qBottom: pt.qBottom,
-          qXMin,
-          qXMax,
-          qYMin,
-          qYMax,
+          qXMin: xMin,
+          qXMax: xMax,
+          qYMin: yMin,
+          qYMax: yMax,
           members: [pt]
         });
       }
@@ -434,10 +431,16 @@
       let leaderHtml = "";
       if (placed) {
         const b = placed.box;
-        const ty = (b.y1 + b.y2) / 2;
+        let ty = (b.y1 + b.y2) / 2;
         let tx = (b.x1 + b.x2) / 2;
-        if (b.x1 > nd.cx + 6) tx = b.x1 - 2;
-        else if (b.x2 < nd.cx - 6) tx = b.x2 + 2;
+        if (b.x1 > nd.cx + 6) {
+          tx = b.x1 - 2;
+        } else if (b.x2 < nd.cx - 6) {
+          tx = b.x2 + 2;
+        } else {
+          tx = Math.max(b.x1 + 4, Math.min(b.x2 - 4, nd.cx));
+          ty = ty >= nd.cy ? (b.y1 - 2) : (b.y2 + 2);
+        }
         const dx = tx - nd.cx;
         const dy = ty - nd.cy;
         const dist = Math.hypot(dx, dy);
@@ -896,6 +899,11 @@
             pkg: pkgQ,
             denyLicense: licQ
           };
+          if ((isPortfolioDataTruncated(nextPort) || nextPort._serverFiltered) && args.sort && pf.sort !== args.sort) {
+            pf.sort = args.sort;
+            const postSortEl = document.getElementById("port-sort");
+            if (postSortEl) postSortEl.value = pf.sort;
+          }
         }
         return;
       } catch (err) {
@@ -962,15 +970,25 @@
       } else if (parsed && parsed.cached && Array.isArray(parsed.items)) {
         indexSearchHaystacks(parsed.items);
         const existingKeys = new Set(projects.map((p) => String((p && (p.path || p.project || p.name)) || "")).filter(Boolean));
+        let added = 0;
         for (const item of parsed.items) {
           const k = String((item && (item.path || item.project || item.name)) || "");
           if (k && existingKeys.has(k)) continue;
           if (k) existingKeys.add(k);
           projects.push(item);
+          added++;
         }
         data.projects = projects;
-        data.truncated = Boolean(parsed.has_more);
-        if (parsed.total != null && data.total_projects == null) data.total_projects = parsed.total;
+        const exhausted = !parsed.has_more || parsed.items.length === 0 || added === 0;
+        if (exhausted) {
+          data.truncated = false;
+          data.total_projects = projects.length;
+          if (data.projects_total != null) data.projects_total = projects.length;
+          if (data.returned_projects != null) data.returned_projects = projects.length;
+        } else {
+          data.truncated = Boolean(parsed.has_more);
+          if (parsed.total != null && data.total_projects == null) data.total_projects = parsed.total;
+        }
         if (!useHelper) restorePostureStatus();
       } else if (parsed) {
         data._pageCacheMiss = true;
@@ -1231,19 +1249,32 @@
         const nextKey = sortBtn.getAttribute("data-sort-key") || sortBtn.getAttribute("data-sort") || "";
         if (nextKey) {
           const pf = state.portfolioFilter;
+          const d = state.tabData.portfolio;
           const cur = parsePortfolioSortObj(pf.sort);
           const defaultDir = (nextKey === "name" || nextKey === "asvs") ? "asc" : "desc";
           const nextObj = toggleSortState({ key: cur.key, dir: cur.dir }, nextKey, defaultDir);
-          pf.sort = nextObj.key + "_" + nextObj.dir;
+          let nextSort = nextObj.key + "_" + nextObj.dir;
+          const serverPagedOrFiltered = Boolean(d && (isPortfolioDataTruncated(d) || d._serverFiltered));
+          if (serverPagedOrFiltered && state.hostCapabilities && state.hostCapabilities.serverTools) {
+            const srvSort = toServerPortfolioSort(nextSort);
+            if (srvSort !== nextSort) {
+              if (pf.sort === srvSort) {
+                showToast("Truncated portfolio supports '" + srvSort + "' server order; load all repositories to reverse sort.", "info");
+                return;
+              }
+              nextSort = srvSort;
+            }
+          }
+          pf.sort = nextSort;
           const sortSel = document.getElementById("port-sort");
           if (sortSel) {
+            const dispObj = parsePortfolioSortObj(pf.sort);
             if (!sortSel.querySelector("option[value='" + cssEsc(pf.sort) + "']")) {
-              sortSel.innerHTML += "<option value='" + esc(pf.sort) + "'>" + esc(nextKey.toUpperCase() + (nextObj.dir === "asc" ? " \u2191" : " \u2193")) + "</option>";
+              sortSel.innerHTML += "<option value='" + esc(pf.sort) + "'>" + esc((dispObj.key || nextKey).toUpperCase() + (dispObj.dir === "asc" ? " \u2191" : " \u2193")) + "</option>";
             }
             sortSel.value = pf.sort;
           }
-          const d = state.tabData.portfolio;
-          if (d && !isPortfolioDataTruncated(d) && !d._serverFiltered) {
+          if (d && !serverPagedOrFiltered) {
             renderPortfolioResults();
             applyBusyState(true);
             requestNotifySize();
@@ -1475,6 +1506,8 @@
     const data = state.tabData.portfolio;
     if (!resultsEl || !data) return;
     wirePortfolioResultDelegation(tabEl || resultsEl);
+    const focusRoot = tabEl || resultsEl;
+    const snap = typeof captureFocusAndScroll === "function" ? captureFocusAndScroll(focusRoot) : null;
 
     const pf = state.portfolioFilter;
     const projects = Array.isArray(data.projects) ? data.projects : [];
@@ -1539,7 +1572,8 @@
     const scatterHtml = !pf.hideChart ? renderPortfolioScatterSvg(filtered) : "";
     const hasChartData = filtered.some((p) => {
       const f = getPortfolioProjectFields(p);
-      return (f.asvs != null && Number.isFinite(Number(f.asvs))) || (f.risk != null && Number.isFinite(Number(f.risk)));
+      return (f.asvs != null && String(f.asvs).trim() !== "" && Number.isFinite(Number(f.asvs))) ||
+        (f.risk != null && String(f.risk).trim() !== "" && Number.isFinite(Number(f.risk)));
     });
     syncChartToggleBtn(hasChartData);
     if (analyticsEl) {
@@ -1586,7 +1620,7 @@
           "</details>"
         : "";
 
-      const asvsNum = f.asvs != null && Number.isFinite(Number(f.asvs)) ? Number(f.asvs) : null;
+      const asvsNum = f.asvs != null && String(f.asvs).trim() !== "" && Number.isFinite(Number(f.asvs)) ? Number(f.asvs) : null;
       const asvsBarCls = asvsNum == null ? "" : (asvsNum >= 80 ? "good" : asvsNum >= 40 ? "warn" : "bad");
       const gateCls = gateDecisionClass(f.gate);
       const riskCls = f.riskLevel === "critical" || f.riskLevel === "high" ? "danger" : (f.riskLevel === "medium" ? "warning" : "neutral");
@@ -1644,6 +1678,7 @@
       ? "<div class='table-wrap'><table class='portfolio-table' aria-label='Portfolio Repositories'>" + headHtml + "<tbody>" + rows + "</tbody></table></div>" + singleScanHint
       : "<div class='card muted'>No repositories match the current portfolio filters.</div>");
     renderPortfolioSbomLicensePanel(data);
+    if (typeof restoreFocusAndScroll === "function") restoreFocusAndScroll(focusRoot, snap);
   }
 
   function renderPortfolio() {
@@ -1793,6 +1828,9 @@
   }
 
   function resolvePortfolioTargets() {
+    if (Array.isArray(state.portfolioTargets) && state.portfolioTargets.length) {
+      return state.portfolioTargets.slice();
+    }
     if (Array.isArray(state.toolInput.projects) && state.toolInput.projects.length) {
       return state.toolInput.projects.slice();
     }

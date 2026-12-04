@@ -1039,14 +1039,27 @@
       .concat(surf && Array.isArray(surf.threats) ? surf.threats : [])
       .concat(surf && Array.isArray(surf.abuse_cases) ? surf.abuse_cases : []);
 
-    if (tm && tm.detail && Array.isArray(tm.detail.diagrams)) {
-      for (const diag of tm.detail.diagrams) {
+    const collectDiagramThreats = (diagrams) => {
+      if (!Array.isArray(diagrams)) return;
+      for (const diag of diagrams) {
         if (!diag || !Array.isArray(diag.cells)) continue;
         for (const cell of diag.cells) {
           const ct = cell && cell.data && Array.isArray(cell.data.threats) ? cell.data.threats : [];
           for (const t of ct) {
             if (t && typeof t === "object") rawThreats.push(t);
           }
+        }
+      }
+    };
+    if (tm) {
+      if (tm.detail && Array.isArray(tm.detail.diagrams)) collectDiagramThreats(tm.detail.diagrams);
+      if (Array.isArray(tm.diagrams)) collectDiagramThreats(tm.diagrams);
+      if (Array.isArray(tm.threat_models)) {
+        for (const entry of tm.threat_models) {
+          if (!entry || typeof entry !== "object") continue;
+          const mdl = entry.model && typeof entry.model === "object" ? entry.model : entry;
+          if (mdl.detail && Array.isArray(mdl.detail.diagrams)) collectDiagramThreats(mdl.detail.diagrams);
+          if (Array.isArray(mdl.diagrams)) collectDiagramThreats(mdl.diagrams);
         }
       }
     }
@@ -1100,13 +1113,21 @@
     const tmFiles = (tm && (Array.isArray(tm.threat_model_files) ? tm.threat_model_files : (Array.isArray(tm.threat_models) ? tm.threat_models : []))) || [];
     const daSurf = tm && tm.domain_audit_surfaces && typeof tm.domain_audit_surfaces === "object" ? tm.domain_audit_surfaces : null;
 
+    const resolveSurfaceDisplayCount = (v) => {
+      if (Array.isArray(v)) return v.length > 0 ? v.length : null;
+      if (v != null && String(v).trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+      return null;
+    };
+    const aiMcpCount = daSurf ? resolveSurfaceDisplayCount(daSurf.ai_mcp_configs) : null;
+    const iacCount = daSurf ? resolveSurfaceDisplayCount(daSurf.iac_cicd_files) : null;
+
     const metaChips = [
       rawThreats.length ? "<span class='kv-chip'><span class='kv-chip-label'>Threats</span><span class='kv-chip-val'>" + esc(rawThreats.length) + "</span></span>" : "",
       boundaries.length ? "<span class='kv-chip'><span class='kv-chip-label'>Boundaries</span><span class='kv-chip-val'>" + esc(boundaries.length) + "</span></span>" : "",
       crownJewels.length ? "<span class='kv-chip'><span class='kv-chip-label'>Crown Jewels</span><span class='kv-chip-val'>" + esc(crownJewels.length) + "</span></span>" : "",
       tmFiles.length ? "<span class='kv-chip'><span class='kv-chip-label'>Artifacts</span><span class='kv-chip-val'>" + esc(tmFiles.length) + "</span></span>" : "",
-      (daSurf && daSurf.ai_mcp_configs != null) ? "<span class='kv-chip'><span class='kv-chip-label'>AI/MCP</span><span class='kv-chip-val'>" + esc(daSurf.ai_mcp_configs) + "</span></span>" : "",
-      (daSurf && daSurf.iac_cicd_files != null) ? "<span class='kv-chip'><span class='kv-chip-label'>IaC/CI</span><span class='kv-chip-val'>" + esc(daSurf.iac_cicd_files) + "</span></span>" : ""
+      aiMcpCount != null ? "<span class='kv-chip'><span class='kv-chip-label'>AI/MCP</span><span class='kv-chip-val'>" + esc(aiMcpCount) + "</span></span>" : "",
+      iacCount != null ? "<span class='kv-chip'><span class='kv-chip-label'>IaC/CI</span><span class='kv-chip-val'>" + esc(iacCount) + "</span></span>" : ""
     ].filter(Boolean).join("");
 
     const threatRowsHtml = rawThreats.length
@@ -1114,7 +1135,7 @@
           const sev = String((t && t.severity) || "medium").toLowerCase();
           const title = (t && (t.title || t.name || t.summary || t.abuse_case || t.description)) || "Threat scenario";
           const strideTag = (t && (t.stride || t.stride_category || t.category || t.type)) || "";
-          const cweTag = (t && t.cwe) || "";
+          const cweTag = (t && t.cwe != null) ? (typeof formatTagVal === "function" ? formatTagVal(t.cwe) : String(t.cwe)) : "";
           const loc = (t && (t.location || t.file || t.path || t.entrypoint)) || "";
           const sub = [strideTag, cweTag, loc].filter(Boolean).join(" \u00b7 ");
           const q = cweTag || loc || title;
@@ -1740,7 +1761,7 @@
       ? debounce(() => { updateGatePolicyInlinePreview(); }, 120)
       : Object.assign(() => { updateGatePolicyInlinePreview(); }, { cancel: () => {} });
 
-    const syncGatePolicyValuesOnly = () => {
+    const syncGatePolicyValuesOnly = (markModified) => {
       const gp = getGatePolicyState();
       const failSel = document.getElementById("ov-gp-fail-on");
       const maxInp = document.getElementById("ov-gp-max-open");
@@ -1754,19 +1775,39 @@
       const slaChk = document.getElementById("ov-gp-sla");
       const newChk = document.getElementById("ov-gp-new-only");
       const ignoreVexChk = document.getElementById("ov-gp-ignore-vex");
-      if (failSel) gp.fail_on = failSel.value;
-      if (maxInp) gp.max_open = maxInp.value;
-      if (epssInp) gp.fail_on_epss = epssInp.value;
-      if (licInp) gp.deny_license = licInp.value;
-      if (baseInp) gp.baseline = baseInp.value;
-      if (gitBaseInp) gp.base = gitBaseInp.value;
-      if (gitTargetInp) gp.target = gitTargetInp.value;
-      if (vexInp) gp.vex = vexInp.value;
-      if (kevChk) gp.fail_on_kev = kevChk.checked;
-      if (slaChk) gp.fail_on_sla_breach = slaChk.checked;
-      if (newChk) gp.new_only = newChk.checked;
-      if (ignoreVexChk) gp.ignore_vex_not_affected = ignoreVexChk.checked;
-      state._gatePolicyUserModified = true;
+      let fieldChanged = false;
+      const setStrField = (elNode, key) => {
+        if (!elNode) return;
+        const nv = elNode.value;
+        if (String(gp[key] == null ? "" : gp[key]) !== String(nv == null ? "" : nv)) {
+          gp[key] = nv;
+          fieldChanged = true;
+        }
+      };
+      const setBoolField = (elNode, key) => {
+        if (!elNode) return;
+        const nb = Boolean(elNode.checked);
+        if (Boolean(gp[key]) !== nb) {
+          gp[key] = nb;
+          fieldChanged = true;
+        }
+      };
+      setStrField(failSel, "fail_on");
+      setStrField(maxInp, "max_open");
+      setStrField(epssInp, "fail_on_epss");
+      setStrField(licInp, "deny_license");
+      setStrField(baseInp, "baseline");
+      setStrField(gitBaseInp, "base");
+      setStrField(gitTargetInp, "target");
+      setStrField(vexInp, "vex");
+      setBoolField(kevChk, "fail_on_kev");
+      setBoolField(slaChk, "fail_on_sla_breach");
+      setBoolField(newChk, "new_only");
+      setBoolField(ignoreVexChk, "ignore_vex_not_affected");
+      if (markModified && fieldChanged) {
+        state._gatePolicyUserModified = true;
+        if (typeof markPrefDirty === "function") markPrefDirty("gatePolicy");
+      }
       const valRes = validateGatePolicyState(gp);
       const errEl = document.getElementById("ov-gp-error");
       if (errEl) {
@@ -1775,9 +1816,9 @@
       }
     };
 
-    const syncGatePolicyFromInputs = () => {
+    const syncGatePolicyFromInputs = (markModified) => {
       debouncedGateMatrixUpdate.cancel();
-      syncGatePolicyValuesOnly();
+      syncGatePolicyValuesOnly(markModified);
       updateGatePolicyInlinePreview();
     };
 
@@ -1833,7 +1874,7 @@
       const t = ev.target;
       if (!t || !t.id) return;
       if (t.id.startsWith("ov-gp-")) {
-        syncGatePolicyValuesOnly();
+        syncGatePolicyValuesOnly(true);
         debouncedGateMatrixUpdate();
       } else if (t.id.startsWith("ov-ti-")) syncTiFromInputs();
       else if (t.id.startsWith("ov-ci-")) syncCiInputsToState(t);
@@ -1843,8 +1884,8 @@
       const t = ev.target;
       if (!t || !t.id) return;
       if (t.id.startsWith("ov-gp-")) {
-        syncGatePolicyFromInputs();
-        if (typeof saveUiPrefs === "function") saveUiPrefs();
+        syncGatePolicyFromInputs(true);
+        if (typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["gatePolicy"] });
       } else if (t.id.startsWith("ov-ti-")) syncTiFromInputs();
       else if (t.id.startsWith("ov-ci-")) syncCiInputsToState(t);
     });
@@ -1998,7 +2039,7 @@
       if (gpResetBtn) {
         resetGatePolicyState();
         syncGateInputsFromState();
-        if (typeof saveUiPrefs === "function") saveUiPrefs();
+        if (typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["gatePolicy"] });
         showBanner("", false);
         requestNotifySize();
         return;
@@ -2006,8 +2047,8 @@
 
       const gpRunBtn = ev.target.closest("#ov-gp-run-btn, #ov-quick-gate-btn, #ov-onb-gate-btn");
       if (gpRunBtn) {
-        syncGatePolicyFromInputs();
-        if (typeof saveUiPrefs === "function") saveUiPrefs();
+        syncGatePolicyFromInputs(false);
+        if (state._gatePolicyUserModified && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["gatePolicy"] });
         const valRes = validateGatePolicyState(getGatePolicyState());
         if (!valRes.ok) {
           showBanner(valRes.message, "warning");

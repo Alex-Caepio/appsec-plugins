@@ -74,21 +74,25 @@ fn read_resource_with_env(uri: &str, env: &dyn Env) -> Result<Value, String> {
     }))
 }
 
-fn contains_closing_script_tag(lower_slice: &str) -> bool {
+fn is_html_tag_terminator(b: Option<u8>) -> bool {
+    b.is_none_or(|c| c == b'>' || c == b'/' || c.is_ascii_whitespace())
+}
+
+fn contains_closing_tag(lower_slice: &str, close_prefix: &str) -> bool {
     let bytes = lower_slice.as_bytes();
     let mut pos = 0usize;
-    while let Some(rel) = lower_slice[pos..].find("</script") {
-        let after = pos + rel + "</script".len();
-        if bytes
-            .get(after)
-            .copied()
-            .is_none_or(|b| b == b'>' || b.is_ascii_whitespace())
-        {
+    while let Some(rel) = lower_slice[pos..].find(close_prefix) {
+        let after = pos + rel + close_prefix.len();
+        if is_html_tag_terminator(bytes.get(after).copied()) {
             return true;
         }
         pos = after;
     }
     false
+}
+
+fn contains_closing_script_tag(lower_slice: &str) -> bool {
+    contains_closing_tag(lower_slice, "</script")
 }
 
 fn has_unbalanced_script_tags(lower_html: &str) -> bool {
@@ -105,11 +109,7 @@ fn has_unbalanced_script_tags(lower_html: &str) -> bool {
                 return true;
             }
             let after_kw = tag_start + "<script".len();
-            if bytes
-                .get(after_kw)
-                .copied()
-                .is_none_or(|b| b == b'>' || b.is_ascii_whitespace())
-            {
+            if is_html_tag_terminator(bytes.get(after_kw).copied()) {
                 let Some(rel_gt) = lower_html[after_kw..].find('>') else {
                     return true;
                 };
@@ -123,11 +123,7 @@ fn has_unbalanced_script_tags(lower_html: &str) -> bool {
                 return true;
             };
             let after_kw = idx + rel_close + "</script".len();
-            if bytes
-                .get(after_kw)
-                .copied()
-                .is_none_or(|b| b == b'>' || b.is_ascii_whitespace())
-            {
+            if is_html_tag_terminator(bytes.get(after_kw).copied()) {
                 let Some(rel_gt) = lower_html[after_kw..].find('>') else {
                     return true;
                 };
@@ -141,17 +137,528 @@ fn has_unbalanced_script_tags(lower_html: &str) -> bool {
     in_script
 }
 
+enum HtmlSectionKind {
+    Markup,
+    Style,
+    Script,
+}
+
+struct HtmlSection<'a> {
+    kind: HtmlSectionKind,
+    text: &'a str,
+}
+
+fn find_next_rawtext_open(lower_html: &str, start: usize) -> Option<(usize, &'static str, bool)> {
+    let bytes = lower_html.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() {
+        let rel = lower_html[pos..].find('<')?;
+        let lt = pos + rel;
+        let rest = &lower_html[lt..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            if let Some(end_rel) = after_comment.find("-->") {
+                pos = lt + 4 + end_rel + 3;
+                continue;
+            }
+            return None;
+        }
+        for (prefix, kw_len, is_script, is_close) in [
+            ("</script", 8, true, true),
+            ("</style", 7, false, true),
+            ("<script", 7, true, false),
+            ("<style", 6, false, false),
+        ] {
+            if rest.starts_with(prefix) && is_html_tag_terminator(bytes.get(lt + kw_len).copied()) {
+                if is_close {
+                    return Some((lt, "stray_close", is_script));
+                }
+                return Some((lt, if is_script { "script" } else { "style" }, is_script));
+            }
+        }
+        pos = lt + 1;
+    }
+    None
+}
+
+fn find_tag_end_outside_quotes(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_html_sections<'a>(
+    html: &'a str,
+    lower_html: &str,
+) -> Result<Vec<HtmlSection<'a>>, String> {
+    let bytes = lower_html.as_bytes();
+    let mut sections = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let Some((tag_start, kind, is_script)) = find_next_rawtext_open(lower_html, idx) else {
+            if idx < html.len() {
+                sections.push(HtmlSection {
+                    kind: HtmlSectionKind::Markup,
+                    text: &html[idx..],
+                });
+            }
+            break;
+        };
+        if kind == "stray_close" {
+            return Err(if is_script {
+                "cockpit HTML contains stray `</script>` tag".to_string()
+            } else {
+                "cockpit HTML contains stray `</style>` tag".to_string()
+            });
+        }
+        let open_kw_len = if is_script {
+            "<script".len()
+        } else {
+            "<style".len()
+        };
+        let Some(tag_gt) = find_tag_end_outside_quotes(lower_html, tag_start + open_kw_len) else {
+            return Err(format!("cockpit HTML contains unclosed `<{kind}>` tag"));
+        };
+        // Include opening `<script ...>` / `<style ...>` tag in Markup so its attributes are checked.
+        sections.push(HtmlSection {
+            kind: HtmlSectionKind::Markup,
+            text: &html[idx..=tag_gt],
+        });
+        let body_start = tag_gt + 1;
+        let close_kw = if is_script { "</script" } else { "</style" };
+        let mut scan = body_start;
+        let close_found = loop {
+            let Some(rel_close) = lower_html[scan..].find(close_kw) else {
+                break None;
+            };
+            let c_start = scan + rel_close;
+            let after_kw = c_start + close_kw.len();
+            if is_html_tag_terminator(bytes.get(after_kw).copied()) {
+                if bytes.get(after_kw) == Some(&b'/') {
+                    return Err(format!(
+                        "cockpit HTML contains malformed `{close_kw}/` end tag"
+                    ));
+                }
+                let Some(rel_gt) = lower_html[after_kw..].find('>') else {
+                    return Err(format!("cockpit HTML contains unclosed `{close_kw}` tag"));
+                };
+                break Some((c_start, after_kw + rel_gt + 1));
+            }
+            scan = after_kw;
+        };
+        let Some((body_end, next_idx)) = close_found else {
+            return Err(format!("cockpit HTML contains unclosed `<{kind}>` tag"));
+        };
+        sections.push(HtmlSection {
+            kind: if is_script {
+                HtmlSectionKind::Script
+            } else {
+                HtmlSectionKind::Style
+            },
+            text: &html[body_start..body_end],
+        });
+        idx = next_idx;
+    }
+
+    Ok(sections)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if bytes.get(i + 1) == Some(&b'#') {
+                let is_hex = matches!(bytes.get(i + 2), Some(b'x' | b'X'));
+                let mut j = i + if is_hex { 3 } else { 2 };
+                let start_digits = j;
+                let max_digits = if is_hex { 6 } else { 7 };
+                while j < bytes.len() && j - start_digits < max_digits {
+                    let ok = if is_hex {
+                        bytes[j].is_ascii_hexdigit()
+                    } else {
+                        bytes[j].is_ascii_digit()
+                    };
+                    if !ok {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j > start_digits {
+                    let radix = if is_hex { 16 } else { 10 };
+                    if let Ok(code) = u32::from_str_radix(&input[start_digits..j], radix)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        if ch != '\0' {
+                            out.push(ch);
+                        }
+                        if bytes.get(j) == Some(&b';') {
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            } else if let Some(semi_rel) = input[i + 1..].find(';')
+                && semi_rel > 0
+                && semi_rel <= 12
+            {
+                let name = &input[i + 1..i + 1 + semi_rel];
+                if name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    let decoded = match name.to_ascii_lowercase().as_str() {
+                        "colon" => Some(':'),
+                        "sol" => Some('/'),
+                        "bsol" => Some('\\'),
+                        "tab" => Some('\t'),
+                        "newline" => Some('\n'),
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        "lpar" => Some('('),
+                        "rpar" => Some(')'),
+                        "commat" => Some('@'),
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i = i + 1 + semi_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = input[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&input[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn normalize_css_for_check(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut no_comments = String::with_capacity(css.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
+            no_comments.push_str(&css[i..i + ch_len]);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += ch_len;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            no_comments.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            no_comments.push(' ');
+            continue;
+        }
+        let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
+        no_comments.push_str(&css[i..i + ch_len]);
+        i += ch_len;
+    }
+
+    let nc_bytes = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    while j < nc_bytes.len() {
+        if nc_bytes[j] == b'\\' && j + 1 < nc_bytes.len() {
+            let next = nc_bytes[j + 1];
+            if next.is_ascii_hexdigit() {
+                let mut end = j + 2;
+                while end < nc_bytes.len() && end - (j + 1) < 6 && nc_bytes[end].is_ascii_hexdigit()
+                {
+                    end += 1;
+                }
+                if let Ok(code) = u32::from_str_radix(&no_comments[j + 1..end], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    if ch != '\0' {
+                        out.push(ch);
+                    }
+                    if nc_bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                        end += 1;
+                    }
+                    j = end;
+                    continue;
+                }
+            } else if next != b'\n' && next != b'\r' {
+                let ch_len = no_comments[j + 1..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                out.push_str(&no_comments[j + 1..j + 1 + ch_len]);
+                j += 1 + ch_len;
+                continue;
+            }
+        }
+        let ch_len = no_comments[j..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&no_comments[j..j + ch_len]);
+        j += ch_len;
+    }
+    out.to_ascii_lowercase()
+}
+
+fn verify_css_invariants(raw_css: &str, context: &str) -> Result<(), String> {
+    let norm = normalize_css_for_check(raw_css);
+    let compact: String = norm
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    for forbidden in [
+        "url(",
+        "@import",
+        "//",
+        "http:",
+        "https:",
+        "ws:",
+        "wss:",
+        "data:",
+        "javascript:",
+        "vbscript:",
+    ] {
+        if norm.contains(forbidden) || compact.contains(forbidden) {
+            return Err(format!(
+                "cockpit CSS ({context}) must not contain `{forbidden}`"
+            ));
+        }
+    }
+    if compact.contains("word-break:break-word") {
+        return Err("cockpit HTML must not contain `word-break: break-word`".to_string());
+    }
+    if compact.contains("word-break:break-all") {
+        return Err("cockpit HTML must not contain `word-break: break-all`".to_string());
+    }
+    Ok(())
+}
+
+fn extract_inline_style_values(tag: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let lower = tag.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if lower[i..].starts_with("style")
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/')
+        {
+            let mut k = i + 5;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b'=') {
+                k += 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if let Some(&q @ (b'\'' | b'"')) = bytes.get(k) {
+                    let start = k + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != q {
+                        end += 1;
+                    }
+                    values.push(tag[start..end].to_string());
+                    i = if end < bytes.len() { end + 1 } else { end };
+                    continue;
+                }
+                let start = k;
+                let mut end = start;
+                while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                if end > start {
+                    values.push(tag[start..end].to_string());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    values
+}
+
+fn verify_html_tag_invariants(raw_tag: &str) -> Result<(), String> {
+    let decoded = decode_html_entities(raw_tag).to_ascii_lowercase();
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    for forbidden in [
+        "http://",
+        "https://",
+        "http:",
+        "https:",
+        "ws://",
+        "wss://",
+        "ws:",
+        "wss:",
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "//",
+    ] {
+        if decoded.contains(forbidden) || compact.contains(forbidden) {
+            return Err(format!("cockpit HTML tag must not contain `{forbidden}`"));
+        }
+    }
+    for raw_style in extract_inline_style_values(raw_tag) {
+        let decoded_style = decode_html_entities(&raw_style);
+        verify_css_invariants(&decoded_style, "inline style attribute")?;
+    }
+    Ok(())
+}
+
+fn verify_markup_invariants(markup: &str) -> Result<(), String> {
+    let bytes = markup.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = markup[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        if markup[lt..].starts_with("<!--") {
+            if let Some(end_rel) = markup[lt + 4..].find("-->") {
+                i = lt + 4 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if bytes
+            .get(lt + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/' || *b == b'!')
+        {
+            if let Some(tag_end) = find_tag_end_outside_quotes(markup, lt + 1) {
+                let raw_tag = &markup[lt..=tag_end];
+                if !raw_tag.starts_with("<!") {
+                    verify_html_tag_invariants(raw_tag)?;
+                }
+                i = tag_end + 1;
+            } else {
+                let raw_tag = &markup[lt..];
+                if !raw_tag.starts_with("<!") {
+                    verify_html_tag_invariants(raw_tag)?;
+                }
+                break;
+            }
+        } else {
+            i = lt + 1;
+        }
+    }
+    Ok(())
+}
+
+fn contains_data_uri_literal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("data:") {
+        let start = pos + rel;
+        let prev_ok = start == 0
+            || !bytes[start - 1].is_ascii_alphanumeric()
+                && bytes[start - 1] != b'_'
+                && bytes[start - 1] != b'$';
+        if prev_ok {
+            let after = &bytes[start + "data:".len()..];
+            if after.first().is_some_and(|&b| b == b',' || b == b';') {
+                return true;
+            }
+            let mut k = 0usize;
+            while k < after.len()
+                && (after[k].is_ascii_alphanumeric()
+                    || matches!(
+                        after[k],
+                        b'+' | b'-' | b'.' | b'_' | b'!' | b'#' | b'$' | b'&' | b'^'
+                    ))
+            {
+                k += 1;
+            }
+            if k > 0 && after.get(k) == Some(&b'/') {
+                return true;
+            }
+        }
+        pos = start + "data:".len();
+    }
+    false
+}
+
+fn verify_script_invariants(raw_js: &str) -> Result<(), String> {
+    if contains_data_uri_literal(raw_js) {
+        return Err("cockpit script must not contain `data:` URI literals".to_string());
+    }
+    Ok(())
+}
+
 /// Validate security and CSS wrapping invariants shared by the embedded MCP App HTML and `APPSEC_COCKPIT_APP_HTML` overrides.
 pub fn verify_cockpit_html_invariants(html: &str) -> Result<(), String> {
     if html.trim().is_empty() {
         return Err("cockpit HTML must not be empty".to_string());
     }
     let lower = html.to_ascii_lowercase();
-    if lower.contains("http://") {
-        return Err("cockpit HTML must not contain `http://`".to_string());
-    }
-    if lower.contains("https://") {
-        return Err("cockpit HTML must not contain `https://`".to_string());
+    for forbidden in [
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "javascript:",
+        "vbscript:",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(format!("cockpit HTML must not contain `{forbidden}`"));
+        }
     }
     if lower.contains("word-break: break-word") || lower.contains("word-break:break-word") {
         return Err("cockpit HTML must not contain `word-break: break-word`".to_string());
@@ -163,6 +670,13 @@ pub fn verify_cockpit_html_invariants(html: &str) -> Result<(), String> {
         return Err(
             "cockpit HTML contains unclosed or unbalanced `<script>`/`</script>` tags".to_string(),
         );
+    }
+    for section in split_html_sections(html, &lower)? {
+        match section.kind {
+            HtmlSectionKind::Markup => verify_markup_invariants(section.text)?,
+            HtmlSectionKind::Style => verify_css_invariants(section.text, "<style> block")?,
+            HtmlSectionKind::Script => verify_script_invariants(section.text)?,
+        }
     }
     Ok(())
 }
@@ -221,6 +735,9 @@ fn try_load_override_html(raw_path: &str, env: &dyn Env) -> Result<String, Strin
     } else {
         env.current_dir()?.join(p)
     };
+    if is_sensitive_secret_path_with_roots(&abs.to_string_lossy(), &[], true) {
+        return Err("override path targets a sensitive secret file".to_string());
+    }
     validate_override_ancestors(&abs)?;
 
     let meta = fs::symlink_metadata(&abs)
@@ -419,6 +936,84 @@ mod tests {
                 "stray_script_close",
                 "<html><div>stray</div></script></html>",
             ),
+            (
+                "script_solidus_close",
+                "<html><script>const x = '</script/>';</script></html>",
+            ),
+            (
+                "script_solidus_attr_close",
+                "<html><script>const x = '</script/foo>';</script></html>",
+            ),
+            ("unclosed_style", "<html><style>body { color: red; }</html>"),
+            ("stray_style_close", "<html><div>x</div></style></html>"),
+            (
+                "style_solidus_close",
+                "<html><style>body{content:'</style/>';}</style></html>",
+            ),
+            (
+                "style_solidus_malformed",
+                "<html><style>body{}</style/><style></style></html>",
+            ),
+            (
+                "protocol_relative_script_src",
+                "<html><script src=\"//evil.example/x.js\"></script></html>",
+            ),
+            (
+                "protocol_relative_href",
+                "<html><a href=\"//evil.example/doc\">bad</a></html>",
+            ),
+            (
+                "entity_encoded_http",
+                "<html><a href=\"&#104;&#116;&#116;&#112;://evil.example\">bad</a></html>",
+            ),
+            (
+                "entity_encoded_javascript",
+                "<html><a href=\"java&#x09;script:alert(1)\">bad</a></html>",
+            ),
+            (
+                "javascript_uri",
+                "<html><a href=\"javascript:alert(1)\">bad</a></html>",
+            ),
+            (
+                "vbscript_uri",
+                "<html><a href=\"vbscript:msgbox(1)\">bad</a></html>",
+            ),
+            (
+                "ws_uri",
+                "<html><script>new WebSocket('ws://evil.example');</script></html>",
+            ),
+            (
+                "wss_uri",
+                "<html><script>new WebSocket('wss://evil.example');</script></html>",
+            ),
+            (
+                "data_uri_iframe",
+                "<html><iframe src=\"data:text/html,<p>x</p>\"></iframe></html>",
+            ),
+            (
+                "data_uri_js_literal",
+                "<html><script>const u = 'data:text/html;base64,PHNjcmlwdD4=';</script></html>",
+            ),
+            (
+                "css_url_in_style_tag",
+                "<html><style>body { background: url(data:image/png;base64,AA==); }</style></html>",
+            ),
+            (
+                "css_escaped_url",
+                "<html><style>body { background: \\75rl(//evil.example/a.png); }</style></html>",
+            ),
+            (
+                "css_import_in_style_tag",
+                "<html><style>@import '//evil.example/a.css';</style></html>",
+            ),
+            (
+                "inline_style_url",
+                "<html><div style=\"background: url(//evil.example/x.png)\">x</div></html>",
+            ),
+            (
+                "css_comment_word_break",
+                "<html><style>td { word-break: /*x*/ break-word; }</style></html>",
+            ),
         ];
 
         let tmp = TempDir::new().unwrap();
@@ -497,5 +1092,26 @@ mod tests {
                     .contains("symlink")
             );
         }
+    }
+
+    #[test]
+    fn html_invariants_allow_valid_inline_js_and_catch_script_tag_edge_cases() {
+        let valid_html = "<!DOCTYPE html><html><head><style>.a{color:red;content:\"\\00a0\";}</style></head>\
+            <body><!-- // html comment --><div data-tab=\"overview\" style=\"overflow-wrap: break-word; word-break: normal;\">ok</div>\
+            <script>const obj = { data: 123 }; const unc = \"//\" + \"srv\"; const rep = \"</style>\";</script></body></html>";
+        verify_cockpit_html_invariants(valid_html).unwrap();
+
+        assert!(contains_closing_script_tag("foo</script>bar"));
+        assert!(contains_closing_script_tag("foo</script/>bar"));
+        assert!(contains_closing_script_tag("foo</script/x>bar"));
+        assert!(contains_closing_script_tag("foo</script\t>bar"));
+        assert!(!contains_closing_script_tag("foo</scripting>bar"));
+
+        assert!(has_unbalanced_script_tags(
+            "<script>var a=1;</script/></script>"
+        ));
+        assert!(!has_unbalanced_script_tags(
+            "<script>var a=1;</script/><div></div>"
+        ));
     }
 }

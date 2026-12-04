@@ -259,7 +259,7 @@
       state.triagePresets.activeId = preset.id;
       state.triagePresets.activePreset = preset;
     }
-    if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs();
+    if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["presets"] });
     return preset;
   }
 
@@ -275,7 +275,7 @@
         state.triagePresets.activePreset = null;
       }
     }
-    if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs();
+    if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["presets"] });
     return true;
   }
 
@@ -384,14 +384,23 @@
   }
 
   function syncProjectContext(nextProject, nextStateDir) {
-    const projChanged = Boolean(nextProject && nextProject !== state.projectPath);
-    if (projChanged) {
+    const normProj = nextProject ? String(nextProject) : "";
+    const normSd = nextStateDir ? String(nextStateDir) : "";
+    const projChanged = Boolean(normProj && normProj !== state.projectPath);
+    const stateDirChanged = Boolean(normSd && normSd !== state.stateDir);
+    const ctxChanged = projChanged || stateDirChanged;
+    if (ctxChanged) {
+      if (typeof cancelPendingSaveUiPrefs === "function") cancelPendingSaveUiPrefs();
+      if (typeof resetPrefsDirty === "function") resetPrefsDirty();
+      if (typeof invalidateDiffCache === "function") invalidateDiffCache();
       state.contextEpoch = (state.contextEpoch || 0) + 1;
       state.findingsPageSeq++;
       state._prefsSeq++;
       state._historySeq++;
+      state._jumpFindingSeq = (state._jumpFindingSeq || 0) + 1;
       state._hostToolRunning = false;
       state._hostToolRequestId = null;
+      if (state._hostToolRuns instanceof Map) state._hostToolRuns.clear();
       if (state._activeToolRuns instanceof Set) state._activeToolRuns.clear();
       refreshToolRunningState();
       state.staleTabs = {};
@@ -424,6 +433,11 @@
       state.historySnapshots = [];
       state.historyArtifacts = { baselines: [], vex_docs: [], git_refs: [], artifacts: [] };
       if (typeof populateHistoryDatalists === "function") populateHistoryDatalists();
+      const targetProj = normProj || state.projectPath || "";
+      if (Array.isArray(state.savedPresets)) {
+        const kept = state.savedPresets.filter((p) => p && (!p.projectScoped || !p.project || !targetProj || p.project === targetProj));
+        state.savedPresets = kept.some((p) => p && p.builtin) ? kept : DEFAULT_SAVED_PRESETS.map(clonePreset).concat(kept);
+      }
       state.findingsView.kind = "findings";
       state.findingsView._userPickedKind = false;
       state.findingsView.pageResult = null;
@@ -486,17 +500,17 @@
       markAllTabsDirty();
       renderSarifExportBar();
       renderReportExportBar();
-      if (!nextStateDir) state.stateDir = "";
+      if (projChanged && !normSd) state.stateDir = "";
     }
-    if (nextProject) {
-      state.projectPath = nextProject;
+    if (normProj) {
+      state.projectPath = normProj;
       const inputEl = document.getElementById("project-input");
-      if (inputEl && inputEl.value !== nextProject) inputEl.value = nextProject;
+      if (inputEl && inputEl.value !== normProj) inputEl.value = normProj;
     }
-    if (nextStateDir) {
-      state.stateDir = nextStateDir;
+    if (normSd) {
+      state.stateDir = normSd;
     }
-    if (projChanged && state._uiInitialized && state.hostCapabilities && state.hostCapabilities.serverTools) {
+    if (ctxChanged && state._uiInitialized && state.hostCapabilities && state.hostCapabilities.serverTools) {
       if (typeof loadUiPrefs === "function") loadUiPrefs({ project: state.projectPath, state_dir: state.stateDir });
       if (typeof refreshHistoryDatalists === "function") refreshHistoryDatalists({ project: state.projectPath, state_dir: state.stateDir });
     }
@@ -1282,8 +1296,8 @@
       else markTabDirty(tabName);
     };
 
-    if (!seqMeta) {
-      setToolRunning(false);
+    if (!seqMeta && !meta.hostRunFinished) {
+      setToolRunning(false, { requestId: meta.hostRunRequestId != null ? meta.hostRunRequestId : null, toolName: explicitToolName ? canonicalToolName(explicitToolName) : "" });
     }
     const parsed = parsePayload(res);
     state.payload = parsed;
@@ -1327,7 +1341,7 @@
         (!isExplicit && (parsed.engine_ready != null || parsed.ready != null) && parsed.plugin !== "appsec-cockpit" && !Array.isArray(parsed.projects) && !Array.isArray(parsed.findings));
       const isThreatModel = effectiveTool === "appsec_threat_model" ||
         (!isExplicit && Boolean(parsed.stride_counts || parsed.threat_models || parsed.top_threats || parsed.threat_model_files));
-      const isRem = effectiveTool === "appsec_remediate" || Boolean(
+      const isRem = effectiveTool === "appsec_remediate" || (!isExplicit && Boolean(
         remUnwrapped && (
           remUnwrapped.inner.diff ||
           remUnwrapped.inner.patch_diff ||
@@ -1337,22 +1351,27 @@
           remUnwrapped.inner.attestation ||
           (typeof remUnwrapped.inner.dsse === "object" && remUnwrapped.inner.dsse)
         )
-      );
-      const isCrosswalk = effectiveTool === "appsec_crosswalk" ||
+      ));
+      const isCrosswalk = effectiveTool === "appsec_crosswalk" || (!isExplicit && (
         parsed.kind === "compliance-crosswalk" ||
-        Boolean(parsed.crosswalk || parsed.frameworks || parsed.controls || parsed.markdown);
-      const isPortfolio = effectiveTool === "appsec_portfolio" ||
-        Array.isArray(parsed.projects) || parsed.needs_project_selection === true;
+        Boolean(parsed.crosswalk || parsed.frameworks || parsed.controls || parsed.markdown)
+      ));
+      const isPortfolio = effectiveTool === "appsec_portfolio" || (!isExplicit && (
+        Array.isArray(parsed.projects) || parsed.needs_project_selection === true
+      ));
       const isStatus = effectiveTool === "appsec_status" ||
         (!isExplicit && parsed.plugin === "appsec-cockpit" && !Array.isArray(parsed.findings));
-      const isVerifyFix = effectiveTool === "appsec_verify_fix" ||
-        (Boolean(parsed.rule_id || parsed.finding_id) && !isRem && !Array.isArray(parsed.findings) &&
-          (parsed.verified != null || parsed.verified_fixed != null || parsed.closed != null || parsed.closed_structurally != null || parsed.closure_status != null || parsed.verdict != null));
-      const isRedteam = effectiveTool === "appsec_redteam" ||
-        Array.isArray(parsed.probes) || parsed.probe_live != null || parsed.sandbox_executed != null;
-      const isDomainAudit = effectiveTool === "appsec_domain_audit" ||
+      const isVerifyFix = effectiveTool === "appsec_verify_fix" || (!isExplicit && (
+        Boolean(parsed.rule_id || parsed.finding_id) && !isRem && !Array.isArray(parsed.findings) &&
+          (parsed.verified != null || parsed.verified_fixed != null || parsed.closed != null || parsed.closed_structurally != null || parsed.closure_status != null || parsed.verdict != null)
+      ));
+      const isRedteam = effectiveTool === "appsec_redteam" || (!isExplicit && (
+        Array.isArray(parsed.probes) || parsed.probe_live != null || parsed.sandbox_executed != null
+      ));
+      const isDomainAudit = effectiveTool === "appsec_domain_audit" || (!isExplicit && (
         Array.isArray(parsed.checks) || parsed.domain_audit != null ||
-        Boolean(parsed.summary && (parsed.summary.by_domain || parsed.summary.ai_mcp_configs != null || parsed.summary.iac_cicd_files != null));
+        Boolean(parsed.summary && (parsed.summary.by_domain || parsed.summary.ai_mcp_configs != null || parsed.summary.iac_cicd_files != null))
+      ));
 
       if (isVerifyFix) {
         restorePostureStatus();
@@ -1527,12 +1546,21 @@
         state.tabData.portfolio = parsed;
         state.tabTimestamps.portfolio = now;
         clearStaleTargets(["portfolio"]);
+        const hasPortfolioFilterArgs = Boolean(
+          callInput.search || callInput.cve || callInput.package ||
+          (Array.isArray(callInput.deny_license) && callInput.deny_license.length)
+        );
         if (Array.isArray(callInput.projects) && callInput.projects.length) {
           state.portfolioTargets = callInput.projects.slice();
         }
         if (Array.isArray(parsed.projects)) {
           const seen = parsed.projects.map((p) => p && (p.path || p.project)).filter(Boolean);
-          if (seen.length) state.portfolioProjects = Array.from(new Set(seen));
+          if (seen.length) {
+            state.portfolioProjects = Array.from(new Set(seen));
+            if (!hasPortfolioFilterArgs && (!Array.isArray(state.portfolioTargets) || !state.portfolioTargets.length)) {
+              state.portfolioTargets = state.portfolioProjects.slice();
+            }
+          }
         }
         maybeSelectTab("portfolio", { skipRender: true });
         maybeHydrateScanFromCache();
@@ -1557,10 +1585,12 @@
       } else if (
         effectiveTool === "appsec_scan" ||
         effectiveTool === "appsec_gate" ||
-        Array.isArray(parsed.findings) ||
-        parsed.summary_only === true ||
-        (parsed.secret_audit && Array.isArray(parsed.secret_audit.receipts)) ||
-        Array.isArray(parsed.violations)
+        (!isExplicit && (
+          Array.isArray(parsed.findings) ||
+          parsed.summary_only === true ||
+          (parsed.secret_audit && Array.isArray(parsed.secret_audit.receipts)) ||
+          Array.isArray(parsed.violations)
+        ))
       ) {
         const isGatePayload = effectiveTool === "appsec_gate" || parsed.gate_passed != null || parsed.blocked != null || Array.isArray(parsed.violations) || parsed.decision != null;
         if (isGatePayload) {
@@ -1598,7 +1628,12 @@
           if (hasSeverityBreakdownKeys(existingScan.counts) && !existingScan.severity_counts) {
             existingScan.severity_counts = existingScan.counts;
           }
-          for (const k of ["gate_passed", "blocked", "decision", "exit_code", "violations", "policy", "attack_surface_summary", "security_diff", "standard_version", "dependencies_count"]) {
+          for (const k of [
+            "gate_passed", "blocked", "decision", "exit_code", "violations", "policy",
+            "attack_surface_summary", "security_diff", "standard_version", "dependencies_count",
+            "cached_at", "total_findings", "findings_count", "summary_only", "truncated",
+            "ui_page_available", "receipts_count", "findings_returned"
+          ]) {
             if (parsed[k] != null) existingScan[k] = parsed[k];
           }
           if (parsed.counts != null) {
@@ -1614,10 +1649,36 @@
           if (parsed.severity_counts && hasSeverityBreakdownKeys(parsed.severity_counts)) {
             existingScan.severity_counts = parsed.severity_counts;
           }
-          if (parsed.secret_audit && parsed.secret_audit.receipts_count != null && !existingScan.secret_audit) {
-            existingScan.secret_audit = parsed.secret_audit;
+          if (parsed.secret_audit && typeof parsed.secret_audit === "object") {
+            if (!existingScan.secret_audit || typeof existingScan.secret_audit !== "object") {
+              existingScan.secret_audit = parsed.secret_audit;
+            } else {
+              const sa = existingScan.secret_audit;
+              const psa = parsed.secret_audit;
+              if (psa.receipts_count != null) sa.receipts_count = psa.receipts_count;
+              if (psa.summary_only != null) sa.summary_only = psa.summary_only;
+              if (psa.truncated != null) sa.truncated = psa.truncated;
+              if (Array.isArray(psa.receipts) && psa.receipts.length) {
+                sa.receipts = psa.receipts;
+              } else if (psa.summary_only === true || (psa.receipts_count != null && Array.isArray(sa.receipts) && sa.receipts.length !== Number(psa.receipts_count))) {
+                sa.receipts = [];
+              }
+            }
           }
           if (!isGatePayload) {
+            if (parsed.summary_only === true) {
+              existingScan.findings = [];
+              state.findingsView.offset = 0;
+              state.findingsView.pageResult = null;
+              state.findingsView._inspectedRecord = null;
+              state.findingsView.checkedIds = new Set();
+              state.findingsView.checkedRecords = new Map();
+              state.findingsView.checkedSecretIds = new Set();
+              state.findingsView.checkedSecretRecords = new Map();
+              markMutationStale(["crosswalk"], "scan");
+            } else if (state.findingsView.pageResult) {
+              state.findingsView.pageResult = null;
+            }
             state.tabTimestamps.scan = now;
             clearStaleTargets(["scan", "findings", "overview"]);
           }
@@ -1668,7 +1729,7 @@
   }
 
   async function openFileInAuxPane(rel, data, triggerEl) {
-    const base = state.projectPath || (data && data.project) || "";
+    const base = (data && data.baseDir) || state.projectPath || (data && data.project) || (data && data.state_dir) || "";
     const copyVal = rel || "";
     if (!state.auxPaneSupported) {
       await copyTextWithFallback(copyVal, "File path", triggerEl);
@@ -1778,6 +1839,10 @@
   async function jumpToFinding(fid, fallbackSearch, opts) {
     const fv = state.findingsView;
     const o = opts || {};
+    const jumpSeq = (state._jumpFindingSeq = (state._jumpFindingSeq || 0) + 1);
+    const jumpEpoch = state.contextEpoch || 0;
+    const jumpProject = state.projectPath || "";
+    const isJumpStale = () => jumpSeq !== state._jumpFindingSeq || jumpEpoch !== (state.contextEpoch || 0) || (jumpProject && state.projectPath !== jumpProject);
     const requestedTriage = o.triage || "all";
     fv.kind = "findings";
     fv.pageResult = null;
@@ -1811,29 +1876,36 @@
         const targetOffset = Math.floor(localIdx / fv.limit) * fv.limit;
         if (isServerPaged && targetOffset > 0) {
           await fetchFindingsPage(targetOffset);
+          if (isJumpStale()) return;
         } else {
           fv.offset = targetOffset;
         }
       } else if (state.hostCapabilities.serverTools && (isServerPaged || state.projectPath)) {
         const probe = await pageFindingsKind("findings", { search: fid, offset: 0, limit: 50 });
-        const afterItems = probe && probe.cached && Array.isArray(probe.items) ? probe.items : [];
+        if (isJumpStale() || !probe) return;
+        const afterItems = probe.cached && Array.isArray(probe.items) ? probe.items : [];
         const matched = afterItems.find((it) => it && (it.id === fid || findingStableId(it) === fid)) || null;
         if (matched) {
           fv._inspectedRecord = matched;
           fv.selectedId = matched.id || findingStableId(matched) || fid;
           fv.search = "";
-          if (isServerPaged) await fetchFindingsPage(0);
+          if (isServerPaged) {
+            await fetchFindingsPage(0);
+            if (isJumpStale()) return;
+          }
         } else {
           fv.selectedId = null;
           fv.search = fallbackSearch || "";
           if (isServerPaged || fallbackSearch) {
             await fetchFindingsPage(0);
+            if (isJumpStale()) return;
           }
         }
       } else if (fallbackSearch) {
         fv.search = fallbackSearch;
         fv.selectedId = null;
       }
+      if (isJumpStale()) return;
       if (typeof renderFindings === "function") renderFindings();
       else markTabDirty("findings");
       applyBusyState(state.inFlightCount > 0);
@@ -1844,6 +1916,7 @@
 
     if (isServerPaged) {
       await fetchFindingsPage(0);
+      if (isJumpStale()) return;
     } else {
       if (typeof renderFindings === "function") renderFindings();
       else markTabDirty("findings");

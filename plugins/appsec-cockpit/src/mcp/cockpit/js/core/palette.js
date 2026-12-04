@@ -150,10 +150,11 @@
 
     if (canServerTools) {
       baseItems.push(
-        { category: "Tool", label: "Scan", subtitle: "Run appsec_scan on target repository", keywords: "tool scan sast sbom secret code graph", run: () => runWithProject("appsec_scan", "Scan") },
-        { category: "Tool", label: "Diff Scan", subtitle: "Configure base ref, baseline SARIF/JSON, or VEX differential scan", keywords: "tool diff scan baseline vex new_only git", run: () => openDiffScanBarFromTrigger() },
+        { category: "Tool", requiresIdle: true, label: "Scan", subtitle: "Run appsec_scan on target repository", keywords: "tool scan sast sbom secret code graph", run: () => runWithProject("appsec_scan", "Scan") },
+        { category: "Tool", requiresIdle: true, label: "Diff Scan", subtitle: "Configure base ref, baseline SARIF/JSON, or VEX differential scan", keywords: "tool diff scan baseline vex new_only git", run: () => openDiffScanBarFromTrigger() },
         {
           category: "Tool",
+          requiresIdle: true,
           label: "Gate",
           subtitle: "Run appsec_gate policy evaluation",
           keywords: "tool gate release policy kev epss sla",
@@ -162,11 +163,12 @@
             runWithProject("appsec_gate", "Gate", gpArgs);
           }
         },
-        { category: "Tool", label: "Domain Audit", subtitle: "Run appsec_domain_audit (AI/MCP & IaC/CI-CD)", keywords: "tool domain audit ai mcp iac cicd", run: () => runWithProject("appsec_domain_audit", "Domain Audit") },
-        { category: "Tool", label: "Red-Team", subtitle: "Run appsec_redteam adversarial MCP probes", keywords: "tool redteam red-team adversarial mcp probes", run: () => runWithProject("appsec_redteam", "Red-Team") },
-        { category: "Tool", label: "ASVS 5.0", subtitle: "Run appsec_crosswalk with OWASP ASVS 5.0", keywords: "tool asvs 5.0 asvs5 crosswalk compliance", run: () => runWithProject("appsec_crosswalk", "ASVS 5.0", { asvs_version: "asvs_v5" }) },
+        { category: "Tool", requiresIdle: true, label: "Domain Audit", subtitle: "Run appsec_domain_audit (AI/MCP & IaC/CI-CD)", keywords: "tool domain audit ai mcp iac cicd", run: () => runWithProject("appsec_domain_audit", "Domain Audit") },
+        { category: "Tool", requiresIdle: true, label: "Red-Team", subtitle: "Run appsec_redteam adversarial MCP probes", keywords: "tool redteam red-team adversarial mcp probes", run: () => runWithProject("appsec_redteam", "Red-Team") },
+        { category: "Tool", requiresIdle: true, label: "ASVS 5.0", subtitle: "Run appsec_crosswalk with OWASP ASVS 5.0", keywords: "tool asvs 5.0 asvs5 crosswalk compliance", run: () => runWithProject("appsec_crosswalk", "ASVS 5.0", { asvs_version: "asvs_v5" }) },
         {
           category: "Tool",
+          requiresIdle: true,
           label: "Verify Fix",
           subtitle: "Run appsec_verify_fix on selected finding or workspace",
           keywords: "tool verify fix closure regression",
@@ -195,6 +197,7 @@
         },
         {
           category: "Tool",
+          requiresIdle: true,
           label: "Sync Threat Intel",
           subtitle: "Sync CISA KEV, FIRST EPSS & OSV feeds",
           keywords: "tool sync threat intel kev epss osv feeds",
@@ -202,6 +205,7 @@
         },
         {
           category: "Tool",
+          requiresIdle: true,
           label: "CI Gate YAML",
           subtitle: "Open & preview GitHub Actions / GitLab CI Gate YAML",
           keywords: "tool ci gate yaml github gitlab workflow epss license max_open",
@@ -217,6 +221,7 @@
         },
         {
           category: "Tool",
+          requiresIdle: true,
           label: "Portfolio",
           subtitle: "Run appsec_portfolio multi-repo rollup",
           keywords: "tool portfolio multi-repo rollup sbom",
@@ -235,9 +240,10 @@
             invokeServerToolAndRender("appsec_portfolio", args, "Running appsec_portfolio...", { lane: "portfolio" });
           }
         },
-        { category: "Tool", label: "Export SARIF", subtitle: "Run appsec_sarif to export redacted SARIF 2.1.0", keywords: "tool sarif export", run: () => runWithProject("appsec_sarif", "Export SARIF") },
+        { category: "Tool", requiresIdle: true, label: "Export SARIF", subtitle: "Run appsec_sarif to export redacted SARIF 2.1.0", keywords: "tool sarif export", run: () => runWithProject("appsec_sarif", "Export SARIF") },
         {
           category: "Tool",
+          requiresIdle: true,
           label: "Ensure Engine",
           subtitle: "Verify or provision SHA-256 verified infra-engine binary",
           keywords: "tool ensure engine provision binary",
@@ -245,6 +251,7 @@
         },
         {
           category: "Tool",
+          requiresIdle: true,
           label: "Status",
           subtitle: "Run appsec_status environment check",
           keywords: "tool status engine cockpit",
@@ -262,6 +269,7 @@
     if (canServerTools || canMsg) {
       baseItems.push({
         category: "Tool",
+        requiresIdle: true,
         label: "Remediate Selected",
         subtitle: "Generate branchless sandbox remediation diff for selected finding",
         keywords: "tool remediate selected finding patch diff fix",
@@ -292,6 +300,10 @@
             state.crosswalkFilter.search = "";
             state.crosswalkFilter.status = "all";
             state.crosswalkFilter.framework = "all";
+            state.crosswalkFilter.pageOffset = 0;
+            state.crosswalkFilter.pageResult = null;
+            state.crosswalkFilter.deltaOnly = false;
+            state.crosswalkFilter.pageCacheMiss = false;
             if (typeof renderAll === "function") renderAll();
           } else if (state.activeTab === "audits") {
             state.auditFilter.search = "";
@@ -317,7 +329,7 @@
         keywords: "view toggle diff split unified layout",
         run: () => {
           state.remediationView.diffMode = state.remediationView.diffMode === "split" ? "unified" : "split";
-          if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs();
+          if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["diffMode"] });
           if (state.activeTab !== "remediation") selectTab("remediation", { skipRender: true });
           if (typeof renderAll === "function") renderAll();
           showToast("Diff layout: " + state.remediationView.diffMode, "info");
@@ -330,7 +342,7 @@
         keywords: "view toggle diff line wrap",
         run: () => {
           state.remediationView.wrapLines = state.remediationView.wrapLines === false;
-          if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs();
+          if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["wrapLines"] });
           if (state.activeTab !== "remediation") selectTab("remediation", { skipRender: true });
           const remEl = document.getElementById("tab-remediation");
           const splitGrid = remEl ? remEl.querySelector(".diff-split-grid") : null;
@@ -451,6 +463,39 @@
     return scored.slice(0, 40).map((x) => x.item);
   }
 
+  function syncCommandPaletteSelectionDom(scrollActive) {
+    const listEl = document.getElementById("cmd-palette-list");
+    const inp = document.getElementById("cmd-palette-input");
+    const cp = state.commandPalette;
+    const items = cp && Array.isArray(cp.items) ? cp.items : [];
+    if (!listEl || !items.length) {
+      if (inp) inp.removeAttribute("aria-activedescendant");
+      return;
+    }
+    if (cp.activeIdx < 0 || cp.activeIdx >= items.length) cp.activeIdx = 0;
+    const opts = listEl.querySelectorAll(".cmd-palette-item");
+    if (opts.length !== items.length) {
+      renderCommandPaletteList(scrollActive);
+      return;
+    }
+    let activeOpt = null;
+    for (let i = 0; i < opts.length; i++) {
+      const opt = opts[i];
+      const isAct = i === cp.activeIdx;
+      opt.classList.toggle("active", isAct);
+      opt.setAttribute("aria-selected", isAct ? "true" : "false");
+      opt.setAttribute("tabindex", "-1");
+      if (isAct) activeOpt = opt;
+    }
+    if (inp) {
+      if (activeOpt && activeOpt.id) inp.setAttribute("aria-activedescendant", activeOpt.id);
+      else inp.removeAttribute("aria-activedescendant");
+    }
+    if (scrollActive && activeOpt && typeof activeOpt.scrollIntoView === "function") {
+      activeOpt.scrollIntoView({ block: "nearest" });
+    }
+  }
+
   function renderCommandPaletteList(scrollActive) {
     const listEl = document.getElementById("cmd-palette-list");
     const inp = document.getElementById("cmd-palette-input");
@@ -465,25 +510,20 @@
       return;
     }
     if (cp.activeIdx < 0 || cp.activeIdx >= items.length) cp.activeIdx = 0;
+    const busyNow = state.inFlightCount > 0;
     listEl.innerHTML = items.map((item, idx) => {
       const isAct = idx === cp.activeIdx;
+      const isBusyDis = Boolean(item.requiresIdle && busyNow);
       const optId = "cmd-palette-opt-" + idx;
-      return "<button type='button' id='" + optId + "' class='cmd-palette-item" + (isAct ? " active" : "") + "' role='option' aria-selected='" + (isAct ? "true" : "false") + "' data-cmd-idx='" + idx + "'>" +
+      return "<button type='button' id='" + optId + "' class='cmd-palette-item" + (isAct ? " active" : "") + "' role='option' tabindex='-1' aria-selected='" + (isAct ? "true" : "false") + "'" + (isBusyDis ? " disabled aria-disabled='true'" : "") + " data-cmd-idx='" + idx + "'>" +
         "<div class='min-w-0'>" +
           "<div class='fw-600'>" + esc(item.label) + "</div>" +
-          (item.subtitle ? "<div class='text-xs muted'>" + esc(item.subtitle) + "</div>" : "") +
+          (item.subtitle ? "<div class='text-xs muted'>" + esc(item.subtitle) + (isBusyDis ? " (busy)" : "") + "</div>" : "") +
         "</div>" +
         "<span class='cmd-palette-item-meta'>" + esc(item.category) + "</span>" +
       "</button>";
     }).join("");
-    const activeOpt = document.getElementById("cmd-palette-opt-" + cp.activeIdx);
-    if (inp) {
-      if (activeOpt) inp.setAttribute("aria-activedescendant", activeOpt.id);
-      else inp.removeAttribute("aria-activedescendant");
-    }
-    if (scrollActive && activeOpt && typeof activeOpt.scrollIntoView === "function") {
-      activeOpt.scrollIntoView({ block: "nearest" });
-    }
+    syncCommandPaletteSelectionDom(scrollActive);
   }
 
   const scheduleCommandPaletteRender = debounce(() => {
@@ -505,7 +545,10 @@
     state.commandPalette.activeIdx = 0;
     backdrop.classList.remove("hidden");
     const inp = document.getElementById("cmd-palette-input");
-    if (inp) inp.value = "";
+    if (inp) {
+      inp.value = "";
+      inp.setAttribute("aria-expanded", "true");
+    }
     renderCommandPaletteList(false);
     if (inp && typeof inp.focus === "function") {
       try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
@@ -516,10 +559,15 @@
 
   function closeCommandPalette(restoreFocus) {
     const backdrop = document.getElementById("cmd-palette-backdrop");
+    const inp = document.getElementById("cmd-palette-input");
     if (scheduleCommandPaletteRender && typeof scheduleCommandPaletteRender.cancel === "function") {
       scheduleCommandPaletteRender.cancel();
     }
     state.commandPalette.open = false;
+    if (inp) {
+      inp.setAttribute("aria-expanded", "false");
+      inp.removeAttribute("aria-activedescendant");
+    }
     if (backdrop) backdrop.classList.add("hidden");
     const ret = state._modalReturnFocus;
     state._modalReturnFocus = null;
@@ -530,9 +578,19 @@
     const items = state.commandPalette && state.commandPalette.items;
     if (!Array.isArray(items) || idx < 0 || idx >= items.length) return;
     const chosen = items[idx];
+    if (chosen && chosen.requiresIdle && state.inFlightCount > 0) {
+      showToast("Wait for active request to finish", "info");
+      return;
+    }
+    const savedReturnFocus = state._modalReturnFocus;
     closeCommandPalette(false);
     if (chosen && typeof chosen.run === "function") {
-      chosen.run();
+      state._pendingChainReturnFocus = savedReturnFocus;
+      try {
+        chosen.run();
+      } finally {
+        state._pendingChainReturnFocus = null;
+      }
     }
   }
 

@@ -86,6 +86,8 @@
     isToolRunning: false,
     _hostToolRunning: false,
     _hostToolRequestId: null,
+    _hostToolRuns: new Map(),
+    _hostToolSeq: 0,
     _activeToolRuns: new Set(),
     _toolRunSeq: 0,
     toolRunningTimer: null,
@@ -97,6 +99,11 @@
     contextEpoch: 0,
     _hydrateSeq: 0,
     _prefsSeq: 0,
+    _prefsSaveEpoch: 0,
+    _prefsDirty: { presets: false, gatePolicy: false, drawerWidth: false, diffMode: false, wrapLines: false },
+    _displayModeSeq: 0,
+    _hostContextSeq: 0,
+    _jumpFindingSeq: 0,
     _historySeq: 0,
     _uiStateToolSupported: true,
     _uiHistoryToolSupported: true,
@@ -255,6 +262,7 @@
     shortcutsOpen: false,
     copyFallbackOpen: false,
     _modalReturnFocus: null,
+    _pendingChainReturnFocus: null,
     portfolioProjects: [],
     portfolioTargets: [],
     projectPath: "",
@@ -302,38 +310,57 @@
     if (typeof requestNotifySize === "function") requestNotifySize();
   }
 
-  function applyDrawerWidthPref(rawWidth) {
+  function markPrefDirty(field) {
+    if (!state._prefsDirty || typeof state._prefsDirty !== "object") {
+      state._prefsDirty = { presets: false, gatePolicy: false, drawerWidth: false, diffMode: false, wrapLines: false };
+    }
+    if (field && Object.prototype.hasOwnProperty.call(state._prefsDirty, field)) {
+      state._prefsDirty[field] = true;
+    }
+  }
+
+  function resetPrefsDirty() {
+    state._prefsDirty = { presets: false, gatePolicy: false, drawerWidth: false, diffMode: false, wrapLines: false };
+  }
+
+  function applyDrawerWidthPref(rawWidth, markDirty) {
     const num = Number(rawWidth);
     if (!Number.isFinite(num)) return;
     const clamped = Math.max(340, Math.min(640, Math.round(num)));
     if (!state.uiPrefs || typeof state.uiPrefs !== "object") state.uiPrefs = {};
     state.uiPrefs.drawerWidth = clamped;
+    if (markDirty !== false) markPrefDirty("drawerWidth");
     if (document.documentElement && document.documentElement.style) {
       document.documentElement.style.setProperty("--drawer-w", clamped + "px");
     }
   }
 
-  function applyUiPrefsPayload(payload) {
+  function applyUiPrefsPayload(payload, targetProject) {
     if (!payload || typeof payload !== "object") return false;
     const src = (payload.state && typeof payload.state === "object")
       ? payload.state
       : ((payload.prefs && typeof payload.prefs === "object") ? payload.prefs : payload);
+    const dirty = state._prefsDirty || {};
+    const proj = targetProject !== undefined ? targetProject : (src.project || state.projectPath || "");
     let changed = false;
 
     const loadedPresets = Array.isArray(src.savedPresets) ? src.savedPresets : (Array.isArray(src.saved_presets) ? src.saved_presets : null);
-    if (loadedPresets) {
+    if (loadedPresets && !dirty.presets) {
       const custom = loadedPresets
-        .filter((p) => p && typeof p === "object" && !p.builtin && p.id && p.name)
+        .filter((p) => p && typeof p === "object" && !p.builtin && p.id && p.name && (!p.projectScoped || !p.project || !proj || p.project === proj))
         .slice(0, LRU_MAX_ENTRIES)
         .map(clonePreset);
-      state.savedPresets = DEFAULT_SAVED_PRESETS.map(clonePreset).concat(custom);
+      const localUnscoped = Array.isArray(state.savedPresets)
+        ? state.savedPresets.filter((p) => p && !p.builtin && p.projectScoped === false && !custom.some((c) => c.id === p.id)).map(clonePreset)
+        : [];
+      state.savedPresets = DEFAULT_SAVED_PRESETS.map(clonePreset).concat(custom).concat(localUnscoped).slice(0, DEFAULT_SAVED_PRESETS.length + LRU_MAX_ENTRIES);
       changed = true;
     }
 
     const gp = (src.gatePolicy && typeof src.gatePolicy === "object")
       ? src.gatePolicy
       : ((src.gate_policy && typeof src.gate_policy === "object") ? src.gate_policy : null);
-    if (gp && !state.tabData.gate) {
+    if (gp && !state.tabData.gate && !state._gatePolicyUserModified && !dirty.gatePolicy) {
       const next = createDefaultGatePolicy();
       if (typeof gp.fail_on === "string" && gp.fail_on.trim()) next.fail_on = gp.fail_on.trim();
       if (typeof gp.fail_on_kev === "boolean") next.fail_on_kev = gp.fail_on_kev;
@@ -358,15 +385,15 @@
       ? src.uiPrefs
       : ((src.ui_prefs && typeof src.ui_prefs === "object") ? src.ui_prefs : null);
     if (prefs) {
-      if (prefs.drawerWidth != null) {
-        applyDrawerWidthPref(prefs.drawerWidth);
+      if (prefs.drawerWidth != null && !dirty.drawerWidth) {
+        applyDrawerWidthPref(prefs.drawerWidth, false);
         changed = true;
       }
-      if (prefs.diffMode === "split" || prefs.diffMode === "unified") {
+      if ((prefs.diffMode === "split" || prefs.diffMode === "unified") && !dirty.diffMode) {
         state.remediationView.diffMode = prefs.diffMode;
         changed = true;
       }
-      if (typeof prefs.wrapLines === "boolean") {
+      if (typeof prefs.wrapLines === "boolean" && !dirty.wrapLines) {
         state.remediationView.wrapLines = prefs.wrapLines;
         changed = true;
       }
@@ -401,7 +428,7 @@
         return null;
       }
       const parsed = parsePayload(res);
-      if (parsed && applyUiPrefsPayload(parsed)) {
+      if (parsed && applyUiPrefsPayload(parsed, proj)) {
         markTabDirty("overview");
         markTabDirty("findings");
         if (state.activeTab === "overview" || state.activeTab === "findings") {
@@ -417,20 +444,26 @@
   }
 
   let saveUiPrefsTimer = null;
+  let saveUiPrefsInFlight = Promise.resolve();
 
-  async function saveUiPrefsNow(opts) {
-    if (!state._uiStateToolSupported || !state.hostCapabilities || !state.hostCapabilities.serverTools) return false;
-    if (typeof callServerTool !== "function") return false;
-    const o = opts || {};
-    const proj = o.project || state.projectPath || "";
-    const sd = o.state_dir || state.stateDir || "";
-    if (!proj && !sd) return false;
+  function cancelPendingSaveUiPrefs() {
+    if (saveUiPrefsTimer) {
+      clearTimeout(saveUiPrefsTimer);
+      saveUiPrefsTimer = null;
+    }
+    state._prefsSaveEpoch = (state._prefsSaveEpoch || 0) + 1;
+  }
+
+  function snapshotUiPrefsArgs(proj, sd) {
     const customPresets = Array.isArray(state.savedPresets)
-      ? state.savedPresets.filter((p) => p && !p.builtin).slice(0, LRU_MAX_ENTRIES)
+      ? state.savedPresets
+          .filter((p) => p && !p.builtin && (!p.projectScoped || !p.project || !proj || p.project === proj))
+          .slice(0, LRU_MAX_ENTRIES)
+          .map(clonePreset)
       : [];
     const args = {
       savedPresets: customPresets,
-      gatePolicy: state.gatePolicy || createDefaultGatePolicy(),
+      gatePolicy: Object.assign({}, state.gatePolicy || createDefaultGatePolicy()),
       uiPrefs: {
         drawerWidth: (state.uiPrefs && state.uiPrefs.drawerWidth) || 400,
         diffMode: (state.remediationView && state.remediationView.diffMode) || "unified",
@@ -439,38 +472,72 @@
     };
     if (proj) args.project = proj;
     if (sd) args.state_dir = sd;
-    try {
-      const res = await callServerTool("appsec_ui_state_set", args, { silent: true });
-      if (res && res.isError) {
-        if (isUnknownToolResponse(res, null)) state._uiStateToolSupported = false;
+    return args;
+  }
+
+  function saveUiPrefsNow(opts) {
+    if (!state._uiStateToolSupported || !state.hostCapabilities || !state.hostCapabilities.serverTools) return Promise.resolve(false);
+    if (typeof callServerTool !== "function") return Promise.resolve(false);
+    const o = opts || {};
+    const proj = o.project !== undefined ? o.project : (state.projectPath || "");
+    const sd = o.state_dir !== undefined ? o.state_dir : (state.stateDir || "");
+    if (!proj && !sd) return Promise.resolve(false);
+    const saveEpoch = o.epoch != null ? o.epoch : (state._prefsSaveEpoch || 0);
+    const args = o.args || snapshotUiPrefsArgs(proj, sd);
+    const run = saveUiPrefsInFlight.catch(() => false).then(async () => {
+      if (saveEpoch !== (state._prefsSaveEpoch || 0)) return false;
+      if (!state._uiStateToolSupported || !state.hostCapabilities || !state.hostCapabilities.serverTools) return false;
+      try {
+        const res = await callServerTool("appsec_ui_state_set", args, { silent: true });
+        if (res && res.isError) {
+          if (isUnknownToolResponse(res, null)) state._uiStateToolSupported = false;
+          return false;
+        }
+        return true;
+      } catch (err) {
+        if (isUnknownToolResponse(null, err)) state._uiStateToolSupported = false;
         return false;
       }
-      return true;
-    } catch (err) {
-      if (isUnknownToolResponse(null, err)) state._uiStateToolSupported = false;
-      return false;
-    }
+    });
+    saveUiPrefsInFlight = run;
+    return run;
   }
 
   function saveUiPrefs(opts) {
     if (!state._uiStateToolSupported || !state.hostCapabilities || !state.hostCapabilities.serverTools) return;
-    if (opts && opts.immediate) {
+    const o = Object.assign({
+      project: state.projectPath || "",
+      state_dir: state.stateDir || "",
+      epoch: state._prefsSaveEpoch || 0
+    }, opts || {});
+    if (o.fields && Array.isArray(o.fields)) {
+      for (const f of o.fields) markPrefDirty(f);
+    }
+    if (o.immediate) {
       if (saveUiPrefsTimer) {
         clearTimeout(saveUiPrefsTimer);
         saveUiPrefsTimer = null;
       }
-      saveUiPrefsNow(opts);
+      saveUiPrefsNow(o);
       return;
     }
     if (saveUiPrefsTimer) clearTimeout(saveUiPrefsTimer);
     saveUiPrefsTimer = setTimeout(() => {
       saveUiPrefsTimer = null;
-      saveUiPrefsNow(opts);
+      saveUiPrefsNow(o);
     }, 250);
   }
 
   function populateHistoryDatalists() {
     const arts = state.historyArtifacts || {};
+    const safeOptEsc = (s) => (typeof esc === "function"
+      ? esc(s)
+      : String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;"));
     const fillList = (id, values) => {
       const dl = document.getElementById(id);
       if (!dl) return;
@@ -484,8 +551,8 @@
         if (!val || seen.has(val)) continue;
         seen.add(val);
         const label = (raw && typeof raw === "object" && raw.label) ? String(raw.label).trim() : "";
-        opts.push("<option value='" + (typeof esc === "function" ? esc(val) : val.replace(/'/g, "&#39;")) + "'" +
-          (label ? " label='" + (typeof esc === "function" ? esc(label) : label.replace(/'/g, "&#39;")) + "'" : "") + "></option>");
+        opts.push("<option value='" + safeOptEsc(val) + "'" +
+          (label ? " label='" + safeOptEsc(label) + "'" : "") + "></option>");
       }
       dl.innerHTML = opts.join("");
     };

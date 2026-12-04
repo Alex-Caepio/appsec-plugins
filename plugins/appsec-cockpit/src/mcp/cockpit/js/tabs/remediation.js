@@ -96,15 +96,20 @@
       }
     } else if (decoded && !decoded.ok) {
       detailLines.push("payload error: " + decoded.error);
+    } else if (!decoded) {
+      detailLines.push("payload error: missing or non-string payload");
     }
 
     if (badge.isFailed) {
       return { cls: "danger", summary: "DSSE verification failed (" + badge.label + ").", detailLines };
     }
-    if (!validSigs.length || !pType || (decoded && !decoded.ok)) {
+    if (!validSigs.length || !pType || !decoded || !decoded.ok) {
+      const reason = !validSigs.length
+        ? "missing signatures"
+        : (!pType ? "missing payloadType" : (!decoded ? "missing payload" : "invalid payload"));
       return {
         cls: "danger",
-        summary: "DSSE envelope structure incomplete or unsigned (" + (!validSigs.length ? "missing signatures" : (!pType ? "missing payloadType" : "invalid payload")) + ").",
+        summary: "DSSE envelope structure incomplete or unsigned (" + reason + ").",
         detailLines
       };
     }
@@ -354,6 +359,7 @@
 
       if (target.closest("#diff-mode-unified-btn")) {
         state.remediationView.diffMode = "unified";
+        if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["diffMode"] });
         if (!renderDiffSlotInPlace(el, ctx)) {
           renderRemediation();
           applyBusyState(state.inFlightCount > 0);
@@ -364,6 +370,7 @@
 
       if (target.closest("#diff-mode-split-btn")) {
         state.remediationView.diffMode = "split";
+        if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["diffMode"] });
         if (!renderDiffSlotInPlace(el, ctx)) {
           renderRemediation();
           applyBusyState(state.inFlightCount > 0);
@@ -376,6 +383,7 @@
       if (wrapBtn) {
         const nextWrap = state.remediationView.wrapLines === false;
         state.remediationView.wrapLines = nextWrap;
+        if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["wrapLines"] });
         const viewportWide = typeof window === "undefined" || (window.innerWidth || 1200) >= 960;
         const effectiveSplit = (state.remediationView.diffMode || "unified") === "split" && viewportWide;
         if (effectiveSplit && typeof ctx.diff === "string") {
@@ -635,8 +643,8 @@
         (typeof diff === "string" ? "<button type='button' id='rem-dl-diff-btn' data-focus-key='rem-dl-diff'>Download .diff</button>" : "") +
         actionsMenuHtml +
       "</div>" +
-      (remNavItems ? "<nav class='rem-mini-nav' aria-label='Remediation sections'>" + remNavItems + "</nav>" : "") +
-    "</div>";
+    "</div>" +
+    (remNavItems ? "<nav class='rem-mini-nav' aria-label='Remediation sections'>" + remNavItems + "</nav>" : "");
 
     if (typeof diff === "string") {
       html += "<div id='rem-diff-section'><div id='rem-diff-slot'>" +
@@ -738,7 +746,7 @@
       let matchedNode = null;
       const fm = snap.focusMeta;
       if (fm.by === "id") matchedNode = document.getElementById(fm.val);
-      else if (fm.by === "fkey") matchedNode = el.querySelector("[data-focus-key='" + CSS.escape(fm.val) + "']");
+      else if (fm.by === "fkey") matchedNode = el.querySelector("[data-focus-key='" + cssEsc(fm.val) + "']");
       const closedDetails = matchedNode && matchedNode.closest ? matchedNode.closest("details:not([open])") : null;
       if (closedDetails) {
         const sum = closedDetails.querySelector(":scope > summary");

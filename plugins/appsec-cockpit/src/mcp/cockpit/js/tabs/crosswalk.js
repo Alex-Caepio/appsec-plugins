@@ -382,13 +382,40 @@
     return candidate;
   }
 
+  function deriveCrosswalkDeclaredTotal(data, totCtrls) {
+    if (!data || typeof data !== "object") return 0;
+    if (totCtrls != null && Number.isFinite(Number(totCtrls))) return Number(totCtrls);
+    if (data.total_controls != null && Number.isFinite(Number(data.total_controls))) return Number(data.total_controls);
+    if (data.summary && typeof data.summary === "object" && !Array.isArray(data.summary)) {
+      if (data.summary.total_controls != null && Number.isFinite(Number(data.summary.total_controls))) {
+        return Number(data.summary.total_controls);
+      }
+      const sSum = Number(data.summary.satisfied || 0) + Number(data.summary.partial || 0) +
+        Number(data.summary.gap || 0) + Number(data.summary.not_tested || 0);
+      if (sSum > 0) return sSum;
+    }
+    const fwSrc = data.frameworks || (data.summary && typeof data.summary === "object" ? data.summary : null) ||
+      (data.crosswalk && !Array.isArray(data.crosswalk) ? data.crosswalk : null);
+    if (fwSrc && typeof fwSrc === "object") {
+      const vals = Array.isArray(fwSrc) ? fwSrc : Object.values(fwSrc);
+      let sum = 0;
+      for (const info of vals) {
+        if (!info || typeof info !== "object") continue;
+        sum += Number(info.total_controls != null ? info.total_controls : (info.total || 0));
+      }
+      if (sum > 0) return sum;
+    }
+    return 0;
+  }
+
   function isCrosswalkDataTruncated(data, controls, totCtrls) {
     if (!data || typeof data !== "object") return false;
-    const declared = Number(data.total_controls != null ? data.total_controls : totCtrls) || 0;
+    const ctrls = Array.isArray(controls) ? controls : [];
+    const declared = deriveCrosswalkDeclaredTotal(data, totCtrls);
     return Boolean(
       data.truncated ||
       data.summary_only ||
-      (declared > controls.length && (controls.length > 0 || declared > 0)) ||
+      (declared > ctrls.length && (ctrls.length > 0 || declared > 0)) ||
       (data.returned_controls != null && declared > Number(data.returned_controls))
     );
   }
@@ -566,6 +593,7 @@
     cf.deltaOnly = false;
     cf.pageOffset = 0;
     cf.pageResult = null;
+    cf.pageCacheMiss = false;
     if (!state.tabData.crosswalk && state.hostCapabilities && state.hostCapabilities.serverTools) {
       const proj = resolveActiveCrosswalkProject();
       if (proj) {
@@ -577,6 +605,10 @@
     renderCrosswalk();
     applyBusyState(true);
     requestNotifySize();
+    const cwData = state.tabData.crosswalk;
+    if (cwData && isCrosswalkDataTruncated(cwData, getCrosswalkControls(cwData)) && state.hostCapabilities && state.hostCapabilities.serverTools) {
+      await fetchCrosswalkPage(0);
+    }
   }
 
   function matchesCrosswalkSearch(c, needle) {
@@ -1271,6 +1303,35 @@
     applyBusyState(true);
   }
 
+  async function exitCrosswalkMarkdownView() {
+    const cf = state.crosswalkFilter;
+    const data = state.tabData.crosswalk;
+    cf.viewMode = "table";
+    if (data && data.markdown) {
+      const pk = state.projectPath || data.project || "_default";
+      const cachedVers = (state.crosswalkVersions && state.crosswalkVersions[pk]) || {};
+      const activeAsvs = getActiveCrosswalkVersion(data);
+      const lastJson = state._lastJsonCrosswalk && !state._lastJsonCrosswalk.markdown ? state._lastJsonCrosswalk : null;
+      const fallbackJson = (lastJson && getActiveCrosswalkVersion(lastJson) === activeAsvs ? lastJson : null) ||
+        cachedVers[activeAsvs] || lastJson || cachedVers.asvs_v5 || cachedVers.asvs_v4 || null;
+      if (fallbackJson && !fallbackJson.markdown) {
+        state.tabData.crosswalk = fallbackJson;
+      } else if (state.hostCapabilities && state.hostCapabilities.serverTools && state.projectPath) {
+        cf.pageResult = null;
+        cf.pageOffset = 0;
+        cf.pageCacheMiss = false;
+        await runProjectTool("appsec_crosswalk", state.projectPath, data.state_dir || "", { asvs_version: activeAsvs || "asvs_v5" });
+        return;
+      } else {
+        delete data.markdown;
+      }
+    }
+    if (typeof updateTabCounts === "function") updateTabCounts();
+    renderCrosswalk();
+    applyBusyState(true);
+    requestNotifySize();
+  }
+
   function renderCrosswalk() {
     const el = document.getElementById("tab-crosswalk");
     if (!el) return;
@@ -1320,27 +1381,8 @@
         renderSafeMarkdown(mdContent);
       const backBtn = document.getElementById("cw-back-table-btn");
       if (backBtn) {
-        backBtn.addEventListener("click", async () => {
-          cf.viewMode = "table";
-          if (data.markdown) {
-            const activeAsvs = getActiveCrosswalkVersion(data);
-            const lastJson = state._lastJsonCrosswalk && !state._lastJsonCrosswalk.markdown ? state._lastJsonCrosswalk : null;
-            const fallbackJson = (lastJson && getActiveCrosswalkVersion(lastJson) === activeAsvs ? lastJson : null) ||
-              cachedVers[activeAsvs] || lastJson || cachedVers.asvs_v5 || cachedVers.asvs_v4 || null;
-            if (fallbackJson && !fallbackJson.markdown) {
-              state.tabData.crosswalk = fallbackJson;
-            } else if (state.hostCapabilities.serverTools && state.projectPath) {
-              cf.pageResult = null;
-              cf.pageOffset = 0;
-              cf.pageCacheMiss = false;
-              await runProjectTool("appsec_crosswalk", state.projectPath, data.state_dir || "", { asvs_version: activeAsvs || "asvs_v5" });
-              return;
-            }
-          }
-          if (typeof updateTabCounts === "function") updateTabCounts();
-          renderCrosswalk();
-          applyBusyState(true);
-          requestNotifySize();
+        backBtn.addEventListener("click", () => {
+          exitCrosswalkMarkdownView();
         });
       }
       const copyMdBtn = document.getElementById("cw-copy-md-btn");
@@ -1427,9 +1469,18 @@
           exportMenuHtml +
         "</div>";
 
-    const rawSummaryObj = (data.summary && typeof data.summary === "object" && data.summary.total_controls != null) ? data.summary : null;
+    const sumObj = (data.summary && typeof data.summary === "object" && !Array.isArray(data.summary)) ? data.summary : null;
+    const isSummaryMetricsObj = Boolean(sumObj && (
+      sumObj.total_controls != null ||
+      sumObj.readiness_pct != null ||
+      sumObj.satisfied != null ||
+      sumObj.partial != null ||
+      sumObj.gap != null ||
+      sumObj.not_tested != null
+    ));
+    const rawSummaryObj = isSummaryMetricsObj ? sumObj : null;
     const fwRaw = data.frameworks ||
-      (!rawSummaryObj && data.summary ? data.summary : null) ||
+      (!isSummaryMetricsObj && sumObj ? sumObj : null) ||
       (data.crosswalk && !Array.isArray(data.crosswalk) ? data.crosswalk : null);
 
     const fwEntries = Array.isArray(fwRaw)
@@ -1449,7 +1500,9 @@
     let totPart = rawSummaryObj && rawSummaryObj.partial != null ? Number(rawSummaryObj.partial) : 0;
     let totGap = rawSummaryObj && rawSummaryObj.gap != null ? Number(rawSummaryObj.gap) : 0;
     let totNt = rawSummaryObj && rawSummaryObj.not_tested != null ? Number(rawSummaryObj.not_tested) : 0;
-    let totCtrls = rawSummaryObj && rawSummaryObj.total_controls != null ? Number(rawSummaryObj.total_controls) : 0;
+    let totCtrls = rawSummaryObj && rawSummaryObj.total_controls != null
+      ? Number(rawSummaryObj.total_controls)
+      : (rawSummaryObj ? (totSat + totPart + totGap + totNt) : 0);
 
     if (!rawSummaryObj && fwEntries.length) {
       let pctSum = 0;

@@ -80,6 +80,10 @@
     cf.status = "all";
     cf.viewMode = "table";
     cf.showAll = false;
+    cf.deltaOnly = false;
+    cf.pageOffset = 0;
+    cf.pageResult = null;
+    cf.pageCacheMiss = false;
     const cwData = state.tabData.crosswalk;
     const proj = state.projectPath || (state.tabData.scan && state.tabData.scan.project) || "";
     if ((!cwData || cwData.markdown) && state.hostCapabilities && state.hostCapabilities.serverTools && proj) {
@@ -92,6 +96,15 @@
     else markTabDirty("crosswalk");
     applyBusyState(state.inFlightCount > 0);
     requestNotifySize();
+    const isCwTrunc = Boolean(
+      cwData &&
+      typeof isCrosswalkDataTruncated === "function" &&
+      typeof getCrosswalkControls === "function" &&
+      isCrosswalkDataTruncated(cwData, getCrosswalkControls(cwData))
+    );
+    if (isCwTrunc && state.hostCapabilities && state.hostCapabilities.serverTools && typeof fetchCrosswalkPage === "function") {
+      fetchCrosswalkPage(0);
+    }
   }
 
   function ensureFindingsSortState(isSecretMode) {
@@ -766,7 +779,7 @@
     const data = state.tabData.scan;
     syncFindingsToolbarControls();
 
-    if (state.hostCapabilities.serverTools && (data && (data.truncated || data.ui_page_available || fv.pageResult))) {
+    if (state.hostCapabilities.serverTools && (fv.pageResult || (data && (data.truncated || data.ui_page_available || data.summary_only)))) {
       fetchFindingsPage(0);
     } else {
       fv.offset = 0;
@@ -1838,9 +1851,17 @@
         const sortObj = ensureFindingsSortState(isSecMode);
         toggleSortState(sortObj, sortKey, defaultDir);
         fv._pendingSortFocusKey = sortKey;
+        const data = state.tabData.scan;
         const pageKind = isSecMode ? "secret_receipts" : "findings";
         const usePageResult = fv.pageResult && fv.pageResult.cached && (fv.pageResult.kind || "findings") === pageKind;
-        if (usePageResult && state.hostCapabilities && state.hostCapabilities.serverTools && state._pageSupportsSort !== false && (fv.pageResult.has_more || (fv.pageResult.offset || 0) > 0)) {
+        const rawReceipts = (data && data.secret_audit && Array.isArray(data.secret_audit.receipts)) ? data.secret_audit.receipts : [];
+        const rawReceiptsTotal = (data && data.secret_audit && data.secret_audit.receipts_count != null)
+          ? Number(data.secret_audit.receipts_count)
+          : (data && data.receipts_count != null ? Number(data.receipts_count) : rawReceipts.length);
+        const needsServerSort = usePageResult
+          ? Boolean(fv.pageResult.has_more || (fv.pageResult.offset || 0) > 0)
+          : Boolean(data && (isSecMode ? (data.summary_only || data.ui_page_available || rawReceipts.length < rawReceiptsTotal) : (data.truncated || data.ui_page_available || data.summary_only)));
+        if (needsServerSort && state.hostCapabilities && state.hostCapabilities.serverTools && state._pageSupportsSort !== false) {
           fetchFindingsPage(0);
           return;
         }
@@ -2496,11 +2517,16 @@
       const filteredPageItems = activeKind === "findings"
         ? pageItems.filter((f) => f && findingMatchesTriageFilters(f, fv))
         : pageItems;
+      const serverSortMeta = (fv.pageResult.filters && typeof fv.pageResult.filters === "object")
+        ? fv.pageResult.filters
+        : fv.pageResult;
+      const serverSortKey = serverSortMeta.sort || fv.pageResult.sort || "";
+      const serverSortDir = serverSortMeta.sort_dir || fv.pageResult.sort_dir || "";
       const serverAlreadySorted = Boolean(
-        fv.pageResult.sorted === true &&
         activeSortObj.key &&
-        fv.pageResult.sort === activeSortObj.key &&
-        (fv.pageResult.sort_dir || "") === (activeSortObj.dir || "")
+        serverSortKey === activeSortObj.key &&
+        (!serverSortDir || serverSortDir === (activeSortObj.dir || "")) &&
+        fv.pageResult.sorted !== false
       );
       items = (activeSortObj.key && !serverAlreadySorted)
         ? sortItemsWithComparator(filteredPageItems, activeSortObj, isSecMode ? SECRET_SORT_COMPARATORS : FINDING_SORT_COMPARATORS)
@@ -2575,7 +2601,7 @@
       );
     const pagerHtml =
       "<div class='pager'>" +
-        "<span class='muted'>Showing " + (items.length ? (startIdx + 1) : 0) + "\u2013" + shownEnd + " of " + filteredCount + " matching (" + totalCount + " total)</span>" +
+        "<span class='muted'>Showing " + esc(items.length ? (startIdx + 1) : 0) + "\u2013" + esc(shownEnd) + " of " + esc(filteredCount) + " matching (" + esc(totalCount) + " total)</span>" +
         "<div class='actions-row'>" +
           pageSizeHtml +
           (showPagerBtns

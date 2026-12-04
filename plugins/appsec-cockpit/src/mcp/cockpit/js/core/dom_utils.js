@@ -25,7 +25,7 @@
     const s = String(val == null ? "" : val);
     return (typeof CSS !== "undefined" && typeof CSS.escape === "function")
       ? CSS.escape(s)
-      : s.replace(/['"\\]/g, "\\$&");
+      : s.replace(/[\0\r\n\f]/g, (ch) => "\\" + ch.charCodeAt(0).toString(16) + " ").replace(/['"\\]/g, "\\$&");
   }
 
   function basenamePath(p) {
@@ -245,6 +245,9 @@
   }
 
   function preserveModalReturnFocus(triggerEl) {
+    if (isElementVisibleForFocus(state._pendingChainReturnFocus)) {
+      return state._pendingChainReturnFocus;
+    }
     const anyOpen = Boolean(
       (state.commandPalette && state.commandPalette.open) ||
       state.shortcutsOpen ||
@@ -487,6 +490,15 @@
       else if (active.getAttribute("data-cw-key")) focusMeta = { by: "cw", val: active.getAttribute("data-cw-key"), tag: active.tagName };
       else if (active.getAttribute("data-au-key")) focusMeta = { by: "au", val: active.getAttribute("data-au-key"), tag: active.tagName };
       else if (active.getAttribute("data-proj")) focusMeta = { by: "proj", val: active.getAttribute("data-proj"), tag: active.tagName };
+      else if (active.getAttribute("data-sort-key")) {
+        const tbl = active.closest ? active.closest("table[data-sort-group]") : null;
+        focusMeta = {
+          by: "sort",
+          val: active.getAttribute("data-sort-key"),
+          scope: active.getAttribute("data-au-sort") || (tbl ? (tbl.getAttribute("data-sort-group") || "") : ""),
+          tag: active.tagName
+        };
+      }
     }
     return {
       scrollY: window.scrollY || 0,
@@ -544,6 +556,12 @@
       } else if (fm.by === "proj") {
         if (tagLow && tagLow !== "tr") target = container.querySelector(tagLow + "[data-proj='" + ev + "']");
         if (!target) target = container.querySelector("tr[data-proj='" + ev + "']") || container.querySelector("[data-proj='" + ev + "']");
+      } else if (fm.by === "sort") {
+        const prefix = fm.scope ? ("table[data-sort-group='" + cssEsc(fm.scope) + "'] ") : "";
+        target = container.querySelector(prefix + "button.th-sort-btn[data-sort-key='" + ev + "']") ||
+          container.querySelector(prefix + "[data-sort-key='" + ev + "']") ||
+          container.querySelector("button.th-sort-btn[data-sort-key='" + ev + "']") ||
+          container.querySelector("[data-sort-key='" + ev + "']");
       }
       const focusable = resolveFocusableTarget(target);
       if (focusable && typeof focusable.focus === "function") {
@@ -829,7 +847,7 @@
           return null;
         }
       }
-      if (!srv || !shr || srv === "." || srv === ".." || shr === "." || shr === "..") return null;
+      if (!srv || !shr || /[\\/\0]/.test(srv) || /[\\/\0]/.test(shr) || srv === "." || srv === ".." || shr === "." || shr === "..") return null;
       uncRoot = "//" + srv + "/" + shr;
       isAbs = true;
       rest = uncParts.slice(2).join("/");
@@ -853,6 +871,7 @@
         } catch (_) {
           return null;
         }
+        if (/[\\/\0]/.test(part)) return null;
       }
       if (!part || part === ".") continue;
       if (part === "..") {
@@ -869,7 +888,7 @@
     const raw = String(relOrAbs || "").trim();
     const baseRaw = String(baseDir || "").trim();
     if (!raw || !baseRaw || /[\0\r\n]/.test(raw) || /[\0\r\n]/.test(baseRaw)) return null;
-    if (/(^|[\\/])\.\.([\\/]|$)/.test(raw) || /%2e/i.test(raw)) return null;
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(raw) || /%2e/i.test(raw) || /%2f/i.test(raw) || /%5c/i.test(raw) || /%00/i.test(raw)) return null;
 
     const baseParsed = normalizeSegments(baseRaw);
     if (!baseParsed || !baseParsed.isAbs) return null;
@@ -963,18 +982,22 @@
       if (!trimmed) { i++; continue; }
 
       if (trimmed.startsWith("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) {
-        const splitRow = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => formatInlineMd(esc(c.trim())));
-        const headers = splitRow(line);
+        const splitRawCells = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const rawHeaders = splitRawCells(line);
+        const headers = rawHeaders.map((c) => formatInlineMd(esc(c)));
         i += 2;
         const rows = [];
         while (i < lines.length && lines[i].trim().startsWith("|")) {
-          rows.push(splitRow(lines[i]));
+          rows.push(splitRawCells(lines[i]).map((c) => formatInlineMd(esc(c))));
           i++;
         }
         out.push("<div class='table-wrap my-8'><table><thead><tr>" +
           headers.map((h) => "<th scope='col'>" + h + "</th>").join("") +
           "</tr></thead><tbody>" +
-          rows.map((r) => "<tr>" + r.map((c) => "<td>" + c + "</td>").join("") + "</tr>").join("") +
+          rows.map((r) => "<tr>" + r.map((c, colIdx) => {
+            const lbl = rawHeaders[colIdx] || ("Col " + (colIdx + 1));
+            return "<td data-label='" + esc(lbl) + "'>" + c + "</td>";
+          }).join("") + "</tr>").join("") +
           "</tbody></table></div>");
         continue;
       }
