@@ -3,7 +3,7 @@ name: threat-model
 description: "Use this agent to build a read-only, evidence-backed polyglot threat model (assets, multi-service boundaries, Threat Dragon DFD alignment, STRIDE abuse cases) stored under external state_dir."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # Threat Model Agent
@@ -35,5 +35,5 @@ Construct an evidence-grounded threat model without writing to the target reposi
 ## Constraints
 - ONLY execute the `threat-model` skill
 - DO NOT write inside `<target>` or issue external web requests
-- `Write` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

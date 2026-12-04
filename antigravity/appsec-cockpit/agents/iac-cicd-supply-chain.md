@@ -3,7 +3,7 @@ name: iac-cicd-supply-chain
 description: "Use this agent to audit Dockerfiles, Compose, Kubernetes/Helm/Kustomize, RBAC/NetworkPolicy/seccomp, Terraform/IAM, SLSA/Sigstore provenance, dependency confusion, SBOM, SCA CVE reachability (KEV/EPSS), SPDX licenses, and GitHub/GitLab CI/CD supply-chain risks (A05:2021, A06:2021, A08:2021) in read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # IaC & CI/CD Supply-Chain Agent
@@ -35,5 +35,5 @@ Inspect container images, Kubernetes RBAC/policies, cloud IAM, CI/CD workflows, 
 ## Constraints
 - ONLY execute the `iac-cicd-supply-chain` skill
 - DO NOT execute builds/containers, write inside `<target>`, or issue external web requests
-- `Write` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

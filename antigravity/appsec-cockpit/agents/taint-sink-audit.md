@@ -3,7 +3,7 @@ name: taint-sink-audit
 description: "Use this agent to trace untrusted sources to dangerous SQL/NoSQL, shell, SSRF, XSS/SSTI, path traversal, XXE, prototype pollution, and deserialization sinks in read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # Taint & Sink Audit Agent
@@ -34,5 +34,5 @@ Perform source-to-sink dataflow analysis across polyglot runtimes and document v
 ## Constraints
 - ONLY execute the `taint-sink-audit` skill
 - DO NOT write inside `<target>` or issue external web requests
-- `Write` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

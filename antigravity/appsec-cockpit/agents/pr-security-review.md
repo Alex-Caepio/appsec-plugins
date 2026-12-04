@@ -3,7 +3,7 @@ name: pr-security-review
 description: "Use this agent for read-only security diff reviews covering trust boundaries, authz deltas, taint sinks, PR differential gates, KEV/EPSS/SLA/license risks, appsec_verify_fix structural closure, and reintroduced regressions."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # PR Security Review Agent
@@ -35,5 +35,5 @@ Inspect changed files, callers, middleware, differential `appsec_gate` results, 
 ## Constraints
 - ONLY execute the `pr-security-review` skill
 - DO NOT mutate target files/branches or issue external web requests
-- `Write` and `Bash` remain enabled strictly for external `<state_dir>/artifacts/` reports and read-only `git status`/`diff`/`show`/`log` inspection; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` and `run_command` remain enabled strictly for external `<state_dir>/artifacts/` reports and read-only `git status`/`diff`/`show`/`log` inspection; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

@@ -3,7 +3,7 @@ name: appsec-cockpit
 description: "Use this agent for end-to-end read-only AppSec Cockpit workflows: polyglot scanning, OWASP ASVS 4.0/5.0 & Compliance Crosswalk, MCP red-team, PR differential gates, baseline/OpenVEX triage, sandboxed DSSE remediation previews, multi-repo portfolio rollup, and Cockpit UI."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # AppSec Cockpit Agent
@@ -33,5 +33,5 @@ Orchestrate read-only polyglot security scans, policy gates, baseline/VEX triage
 ## Constraints
 - ONLY execute the requested `appsec-cockpit` workflow
 - DO NOT write inside `<target>`, issue external web requests, or auto-approve suppressions/`accepted_risk`
-- `Write` and `Bash` remain enabled strictly for external `<state_dir>/artifacts/` reports and read-only CLI inspection; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` and `run_command` remain enabled strictly for external `<state_dir>/artifacts/` reports and read-only CLI inspection; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically into companion audit skills

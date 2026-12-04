@@ -3,7 +3,7 @@ name: variant-rule-author
 description: "Use this agent to author custom Semgrep/AST detection rules with positive and negative fixtures for variant sweeps, saving rules strictly in external state_dir."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # Variant Rule Author Agent
@@ -34,5 +34,5 @@ Turn a confirmed root-cause security flaw into a scoped custom detection rule, p
 ## Constraints
 - ONLY execute the `variant-rule-author` skill
 - DO NOT write inside `<target>` or issue external web requests
-- `Write` and `Bash` remain enabled strictly for external `<state_dir>/artifacts/` reports and read-only `semgrep`/`rg` sweeps; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` and `run_command` remain enabled strictly for external `<state_dir>/artifacts/` reports and read-only `semgrep`/`rg` sweeps; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

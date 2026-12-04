@@ -3,7 +3,7 @@ name: business-logic-race
 description: "Use this agent to audit concurrency races (TOCTOU, double-spend), idempotency gaps, numeric/quota abuse, and workflow state-machine bypasses in read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # Business Logic & Race Audit Agent
@@ -34,5 +34,5 @@ Inspect multi-step workflows, transactions, locks, and replay defenses for logic
 ## Constraints
 - ONLY execute the `business-logic-race` skill
 - DO NOT write inside `<target>`, run live load scripts, or issue external web requests
-- `Write` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

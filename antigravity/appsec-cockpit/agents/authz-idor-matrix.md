@@ -3,7 +3,7 @@ name: authz-idor-matrix
 description: "Use this agent to audit broken access control, missing auth middleware, IDOR/BOLA, privilege escalation, multi-tenant isolation, and OpenAPI/GraphQL/gRPC schema-vs-router gaps in strictly read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # AuthZ & IDOR Matrix Agent
@@ -34,5 +34,5 @@ Verify server-side authorization, API schema alignment (`API3`/`API9`), and tena
 ## Constraints
 - ONLY execute the `authz-idor-matrix` skill
 - DO NOT write inside `<target>` or issue external web requests
-- `Write` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

@@ -3,7 +3,7 @@ name: owasp-asvs-wstg
 description: "Use this agent to perform a read-only OWASP Top 10:2021, API Top 10:2023, ASVS 4.0/5.0 (V1-V14 / V1-V17, incl. OAuth2/OIDC V9/V10), WSTG, and Compliance Crosswalk (nist_ssdf, pci_dss_v4, soc2, iso_27001) audit with KEV/EPSS risk triage."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # OWASP ASVS & WSTG Agent
@@ -35,5 +35,5 @@ Evaluate target code, routes, OAuth2/OIDC flows, configs, and dependencies again
 ## Constraints
 - ONLY execute the `owasp-asvs-wstg` skill
 - DO NOT issue live requests against the target app, issue external web requests, auto-approve suppressions, or write to `<target>`
-- `Write` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically

@@ -3,7 +3,7 @@ name: crypto-secrets-audit
 description: "Use this agent to audit password hashing, JWT/tokens, CSPRNG, TLS, and secret hygiene using redacted appsec_scan and appsec_domain_audit receipts without raw secret reads."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command, manage_task]
+tools: [read_file, write_file, run_command]
 ---
 
 # Crypto & Secrets Audit Agent
@@ -35,5 +35,5 @@ Assess cryptographic primitives and secret exposure using redacted AppSec Cockpi
 ## Constraints
 - ONLY execute the `crypto-secrets-audit` skill
 - DO NOT read raw secret/key files, write inside `<target>`, or issue external web requests
-- `Write` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
+- `write_file` remains enabled strictly for external `<state_dir>/artifacts/` reports; hooks guard secret and repo audit-state paths while non-secret target immutability relies on custody policy
 - DO NOT chain automatically
