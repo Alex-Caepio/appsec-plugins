@@ -4,9 +4,10 @@
 use super::budget::cache_payload;
 use super::budget::{
     CacheKind, MAX_STRUCTURED_BYTES, build_compact_gate_summary, cache_tool_payload,
-    cap_sarif_budget, compute_severity_counts, current_utc_iso_timestamp, enforce_payload_budget,
-    filter_findings_payload, filter_named_array_payload, format_unix_secs_utc,
-    lookup_rule_and_file_from_cache, severity_rank, value_contains_icase, with_cached_entry_for_ui,
+    cache_tool_payload_scoped, cap_sarif_budget, compute_severity_counts,
+    current_utc_iso_timestamp, enforce_payload_budget, filter_findings_payload,
+    filter_named_array_payload, format_unix_secs_utc, lookup_rule_and_file_from_cache,
+    severity_rank, value_contains_icase, with_cached_entry_for_ui_scoped,
 };
 use super::cockpit::{handle_ci_init, handle_ensure_engine};
 use super::schema::{
@@ -18,11 +19,15 @@ use crate::hooks::policy::{is_sensitive_secret_dir, is_sensitive_secret_path_wit
 use serde_json::{Map, Value, json};
 use std::{
     cmp::Ordering as CmpOrdering,
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -32,7 +37,19 @@ const MAX_THREAT_MODEL_FILE_BYTES: u64 = 512 * 1024;
 const MAX_STDERR_WARNINGS: usize = 16;
 const MAX_STDERR_WARNING_BYTES: usize = 512;
 const MAX_STDERR_WARNINGS_TOTAL_BYTES: usize = 4096;
+const MAX_ENGINE_ERROR_BYTES: usize = 2048;
 const UI_STATE_FILENAME: &str = "cockpit-ui-state.json";
+
+static UI_STATE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn ui_state_mutex_for(state_dir: &Path) -> Arc<Mutex<()>> {
+    let key = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let mut map = UI_STATE_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 pub struct ToolExecution {
     pub payload: Value,
@@ -132,8 +149,73 @@ impl CliArgs {
 }
 
 pub(super) fn path_inside_sensitive_dir(path: &Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_ascii_lowercase))
+        .collect();
+    if comps.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            ".ssh" | ".aws" | ".docker" | ".kube" | ".gnupg" | ".azure"
+        )
+    }) || comps
+        .windows(2)
+        .any(|w| w[0] == ".config" && w[1] == "gcloud")
+    {
+        return true;
+    }
     path.ancestors()
         .any(|anc| !anc.as_os_str().is_empty() && is_sensitive_secret_dir(&anc.to_string_lossy()))
+}
+
+pub(super) fn is_sensitive_system_dir_path(path: &Path) -> bool {
+    let lex = engine::normalize_lexical(path);
+    for candidate in [path, &lex] {
+        if candidate.as_os_str().is_empty() {
+            continue;
+        }
+        if candidate.parent().is_none() {
+            return true;
+        }
+        for sys in [
+            "/etc",
+            "/private/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/boot",
+            "/sbin",
+            "/bin",
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/root",
+            "/var/log",
+            "/var/run",
+            "/run",
+            "/private/var/log",
+            "/private/var/run",
+        ] {
+            let sys_path = Path::new(sys);
+            if candidate == sys_path || candidate.starts_with(sys_path) {
+                return true;
+            }
+        }
+        let slash_lc = candidate
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let norm_win = slash_lc.strip_prefix("//?/").unwrap_or(&slash_lc);
+        if norm_win.len() >= 3
+            && norm_win.as_bytes()[1..].starts_with(b":/")
+            && (norm_win[2..].starts_with("/windows")
+                || norm_win[2..].starts_with("/program files")
+                || norm_win[2..].starts_with("/programdata"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn path_has_git_component(path: &Path) -> bool {
@@ -146,9 +228,54 @@ pub(super) fn find_git_repo_ancestor(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+pub(super) fn is_cockpit_internal_out_path_with_env(
+    canon: &Path,
+    env: &dyn engine::env::Env,
+) -> bool {
+    if let Some(name_lc) = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        && matches!(
+            name_lc.as_str(),
+            "cockpit-ui-state.json"
+                | "cockpit.pid"
+                | "sessions.sqlite3"
+                | "sessions.sqlite3-wal"
+                | "sessions.sqlite3-shm"
+                | "sessions.sqlite3-journal"
+        )
+    {
+        return true;
+    }
+
+    let mut protected_roots: Vec<PathBuf> = Vec::new();
+    if let Some(xdg_state) = env.non_empty("XDG_STATE_HOME") {
+        protected_roots.push(PathBuf::from(xdg_state).join("appsec-cockpit"));
+    }
+    if let Some(xdg_data) = env.non_empty("XDG_DATA_HOME") {
+        protected_roots.push(PathBuf::from(xdg_data).join("appsec-cockpit"));
+    }
+    if let Some(home) = engine::state::home_dir_with_env(env) {
+        protected_roots.push(home.join(".local/state/appsec-cockpit"));
+        protected_roots.push(home.join(".local/share/appsec-cockpit"));
+    }
+    if let Some(appsec_sd) = env.non_empty("APPSEC_STATE_DIR") {
+        protected_roots.push(PathBuf::from(appsec_sd));
+    }
+    for root in protected_roots {
+        if let Ok(canon_root) = engine::state::canonical_or_missing_with_env(&root, env)
+            && engine::state::inside_dir_with_env(canon, &canon_root, env)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validate external write target: checks `symlink_metadata(&abs)` BEFORE canonicalizing
 /// so dangling or target-escaping symlinks cannot bypass overwrite checks, and blocks
-/// sensitive secret targets, plugin directories, and git repositories.
+/// sensitive secret targets, plugin directories, Cockpit internal state/cache paths, and git repositories.
 pub(super) fn validate_external_out_path_with_env(
     raw_out: &str,
     project: Option<&Path>,
@@ -187,6 +314,7 @@ pub(super) fn validate_external_out_path_with_env(
 
     if is_sensitive_secret_path_with_roots(&abs.to_string_lossy(), &roots, true)
         || path_inside_sensitive_dir(&abs)
+        || is_sensitive_system_dir_path(&abs)
         || path_has_git_component(&abs)
     {
         return Err(format!(
@@ -196,18 +324,41 @@ pub(super) fn validate_external_out_path_with_env(
     }
 
     if let Ok(meta) = fs::symlink_metadata(&abs)
-        && (meta.file_type().is_symlink() || meta.is_dir())
+        && (meta.file_type().is_symlink() || !meta.is_file())
     {
-        return Err("`out` path must not be a symlink or directory.".to_string());
+        return Err("`out` path must not be a symlink, directory, or special file.".to_string());
+    }
+    if let Some(parent) = abs.parent() {
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(anc_meta) = fs::symlink_metadata(anc)
+                && anc_meta.file_type().is_symlink()
+                && !is_allowed_system_symlink_prefix_with_env(anc, env)
+            {
+                return Err(format!(
+                    "Refusing symlinked parent directory `{}` in `out`.",
+                    anc.display()
+                ));
+            }
+        }
     }
 
     let canon = engine::state::canonical_or_missing_with_env(&abs, env)?;
     if is_sensitive_secret_path_with_roots(&canon.to_string_lossy(), &roots, true)
         || path_inside_sensitive_dir(&canon)
+        || is_sensitive_system_dir_path(&canon)
         || path_has_git_component(&canon)
     {
         return Err(format!(
             "Refusing `out` path `{}` targeting sensitive secret or `.git` path.",
+            canon.display()
+        ));
+    }
+    if is_cockpit_internal_out_path_with_env(&canon, env) {
+        return Err(format!(
+            "Refusing `out` path `{}` targeting Cockpit internal state or cache files.",
             canon.display()
         ));
     }
@@ -237,9 +388,9 @@ pub(super) fn validate_external_out_path_with_env(
         ));
     }
     if let Ok(meta) = fs::symlink_metadata(&canon)
-        && (meta.file_type().is_symlink() || meta.is_dir())
+        && (meta.file_type().is_symlink() || !meta.is_file())
     {
-        return Err("`out` path must not be a symlink or directory.".to_string());
+        return Err("`out` path must not be a symlink, directory, or special file.".to_string());
     }
     Ok(canon)
 }
@@ -251,7 +402,7 @@ pub(super) fn validate_external_out_path(
     validate_external_out_path_with_env(raw_out, project, &engine::env::SystemEnv)
 }
 
-fn is_allowed_system_symlink_prefix(anc: &Path) -> bool {
+fn is_allowed_system_symlink_prefix_with_env(anc: &Path, env: &dyn engine::env::Env) -> bool {
     if anc.parent() == Some(Path::new("/")) {
         return true;
     }
@@ -259,7 +410,44 @@ fn is_allowed_system_symlink_prefix(anc: &Path) -> bool {
     if !temp_dir.as_os_str().is_empty() && temp_dir.starts_with(anc) {
         return true;
     }
-    engine::home_dir().is_some_and(|h| h.starts_with(anc))
+    engine::state::home_dir_with_env(env).is_some_and(|h| h.starts_with(anc))
+}
+
+fn is_allowed_system_symlink_prefix(anc: &Path) -> bool {
+    is_allowed_system_symlink_prefix_with_env(anc, &engine::env::SystemEnv)
+}
+
+#[cfg(any(windows, test))]
+fn windows_normalize_slash_lc(path: &Path) -> String {
+    let mut s = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("//?/unc/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    if s.len() > 3 || (s.len() > 1 && !s.as_bytes()[1..].starts_with(b":/")) {
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+    }
+    s
+}
+
+#[cfg(any(windows, test))]
+fn windows_slash_starts_with(c_lex: &Path, p_lex: &Path) -> bool {
+    let c = windows_normalize_slash_lc(c_lex);
+    let p = windows_normalize_slash_lc(p_lex);
+    if p.is_empty() {
+        return false;
+    }
+    if p.ends_with('/') {
+        c.starts_with(&p)
+    } else {
+        c == p || c.starts_with(&format!("{p}/"))
+    }
 }
 
 fn path_starts_with_lexical(candidate: &Path, parent: &Path) -> bool {
@@ -267,16 +455,7 @@ fn path_starts_with_lexical(candidate: &Path, parent: &Path) -> bool {
     let p_lex = engine::normalize_lexical(parent);
     #[cfg(windows)]
     {
-        c_lex
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase()
-            .starts_with(
-                &p_lex
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase(),
-            )
+        windows_slash_starts_with(&c_lex, &p_lex)
     }
     #[cfg(not(windows))]
     {
@@ -301,6 +480,11 @@ fn validate_input_file_path(
     }
     if trimmed.starts_with('-') {
         return Err(format!("Argument `{field}` must not start with `-`."));
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return Err(format!(
+            "Argument `{field}` must not be a home-relative `~` path."
+        ));
     }
 
     let roots: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
@@ -434,6 +618,210 @@ fn parse_json_or_wrap(raw: &str) -> Value {
         .unwrap_or_else(|_| json!({ "raw_output": raw.trim() }))
 }
 
+fn strip_ansi_and_control(raw: &str, preserve_newlines: bool) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI final byte is any ASCII byte in 0x40..=0x7E ('@'..='~').
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC terminated by BEL (\x07) or ST (\x1b\\).
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | '^' | '_' | 'X') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if ('\x20'..='\x7e').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if !c.is_control() {
+            clean.push(c);
+        } else if c == '\t' {
+            clean.push(' ');
+        } else if preserve_newlines && c == '\n' {
+            clean.push('\n');
+        }
+    }
+    clean
+}
+
+fn redact_credentialed_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme_idx = scheme_pos + 3;
+        let after_scheme = &rest[after_scheme_idx..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#', '\\', ' ', '\t', '\r', '\n', '"', '\''])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_rel) = authority.rfind('@') {
+            out.push_str(&rest[..after_scheme_idx]);
+            out.push_str("[REDACTED]@");
+            rest = &after_scheme[at_rel + 1..];
+        } else {
+            out.push_str(&rest[..after_scheme_idx]);
+            rest = after_scheme;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_known_token_prefixes(token: &str) -> Option<&'static str> {
+    let core = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'));
+    if core.len() >= 12
+        && (core.starts_with("ghp_")
+            || core.starts_with("gho_")
+            || core.starts_with("ghu_")
+            || core.starts_with("ghs_")
+            || core.starts_with("ghr_")
+            || core.starts_with("github_pat_")
+            || core.starts_with("glpat-")
+            || core.starts_with("sk_live_")
+            || core.starts_with("sk_test_")
+            || core.starts_with("xoxb-")
+            || core.starts_with("xoxp-")
+            || core.starts_with("xoxa-")
+            || core.starts_with("xoxr-")
+            || core.starts_with("xoxs-")
+            || core.starts_with("AIza")
+            || core.starts_with("npm_")
+            || core.starts_with("pypi-")
+            || (core.starts_with("sk-") && core.len() >= 20)
+            || ((core.starts_with("AKIA") || core.starts_with("ASIA")) && core.len() >= 20))
+    {
+        return Some("[REDACTED]");
+    }
+    None
+}
+
+fn is_sensitive_diagnostic_path_token(token: &str) -> bool {
+    let trimmed =
+        token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '`'));
+    if !(trimmed.contains('/') || trimmed.contains('\\')) {
+        return false;
+    }
+    let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.ssh/")
+        || norm.ends_with("/.ssh")
+        || norm.contains("/.aws/")
+        || norm.ends_with("/.aws")
+        || norm.contains("/.gnupg/")
+        || norm.contains("/.kube/")
+        || norm.contains("/.docker/config.json")
+        || norm.ends_with("/.git-credentials")
+        || norm.ends_with("/.netrc")
+        || norm.ends_with("/.npmrc")
+        || norm.ends_with("/.pypirc")
+        || norm.ends_with("/.env")
+        || norm.contains("/.env.")
+}
+
+fn redact_kv_secret_token(token: &str) -> Option<String> {
+    let (sep_idx, sep_ch) = token
+        .find('=')
+        .map(|i| (i, '='))
+        .or_else(|| token.find(':').map(|i| (i, ':')))?;
+    let key = &token[..sep_idx];
+    let val = &token[sep_idx + 1..];
+    let key_lc = key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    let is_secret_key = matches!(
+        key_lc.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "access_token"
+            | "auth_token"
+            | "bearer_token"
+            | "refresh_token"
+            | "private_key"
+            | "client_secret"
+            | "token"
+            | "authorization"
+    );
+    if !is_secret_key || val.trim().is_empty() {
+        return None;
+    }
+    Some(format!("{key}{sep_ch}[REDACTED]"))
+}
+
+fn redact_sensitive_diagnostics(raw: &str) -> String {
+    let url_redacted = redact_credentialed_urls(raw);
+    let words: Vec<&str> = url_redacted.split(' ').collect();
+    let mut out_words: Vec<String> = Vec::with_capacity(words.len());
+    let mut redact_next = false;
+
+    for w in words {
+        if redact_next {
+            redact_next = false;
+            if !w.is_empty() {
+                out_words.push("[REDACTED]".to_string());
+                continue;
+            }
+        }
+        let w_lc = w
+            .trim_matches(|c: char| matches!(c, ':' | '"' | '\''))
+            .to_ascii_lowercase();
+        if matches!(w_lc.as_str(), "bearer" | "basic") {
+            out_words.push(w.to_string());
+            redact_next = true;
+            continue;
+        }
+        if matches!(
+            w_lc.as_str(),
+            "authorization" | "password" | "token" | "api_key"
+        ) && w.ends_with(':')
+        {
+            out_words.push(w.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some(repl) = redact_known_token_prefixes(w) {
+            out_words.push(repl.to_string());
+        } else if let Some(kv_redacted) = redact_kv_secret_token(w) {
+            out_words.push(kv_redacted);
+        } else if is_sensitive_diagnostic_path_token(w) {
+            out_words.push("[REDACTED_PATH]".to_string());
+        } else {
+            out_words.push(w.to_string());
+        }
+    }
+    out_words.join(" ")
+}
+
 fn sanitize_stderr_warnings(stderr: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut total_bytes = 0usize;
@@ -441,27 +829,9 @@ fn sanitize_stderr_warnings(stderr: &str) -> Vec<String> {
         if warnings.len() >= MAX_STDERR_WARNINGS {
             break;
         }
-        let mut clean = String::new();
-        let mut chars = raw_line.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' {
-                if chars.peek() == Some(&'[') {
-                    chars.next();
-                    for nc in chars.by_ref() {
-                        if nc.is_ascii_alphabetic() {
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            if !c.is_control() {
-                clean.push(c);
-            } else if c == '\t' {
-                clean.push(' ');
-            }
-        }
-        let trimmed = clean.trim();
+        let clean = strip_ansi_and_control(raw_line, false);
+        let redacted = redact_sensitive_diagnostics(clean.trim());
+        let trimmed = redacted.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -511,13 +881,33 @@ fn attach_stderr_warnings(val: &mut Value, warnings: &[String]) {
 }
 
 pub(super) fn format_engine_status_error(exit_code: i32, stdout: &str, stderr: &str) -> String {
-    if !stderr.trim().is_empty() {
-        stderr.trim().to_string()
+    let raw = if !stderr.trim().is_empty() {
+        stderr.trim()
     } else if !stdout.trim().is_empty() {
-        stdout.trim().to_string()
+        stdout.trim()
     } else {
-        format!("infra-engine appsec exited with status {exit_code}")
+        return format!("infra-engine appsec exited with status {exit_code}");
+    };
+    let clean_lines: Vec<String> = raw
+        .lines()
+        .map(|l| redact_sensitive_diagnostics(strip_ansi_and_control(l, false).trim()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let joined = clean_lines.join("\n");
+    if joined.is_empty() {
+        return format!("infra-engine appsec exited with status {exit_code}");
     }
+    if joined.len() <= MAX_ENGINE_ERROR_BYTES {
+        return joined;
+    }
+    let suffix = "... [truncated]";
+    let keep = MAX_ENGINE_ERROR_BYTES.saturating_sub(suffix.len());
+    let mut end = keep.min(joined.len());
+    while end > 0 && !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &joined[..end])
 }
 
 fn run_appsec_raw_with_progress(
@@ -593,6 +983,359 @@ fn attach_state_metadata(
     val
 }
 
+fn validate_state_dir_arg(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("Invalid control-character `state_dir` path.".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Argument `state_dir` must not start with `-`.".to_string());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return Err("Argument `state_dir` must not be a home-relative `~` path.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_state_dir_custody_for_candidate_with_env(
+    raw_candidate: &Path,
+    projects: &[PathBuf],
+    env: &dyn engine::env::Env,
+) -> Result<PathBuf, String> {
+    let abs = if raw_candidate.is_absolute() {
+        raw_candidate.to_path_buf()
+    } else {
+        env.current_dir()?.join(raw_candidate)
+    };
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing symlinked AppSec state directory `{}`.",
+                abs.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "AppSec state path `{}` exists and is not a directory.",
+                abs.display()
+            ));
+        }
+    }
+    if let Some(parent) = abs.parent() {
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(anc_meta) = fs::symlink_metadata(anc)
+                && anc_meta.file_type().is_symlink()
+                && !is_allowed_system_symlink_prefix_with_env(anc, env)
+            {
+                return Err(format!(
+                    "Refusing symlinked parent directory `{}` in `state_dir`.",
+                    anc.display()
+                ));
+            }
+        }
+    }
+
+    let canon = engine::state::canonical_or_missing_with_env(&abs, env)?;
+    let raw_str = raw_candidate.to_string_lossy();
+    let canon_str = canon.to_string_lossy();
+    if is_sensitive_secret_path_with_roots(&raw_str, projects, true)
+        || is_sensitive_secret_dir(&raw_str)
+        || path_inside_sensitive_dir(&abs)
+        || is_sensitive_system_dir_path(&abs)
+        || path_has_git_component(&abs)
+        || is_sensitive_secret_path_with_roots(&canon_str, projects, true)
+        || is_sensitive_secret_dir(&canon_str)
+        || path_inside_sensitive_dir(&canon)
+        || is_sensitive_system_dir_path(&canon)
+        || path_has_git_component(&canon)
+    {
+        return Err(format!(
+            "Refusing `state_dir` `{}` targeting sensitive secret or `.git` path.",
+            canon.display()
+        ));
+    }
+    if canon
+        .ancestors()
+        .any(|anc| engine::state::is_plugin_dir_with_env(anc, env))
+    {
+        return Err(format!(
+            "Refusing `state_dir` `{}` inside plugin directory.",
+            canon.display()
+        ));
+    }
+    if let Some(git_root) = find_git_repo_ancestor(&canon) {
+        return Err(format!(
+            "Refusing `state_dir` `{}` inside git repository `{}`; AppSec state must stay strictly outside repositories.",
+            canon.display(),
+            git_root.display()
+        ));
+    }
+    let lex_state = engine::normalize_lexical(&abs);
+    for proj in projects {
+        let lex_proj = engine::normalize_lexical(proj);
+        let canon_proj = engine::state::canonical_or_missing_with_env(proj, env)?;
+        if lex_state == lex_proj
+            || lex_state.starts_with(&lex_proj)
+            || canon == canon_proj
+            || canon.starts_with(&canon_proj)
+        {
+            return Err(format!(
+                "Refusing state_dir `{}` inside target project `{}`; AppSec state must stay strictly outside the target repository.",
+                canon.display(),
+                canon_proj.display()
+            ));
+        }
+    }
+    Ok(canon)
+}
+
+fn validate_explicit_or_env_state_dir_custody_with_env(
+    projects: &[PathBuf],
+    explicit_state_dir: Option<&str>,
+    env: &dyn engine::env::Env,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = validate_state_dir_arg(raw)?;
+        validate_state_dir_custody_for_candidate_with_env(Path::new(&clean), projects, env)?;
+        return Ok(Some(clean));
+    }
+    if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
+        let clean = validate_state_dir_arg(&env_state)?;
+        validate_state_dir_custody_for_candidate_with_env(Path::new(&clean), projects, env)?;
+    }
+    Ok(None)
+}
+
+fn resolve_state_dir_checked_with_env(
+    project: &Path,
+    explicit_state_dir: Option<&str>,
+    env: &dyn engine::env::Env,
+) -> Result<PathBuf, String> {
+    let projects = [project.to_path_buf()];
+    let clean =
+        validate_explicit_or_env_state_dir_custody_with_env(&projects, explicit_state_dir, env)?;
+    let sd = engine::state::resolve_state_dir_with_env(project, clean.as_deref(), env)?;
+    validate_state_dir_custody_for_candidate_with_env(&sd, &projects, env)?;
+    Ok(sd)
+}
+
+fn resolve_state_dir_checked(
+    project: &Path,
+    explicit_state_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    resolve_state_dir_checked_with_env(project, explicit_state_dir, &engine::env::SystemEnv)
+}
+
+fn resolve_threat_intel_state_dir_checked_with_env(
+    project: Option<&Path>,
+    explicit_state_dir: Option<&str>,
+    env: &dyn engine::env::Env,
+) -> Result<PathBuf, String> {
+    if let Some(proj) = project {
+        return resolve_state_dir_checked_with_env(proj, explicit_state_dir, env);
+    }
+    let clean = validate_explicit_or_env_state_dir_custody_with_env(&[], explicit_state_dir, env)?;
+    let sd = engine::state::resolve_threat_intel_state_dir_with_env(None, clean.as_deref(), env)?;
+    validate_state_dir_custody_for_candidate_with_env(&sd, &[], env)?;
+    Ok(sd)
+}
+
+fn resolve_threat_intel_state_dir_checked(
+    project: Option<&Path>,
+    explicit_state_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    resolve_threat_intel_state_dir_checked_with_env(
+        project,
+        explicit_state_dir,
+        &engine::env::SystemEnv,
+    )
+}
+
+fn resolve_portfolio_state_dir_checked(
+    projects: &[PathBuf],
+    explicit_state_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    let env = &engine::env::SystemEnv;
+    let clean =
+        validate_explicit_or_env_state_dir_custody_with_env(projects, explicit_state_dir, env)?;
+    let sd = engine::resolve_portfolio_state_dir(projects, clean.as_deref())?;
+    validate_state_dir_custody_for_candidate_with_env(&sd, projects, env)?;
+    Ok(sd)
+}
+
+fn default_threat_intel_candidate_no_create_with_env(
+    env: &dyn engine::env::Env,
+) -> Option<PathBuf> {
+    if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
+        return Some(PathBuf::from(env_state));
+    }
+    if let Some(xdg_state) = env.non_empty("XDG_STATE_HOME") {
+        return Some(PathBuf::from(xdg_state).join("appsec-cockpit/threat-intel"));
+    }
+    if let Some(home) = engine::state::home_dir_with_env(env) {
+        let new_cand = home.join(".local/state/appsec-cockpit/threat-intel");
+        if new_cand.exists() {
+            return Some(new_cand);
+        }
+        let legacy_cand = home.join(".local/share/appsec-cockpit/threat-intel");
+        if legacy_cand.exists() {
+            return Some(legacy_cand);
+        }
+        return Some(new_cand);
+    }
+    let tmp_cand = std::env::temp_dir()
+        .join("appsec-cockpit-state")
+        .join("threat-intel");
+    tmp_cand.exists().then_some(tmp_cand)
+}
+
+fn peek_state_dir_no_create_with_env(
+    project: Option<&Path>,
+    explicit_state_dir: Option<&str>,
+    allow_nonexistent: bool,
+    env: &dyn engine::env::Env,
+) -> Result<Option<PathBuf>, String> {
+    let projects: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+    if let Some(raw) = explicit_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = validate_state_dir_arg(raw)?;
+        let canon =
+            validate_state_dir_custody_for_candidate_with_env(Path::new(&clean), &projects, env)?;
+        return if allow_nonexistent || canon.is_dir() {
+            Ok(Some(canon))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(env_state) = env.non_empty("APPSEC_STATE_DIR") {
+        let clean = validate_state_dir_arg(&env_state)?;
+        validate_state_dir_custody_for_candidate_with_env(Path::new(&clean), &projects, env)?;
+    }
+    if let Some(proj) = project {
+        if let Some(sd) = engine::state::peek_existing_state_dir_with_env(proj, env) {
+            let canon = validate_state_dir_custody_for_candidate_with_env(&sd, &projects, env)?;
+            return Ok(Some(canon));
+        }
+        return Ok(None);
+    }
+    let Some(cand) = default_threat_intel_candidate_no_create_with_env(env) else {
+        return Ok(None);
+    };
+    if !cand.is_dir() {
+        return Ok(None);
+    }
+    let canon = validate_state_dir_custody_for_candidate_with_env(&cand, &[], env)?;
+    Ok(Some(canon))
+}
+
+fn peek_state_dir_no_create(
+    project: Option<&Path>,
+    explicit_state_dir: Option<&str>,
+    allow_nonexistent: bool,
+) -> Result<Option<PathBuf>, String> {
+    peek_state_dir_no_create_with_env(
+        project,
+        explicit_state_dir,
+        allow_nonexistent,
+        &engine::env::SystemEnv,
+    )
+}
+
+fn sorted_opt_list_for_scope(args: &Value, key: &str) -> Vec<String> {
+    let mut vals: Vec<String> = args
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .collect();
+    vals.sort();
+    vals.dedup();
+    vals
+}
+
+fn scan_cache_scope(args: &Value) -> String {
+    let mut parts = Vec::new();
+    for key in ["base", "target", "baseline", "vex", "standard"] {
+        if let Some(val) = opt_str(args, key) {
+            parts.push(format!("{key}={val}"));
+        }
+    }
+    let presets = sorted_opt_list_for_scope(args, "presets");
+    if !presets.is_empty() {
+        parts.push(format!("presets={}", presets.join(",")));
+    }
+    if opt_bool(args, "new_only") == Some(true) {
+        parts.push("new_only=true".to_string());
+    }
+    if opt_bool(args, "ignore_vex_not_affected") == Some(true) {
+        parts.push("ignore_vex_not_affected=true".to_string());
+    }
+    parts.join("|")
+}
+
+fn domain_audit_cache_scope(args: &Value) -> String {
+    opt_str(args, "mode")
+        .map(|m| format!("mode={}", m.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+fn redteam_cache_scope(args: &Value) -> String {
+    let mut parts = Vec::new();
+    let families = sorted_opt_list_for_scope(args, "families");
+    if !families.is_empty() {
+        parts.push(format!("families={}", families.join(",")));
+    }
+    let servers = sorted_opt_list_for_scope(args, "target_servers");
+    if !servers.is_empty() {
+        parts.push(format!("target_servers={}", servers.join(",")));
+    }
+    if opt_bool(args, "probe_live") == Some(true) {
+        parts.push("probe_live=true".to_string());
+        let allowlist = sorted_opt_list_for_scope(args, "stdio_allowlist");
+        if !allowlist.is_empty() {
+            parts.push(format!("stdio_allowlist={}", allowlist.join(",")));
+        }
+    }
+    if opt_bool(args, "no_sandbox") == Some(true) {
+        parts.push("no_sandbox=true".to_string());
+    }
+    parts.join("|")
+}
+
+fn crosswalk_cache_scope(args: &Value) -> String {
+    opt_str(args, "framework")
+        .filter(|fw| !fw.eq_ignore_ascii_case("all"))
+        .map(|fw| format!("crosswalk:framework={}", fw.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+fn portfolio_cache_scope(projects: &[PathBuf], args: &Value) -> String {
+    let mut parts = Vec::new();
+    if projects.len() > 1 {
+        let mut p_strs: Vec<String> = projects.iter().map(|p| p.display().to_string()).collect();
+        p_strs.sort();
+        p_strs.dedup();
+        parts.push(format!("projects={}", p_strs.join(",")));
+    }
+    for key in ["cve", "package", "search", "sort"] {
+        if let Some(val) = opt_str(args, key) {
+            parts.push(format!("{key}={val}"));
+        }
+    }
+    let deny = sorted_opt_list_for_scope(args, "deny_license");
+    if !deny.is_empty() {
+        parts.push(format!("deny_license={}", deny.join(",")));
+    }
+    if opt_bool(args, "dsse") == Some(true) {
+        parts.push("dsse=true".to_string());
+    }
+    parts.join("|")
+}
+
 fn handle_status_with_env_and_progress(
     args: &Value,
     active_root: Option<&Path>,
@@ -612,8 +1355,8 @@ fn handle_status_with_env_and_progress(
         None => None,
     };
     let state_dir = match (&project, explicit_state) {
-        (Some(p), s) => Some(engine::state::resolve_state_dir_with_env(p, s, env)?),
-        (None, Some(s)) => Some(engine::state::resolve_threat_intel_state_dir_with_env(
+        (Some(p), s) => Some(resolve_state_dir_checked_with_env(p, s, env)?),
+        (None, Some(s)) => Some(resolve_threat_intel_state_dir_checked_with_env(
             None,
             Some(s),
             env,
@@ -623,7 +1366,12 @@ fn handle_status_with_env_and_progress(
 
     let (engine_res, engine_error) = match engine::locator::locate_engine_local_with_env(env) {
         Ok(res) => (res, None),
-        Err(err) => (None, Some(err)),
+        Err(err) => (
+            None,
+            Some(redact_sensitive_diagnostics(&strip_ansi_and_control(
+                &err, false,
+            ))),
+        ),
     };
 
     let mut portfolio_cached = false;
@@ -643,7 +1391,10 @@ fn handle_status_with_env_and_progress(
                     }
                     Some(enriched)
                 }
-                Err(e) => Some(json!({ "ok": false, "error": e })),
+                Err(e) => Some(json!({
+                    "ok": false,
+                    "error": redact_sensitive_diagnostics(&strip_ansi_and_control(&e, false))
+                })),
             }
         }
         _ => None,
@@ -772,7 +1523,8 @@ fn handle_scan(
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
+    let scope = scan_cache_scope(args);
 
     let mut cli = CliArgs::new("scan");
     cli.push_path("--project", &project);
@@ -821,7 +1573,7 @@ fn handle_scan(
         });
     }
     if opt_str(args, "format") == Some("sarif") {
-        cache_tool_payload(&state_dir, Some(&project), CacheKind::Sarif, &val);
+        cache_tool_payload_scoped(&state_dir, Some(&project), &scope, CacheKind::Sarif, &val);
         let (capped, trimmed) = cap_sarif_budget(val);
         let note = build_sarif_summary_note(&state_dir, code, trimmed, &capped, None, &warnings);
         return Ok(ToolExecution {
@@ -831,7 +1583,13 @@ fn handle_scan(
     }
     attach_stderr_warnings(&mut val, &warnings);
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
-    cache_tool_payload(&state_dir, Some(&project), CacheKind::Scan, &enriched);
+    cache_tool_payload_scoped(
+        &state_dir,
+        Some(&project),
+        &scope,
+        CacheKind::Scan,
+        &enriched,
+    );
     Ok(ToolExecution {
         payload: filter_findings_payload(enriched, args),
         summary_note: None,
@@ -911,16 +1669,18 @@ fn sync_domain_audit_count_parity(out: &mut Value, primary_key: &str) {
     }
 }
 
-fn finalize_audit_payload(
+#[allow(clippy::too_many_arguments)]
+fn finalize_audit_payload_scoped(
     enriched: Value,
     state_dir: &Path,
     project: &Path,
+    scope: &str,
     kind: CacheKind<'_>,
     candidates: &[&str],
     default_key: &str,
     args: &Value,
 ) -> Value {
-    cache_tool_payload(state_dir, Some(project), kind, &enriched);
+    cache_tool_payload_scoped(state_dir, Some(project), scope, kind, &enriched);
     let array_key = detect_array_key(&enriched, candidates, default_key);
     let mut out = filter_named_array_payload(enriched, array_key, args);
     if matches!(kind, CacheKind::DomainAudit) {
@@ -942,6 +1702,28 @@ fn finalize_audit_payload(
     out
 }
 
+#[cfg(test)]
+fn finalize_audit_payload(
+    enriched: Value,
+    state_dir: &Path,
+    project: &Path,
+    kind: CacheKind<'_>,
+    candidates: &[&str],
+    default_key: &str,
+    args: &Value,
+) -> Value {
+    finalize_audit_payload_scoped(
+        enriched,
+        state_dir,
+        project,
+        "",
+        kind,
+        candidates,
+        default_key,
+        args,
+    )
+}
+
 fn handle_domain_audit(
     args: &Value,
     timeout: Duration,
@@ -952,7 +1734,8 @@ fn handle_domain_audit(
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
+    let scope = domain_audit_cache_scope(args);
 
     let mut cli = CliArgs::new("domain-audit");
     cli.push_path("--project", &project);
@@ -964,15 +1747,57 @@ fn handle_domain_audit(
         run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
     attach_stderr_warnings(&mut val, &warnings);
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
-    Ok(finalize_audit_payload(
+    Ok(finalize_audit_payload_scoped(
         enriched,
         &state_dir,
         &project,
+        &scope,
         CacheKind::DomainAudit,
         &["checks", "findings", "results"],
         "checks",
         args,
     ))
+}
+
+fn validated_redteam_allowlist(
+    args: &Value,
+    probe_live: bool,
+    no_sandbox: bool,
+) -> Result<Vec<String>, String> {
+    if probe_live && no_sandbox {
+        return Err("Cannot combine `probe_live: true` with `no_sandbox: true`.".to_string());
+    }
+    let Some(allow_val) = args.get("stdio_allowlist") else {
+        if probe_live {
+            return Err(
+                "Argument `stdio_allowlist` is required and must be non-empty when `probe_live: true`."
+                    .to_string(),
+            );
+        }
+        return Ok(Vec::new());
+    };
+    if !probe_live || no_sandbox {
+        return Err(
+            "Argument `stdio_allowlist` requires `probe_live: true` and cannot be used when `probe_live` is false or `no_sandbox` is true."
+                .to_string(),
+        );
+    }
+    let items = opt_string_list(args, "stdio_allowlist")?;
+    if items.is_empty() || !allow_val.is_array() {
+        return Err(
+            "Argument `stdio_allowlist` must be a non-empty array when `probe_live: true`."
+                .to_string(),
+        );
+    }
+    for item in &items {
+        if item.contains('*') || item.contains(',') {
+            return Err(
+                "Argument `stdio_allowlist` entries must be explicit server names without `*` or `,`."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(items)
 }
 
 fn handle_redteam(
@@ -982,16 +1807,15 @@ fn handle_redteam(
     on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
+    let probe_live = opt_bool(args, "probe_live") == Some(true);
+    let no_sandbox = opt_bool(args, "no_sandbox") == Some(true);
+    let allowlist = validated_redteam_allowlist(args, probe_live, no_sandbox)?;
+
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
-
-    let probe_live = opt_bool(args, "probe_live") == Some(true);
-    let no_sandbox = opt_bool(args, "no_sandbox") == Some(true);
-    if probe_live && no_sandbox {
-        return Err("Cannot combine `probe_live: true` with `no_sandbox: true`.".to_string());
-    }
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
+    let scope = redteam_cache_scope(args);
 
     let mut cli = CliArgs::new("redteam");
     cli.push_path("--project", &project);
@@ -999,10 +1823,11 @@ fn handle_redteam(
     if probe_live {
         cli.push_raw("--allow-sandbox");
         cli.push_raw("--execute-stdio-probes");
-    } else if no_sandbox {
+        cli.push_raw("--stdio-allowlist");
+        cli.push_raw(allowlist.join(","));
+    } else {
         cli.push_raw("--no-sandbox");
     }
-    cli.push_joined_list(args, "stdio_allowlist", "--stdio-allowlist")?;
     cli.push_joined_list(args, "families", "--families")?;
     cli.push_joined_list(args, "target_servers", "--target-servers")?;
     if let Some(t) = args.get("timeout").and_then(Value::as_u64) {
@@ -1014,10 +1839,11 @@ fn handle_redteam(
         run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
     attach_stderr_warnings(&mut val, &warnings);
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
-    Ok(finalize_audit_payload(
+    Ok(finalize_audit_payload_scoped(
         enriched,
         &state_dir,
         &project,
+        &scope,
         CacheKind::Redteam,
         &["probes", "results", "findings"],
         "probes",
@@ -1048,6 +1874,30 @@ fn infer_crosswalk_standard(payload: &Value, args: &Value) -> &'static str {
         .unwrap_or("asvs_v4")
 }
 
+fn finalize_crosswalk_payload_with_warnings(
+    raw_json: &str,
+    state_dir: &Path,
+    project: &Path,
+    exit_code: i32,
+    args: &Value,
+    warnings: &[String],
+) -> Value {
+    let mut parsed = parse_json_or_wrap(raw_json);
+    attach_stderr_warnings(&mut parsed, warnings);
+    let enriched = attach_state_metadata(parsed, state_dir, Some(project), Some(exit_code));
+    let std_ver = infer_crosswalk_standard(&enriched, args);
+    let scope = crosswalk_cache_scope(args);
+    cache_tool_payload_scoped(
+        state_dir,
+        Some(project),
+        &scope,
+        CacheKind::Crosswalk(std_ver),
+        &enriched,
+    );
+    filter_named_array_payload(enriched, "controls", args)
+}
+
+#[cfg(test)]
 fn finalize_crosswalk_payload(
     raw_json: &str,
     state_dir: &Path,
@@ -1055,20 +1905,7 @@ fn finalize_crosswalk_payload(
     exit_code: i32,
     args: &Value,
 ) -> Value {
-    let enriched = attach_state_metadata(
-        parse_json_or_wrap(raw_json),
-        state_dir,
-        Some(project),
-        Some(exit_code),
-    );
-    let std_ver = infer_crosswalk_standard(&enriched, args);
-    cache_tool_payload(
-        state_dir,
-        Some(project),
-        CacheKind::Crosswalk(std_ver),
-        &enriched,
-    );
-    filter_named_array_payload(enriched, "controls", args)
+    finalize_crosswalk_payload_with_warnings(raw_json, state_dir, project, exit_code, args, &[])
 }
 
 fn handle_crosswalk(
@@ -1081,7 +1918,7 @@ fn handle_crosswalk(
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
 
     let mut cli = CliArgs::new("crosswalk");
     cli.push_path("--project", &project);
@@ -1107,9 +1944,9 @@ fn handle_crosswalk(
         attach_stderr_warnings(&mut resp, &warnings);
         Ok(enforce_payload_budget(resp))
     } else {
-        let mut out = finalize_crosswalk_payload(&stdout, &state_dir, &project, exit_code, args);
-        attach_stderr_warnings(&mut out, &warnings);
-        Ok(out)
+        Ok(finalize_crosswalk_payload_with_warnings(
+            &stdout, &state_dir, &project, exit_code, args, &warnings,
+        ))
     }
 }
 
@@ -1123,7 +1960,7 @@ fn handle_sarif(
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
 
     let mut cli = CliArgs::new("sarif");
     cli.push_path("--project", &project);
@@ -1176,6 +2013,16 @@ fn handle_sarif(
     }
 }
 
+fn validate_verified_finding_pair(
+    rule_id: &str,
+    file: &str,
+    project: &Path,
+) -> Result<(String, String), String> {
+    let clean_rule = reject_flag_injection("rule_id", rule_id)?;
+    let clean_file = validate_verify_fix_file(file, project)?;
+    Ok((clean_rule, clean_file))
+}
+
 fn lookup_rule_and_file_from_scan(
     engine: &ResolvedEngine,
     project: &Path,
@@ -1185,8 +2032,10 @@ fn lookup_rule_and_file_from_scan(
     cancelled: Option<&AtomicBool>,
     on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<(String, String), String> {
-    if let Some(hit) = lookup_rule_and_file_from_cache(state_dir, finding_id) {
-        return Ok(hit);
+    if let Some((rule, file)) =
+        lookup_rule_and_file_from_cache(state_dir, Some(project), finding_id)
+    {
+        return validate_verified_finding_pair(&rule, &file, project);
     }
     let mut scan_cli = CliArgs::new("scan");
     scan_cli.push_path("--project", project);
@@ -1222,7 +2071,7 @@ fn lookup_rule_and_file_from_scan(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Matched finding has no `file`; pass `file` explicitly.".to_string())?;
-    Ok((rule.to_string(), file.to_string()))
+    validate_verified_finding_pair(rule, file, project)
 }
 
 fn relative_repo_slash_path(resolved: &Path, canon_project: &Path) -> String {
@@ -1290,7 +2139,8 @@ fn validate_verify_fix_file(raw_file: &str, project: &Path) -> Result<String, St
     {
         return Err("Refusing sensitive secret or `.git` file path in `file`.".to_string());
     }
-    Ok(relative_repo_slash_path(&canon, project))
+    let rel = relative_repo_slash_path(&canon, project);
+    reject_flag_injection("file", &rel)
 }
 
 fn handle_verify_fix(
@@ -1303,7 +2153,7 @@ fn handle_verify_fix(
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
 
     let finding_id = opt_str(args, "finding_id")
         .map(|s| reject_flag_injection("finding_id", s))
@@ -1341,8 +2191,10 @@ fn handle_verify_fix(
             let fid = finding_id
                 .as_deref()
                 .ok_or_else(|| "Missing `finding_id`.".to_string())?;
-            if let Some(hit) = lookup_rule_and_file_from_cache(&state_dir, fid) {
-                hit
+            if let Some((rule, file)) =
+                lookup_rule_and_file_from_cache(&state_dir, Some(&project), fid)
+            {
+                validate_verified_finding_pair(&rule, &file, &project)?
             } else {
                 let eng = engine::ensure_engine(true)?;
                 let hit = lookup_rule_and_file_from_scan(
@@ -1397,7 +2249,7 @@ fn handle_remediate(
     let raw_finding =
         opt_str(args, "finding_id").ok_or_else(|| "Missing `finding_id`.".to_string())?;
     let finding_id = reject_flag_injection("finding_id", raw_finding)?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
 
     let mut cli = CliArgs::new("remediate");
     cli.push_path("--project", &project);
@@ -1429,6 +2281,13 @@ fn handle_remediate(
         attach_stderr_warnings(&mut resp, &warnings);
         Ok(enforce_payload_budget(resp))
     } else {
+        if let Some(obj) = val.as_object_mut() {
+            if code != 0 {
+                obj.insert("ok".to_string(), json!(false));
+            } else {
+                obj.entry("ok".to_string()).or_insert_with(|| json!(true));
+            }
+        }
         attach_stderr_warnings(&mut val, &warnings);
         let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
         Ok(enforce_payload_budget(enriched))
@@ -1445,7 +2304,8 @@ fn handle_gate(
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
+    let scope = scan_cache_scope(args);
 
     let mut cli = CliArgs::new("gate");
     cli.push_path("--project", &project);
@@ -1464,8 +2324,12 @@ fn handle_gate(
     cli.push_bool_flag(args, "ignore_vex_not_affected", "--ignore-vex-not-affected");
     cli.push_bool_flag(args, "fail_on_kev", "--fail-on-kev");
     if let Some(epss) = args.get("fail_on_epss").and_then(Value::as_f64) {
+        if !epss.is_finite() || !(0.0..=1.0).contains(&epss) {
+            return Err("Argument `fail_on_epss` must be a finite number in [0, 1].".to_string());
+        }
+        let normalized = if epss == 0.0 { 0.0 } else { epss };
         cli.push_raw("--fail-on-epss");
-        cli.push_raw(epss.to_string());
+        cli.push_raw(normalized.to_string());
     }
     cli.push_joined_list(args, "deny_license", "--deny-license")?;
     cli.push_bool_flag(args, "fail_on_sla_breach", "--fail-on-sla-breach");
@@ -1527,17 +2391,79 @@ fn handle_gate(
         obj.entry("project")
             .or_insert_with(|| json!(project.display().to_string()));
     }
-    cache_tool_payload(&state_dir, Some(&project), CacheKind::Gate, &val);
+    cache_tool_payload_scoped(&state_dir, Some(&project), &scope, CacheKind::Gate, &val);
     Ok(ToolExecution {
         payload: filter_findings_payload(val, args),
         summary_note: None,
     })
 }
 
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_unspecified()
+        || octets[0] == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || octets[0] >= 240
+}
+
+fn is_forbidden_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+    {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return is_forbidden_ipv4(v4);
+    }
+    if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        if segs[2] == 1 {
+            return true;
+        }
+        let embedded = std::net::Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+        return is_forbidden_ipv4(embedded);
+    }
+    if segs[0] == 0x2002 {
+        let embedded = std::net::Ipv4Addr::from(((segs[1] as u32) << 16) | (segs[2] as u32));
+        return is_forbidden_ipv4(embedded);
+    }
+    false
+}
+
+fn is_numeric_host_token(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("0x") {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        !lower.is_empty() && lower.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
 fn validate_https_feed_url(raw_url: &str) -> Result<String, String> {
     let clean = reject_flag_injection("url", raw_url)?;
-    if clean.chars().any(char::is_whitespace) {
-        return Err("Argument `url` must not contain whitespace.".to_string());
+    if clean
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(
+            "Argument `url` must not contain whitespace, control characters, or backslashes."
+                .to_string(),
+        );
     }
     let Some(rest) = clean.strip_prefix("https://") else {
         return Err("Argument `url` must use an explicit `https://` URL.".to_string());
@@ -1545,6 +2471,93 @@ fn validate_https_feed_url(raw_url: &str) -> Result<String, String> {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err("Argument `url` has invalid HTTPS authority.".to_string());
+    }
+    let host_part = if let Some(inner_and_rest) = authority.strip_prefix('[') {
+        let Some((inner, after)) = inner_and_rest.split_once(']') else {
+            return Err("Argument `url` has malformed IPv6 authority.".to_string());
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err("Argument `url` has invalid HTTPS authority port.".to_string());
+            };
+            if port_str.is_empty()
+                || port_str.starts_with('+')
+                || port_str.parse::<u16>().ok().filter(|p| *p > 0).is_none()
+            {
+                return Err("Argument `url` has invalid HTTPS port.".to_string());
+            }
+        }
+        if inner.contains('%') {
+            return Err("Refusing IPv6 zone identifier in threat-intel feed `url`.".to_string());
+        }
+        let v6: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| "Argument `url` has invalid IPv6 host.".to_string())?;
+        if is_forbidden_ipv6(v6) {
+            return Err(format!(
+                "Refusing private, loopback, or metadata IPv6 target `[{inner}]` in threat-intel feed `url`."
+            ));
+        }
+        return Ok(clean);
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("Argument `url` has malformed bracketed authority.".to_string());
+        }
+        if let Some((host, port_str)) = authority.split_once(':') {
+            if port_str.is_empty()
+                || port_str.contains(':')
+                || port_str.starts_with('+')
+                || port_str.parse::<u16>().ok().filter(|p| *p > 0).is_none()
+            {
+                return Err("Argument `url` has invalid HTTPS port.".to_string());
+            }
+            host
+        } else {
+            authority
+        }
+    };
+
+    let host_trimmed = host_part.trim_end_matches('.');
+    if host_trimmed.is_empty() || host_trimmed.starts_with('.') || host_trimmed.contains("..") {
+        return Err("Argument `url` has empty or invalid HTTPS hostname.".to_string());
+    }
+    let host_lc = host_trimmed.to_ascii_lowercase();
+    if host_lc.contains('%')
+        || !host_lc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err("Argument `url` has invalid characters in HTTPS hostname.".to_string());
+    }
+    if let Ok(v4) = host_lc.parse::<std::net::Ipv4Addr>() {
+        if is_forbidden_ipv4(v4) {
+            return Err(format!(
+                "Refusing private, loopback, link-local, or metadata IPv4 target `{v4}` in threat-intel feed `url`."
+            ));
+        }
+        return Ok(clean);
+    }
+    if host_lc
+        .rsplit('.')
+        .next()
+        .is_some_and(is_numeric_host_token)
+    {
+        return Err(
+            "Refusing non-canonical numeric IP literal in threat-intel feed `url`.".to_string(),
+        );
+    }
+    if !host_lc.contains('.')
+        || host_lc == "localhost"
+        || host_lc.ends_with(".localhost")
+        || host_lc.ends_with(".local")
+        || host_lc.ends_with(".internal")
+        || host_lc.ends_with(".localdomain")
+        || host_lc.ends_with(".arpa")
+        || host_lc.starts_with("metadata.")
+    {
+        return Err(format!(
+            "Refusing internal, loopback, or metadata hostname `{host_trimmed}` in threat-intel feed `url`."
+        ));
     }
     Ok(clean)
 }
@@ -1575,7 +2588,8 @@ fn handle_portfolio(
             projects.push(canon);
         }
     }
-    let state_dir = engine::resolve_portfolio_state_dir(&projects, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_portfolio_state_dir_checked(&projects, opt_str(args, "state_dir"))?;
+    let scope = portfolio_cache_scope(&projects, args);
 
     let out_file = if let Some(raw_out) = opt_str(args, "out") {
         let validated =
@@ -1639,31 +2653,50 @@ fn handle_portfolio(
         attach_stderr_warnings(&mut resp, &warnings);
         return Ok(enforce_payload_budget(resp));
     }
-    if opt_str(args, "format") == Some("md") {
-        let mut resp = json!({
-            "ok": true,
-            "format": "md",
-            "state_dir": state_dir,
-            "markdown": stdout,
-        });
-        attach_stderr_warnings(&mut resp, &warnings);
-        Ok(enforce_payload_budget(resp))
-    } else {
-        let mut parsed = parse_json_or_wrap(&stdout);
-        attach_stderr_warnings(&mut parsed, &warnings);
-        let enriched = attach_state_metadata(
-            parsed,
-            &state_dir,
-            projects.first().map(PathBuf::as_path),
-            Some(exit_code),
-        );
-        cache_tool_payload(
-            &state_dir,
-            projects.first().map(PathBuf::as_path),
-            CacheKind::Portfolio,
-            &enriched,
-        );
-        Ok(filter_named_array_payload(enriched, "projects", args))
+    match opt_str(args, "format") {
+        Some("md") => {
+            let mut resp = json!({
+                "ok": true,
+                "format": "md",
+                "state_dir": state_dir,
+                "markdown": stdout,
+            });
+            attach_stderr_warnings(&mut resp, &warnings);
+            Ok(enforce_payload_budget(resp))
+        }
+        Some(fmt @ ("dsse" | "intoto")) => {
+            let mut parsed = parse_json_or_wrap(&stdout);
+            attach_stderr_warnings(&mut parsed, &warnings);
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.entry("format".to_string())
+                    .or_insert_with(|| json!(fmt));
+            }
+            let enriched = attach_state_metadata(
+                parsed,
+                &state_dir,
+                projects.first().map(PathBuf::as_path),
+                Some(exit_code),
+            );
+            Ok(enforce_payload_budget(enriched))
+        }
+        _ => {
+            let mut parsed = parse_json_or_wrap(&stdout);
+            attach_stderr_warnings(&mut parsed, &warnings);
+            let enriched = attach_state_metadata(
+                parsed,
+                &state_dir,
+                projects.first().map(PathBuf::as_path),
+                Some(exit_code),
+            );
+            cache_tool_payload_scoped(
+                &state_dir,
+                projects.first().map(PathBuf::as_path),
+                &scope,
+                CacheKind::Portfolio,
+                &enriched,
+            );
+            Ok(filter_named_array_payload(enriched, "projects", args))
+        }
     }
 }
 
@@ -1678,7 +2711,7 @@ fn handle_sync_threat_intel(
         .map(engine::validate_project_dir)
         .transpose()?;
     let state_dir =
-        engine::resolve_threat_intel_state_dir(project.as_deref(), opt_str(args, "state_dir"))?;
+        resolve_threat_intel_state_dir_checked(project.as_deref(), opt_str(args, "state_dir"))?;
 
     let mut cli = CliArgs::new("sync-threat-intel");
     cli.push_path("--state-dir", &state_dir);
@@ -1988,6 +3021,7 @@ fn slice_crosswalk_page(
     offset: usize,
     limit: usize,
     filters: &UiPageFilters,
+    sort_spec: Option<(&str, bool)>,
 ) -> (usize, usize, usize, Vec<Value>) {
     let mut total = 0usize;
     let mut matched: Vec<(&Value, Option<&str>, Option<&str>)> = Vec::new();
@@ -2018,10 +3052,22 @@ fn slice_crosswalk_page(
     let filtered_total = matched.len();
     let start = offset.min(filtered_total);
     let end = start.saturating_add(limit).min(filtered_total);
-    let items = matched[start..end]
-        .iter()
-        .map(|&(ctrl, fw_id, fw_title)| materialize_crosswalk_control(ctrl, fw_id, fw_title))
-        .collect();
+    let items = if let Some((field, asc)) = sort_spec {
+        let mut materialized: Vec<Value> = matched
+            .into_iter()
+            .map(|(ctrl, fw_id, fw_title)| materialize_crosswalk_control(ctrl, fw_id, fw_title))
+            .collect();
+        materialized.sort_by(|a, b| {
+            let ord = compare_ui_items(a, b, field);
+            if asc { ord } else { ord.reverse() }
+        });
+        materialized.drain(start..end).collect()
+    } else {
+        matched[start..end]
+            .iter()
+            .map(|&(ctrl, fw_id, fw_title)| materialize_crosswalk_control(ctrl, fw_id, fw_title))
+            .collect()
+    };
     (total, filtered_total, start, items)
 }
 
@@ -2119,6 +3165,9 @@ fn finding_risk_score(item: &Value) -> f64 {
     };
     let sev = item
         .get("severity")
+        .or_else(|| item.get("max_severity"))
+        .or_else(|| item.get("risk_level"))
+        .or_else(|| item.get("level"))
         .and_then(Value::as_str)
         .map_or(0.0, |s| f64::from(severity_rank(s)) * 4.0);
     sla_boost + kev_boost + epss * 20.0 + sev
@@ -2130,17 +3179,23 @@ fn compare_ui_items(a: &Value, b: &Value, field: &str) -> CmpOrdering {
             let sa = a
                 .get("severity")
                 .or_else(|| a.get("max_severity"))
+                .or_else(|| a.get("risk_level"))
+                .or_else(|| a.get("level"))
                 .and_then(Value::as_str)
                 .map_or(0, severity_rank);
             let sb = b
                 .get("severity")
                 .or_else(|| b.get("max_severity"))
+                .or_else(|| b.get("risk_level"))
+                .or_else(|| b.get("level"))
                 .and_then(Value::as_str)
                 .map_or(0, severity_rank);
             sa.cmp(&sb)
                 .then_with(|| finding_risk_score(a).total_cmp(&finding_risk_score(b)))
         }
-        "rule" => item_str_lc(a, &["rule_id", "id"]).cmp(&item_str_lc(b, &["rule_id", "id"])),
+        "rule" => item_str_lc(a, &["rule_id", "control_id", "probe_id", "check_id", "id"]).cmp(
+            &item_str_lc(b, &["rule_id", "control_id", "probe_id", "check_id", "id"]),
+        ),
         "file" | "location" => item_str_lc(a, &["file", "path"])
             .cmp(&item_str_lc(b, &["file", "path"]))
             .then_with(|| {
@@ -2163,8 +3218,10 @@ fn compare_ui_items(a: &Value, b: &Value, field: &str) -> CmpOrdering {
                 (a.get("sla_breached").and_then(Value::as_bool) == Some(true))
                     .cmp(&(b.get("sla_breached").and_then(Value::as_bool) == Some(true)))
             }),
-        "key" => item_str_lc(a, &["key_name", "secret_label", "rule_id"])
-            .cmp(&item_str_lc(b, &["key_name", "secret_label", "rule_id"])),
+        "key" => item_str_lc(a, &["key_name", "secret_label", "rule_id", "id"]).cmp(&item_str_lc(
+            b,
+            &["key_name", "secret_label", "rule_id", "id"],
+        )),
         "git" => (a.get("git_tracked").and_then(Value::as_bool) == Some(true))
             .cmp(&(b.get("git_tracked").and_then(Value::as_bool) == Some(true))),
         "open" => item_u64_or(a, &["open_findings", "findings_count"], 0).cmp(&item_u64_or(
@@ -2175,8 +3232,9 @@ fn compare_ui_items(a: &Value, b: &Value, field: &str) -> CmpOrdering {
         "asvs" => item_f64_or(a, &["asvs_readiness_pct", "owasp_readiness_pct"], 0.0).total_cmp(
             &item_f64_or(b, &["asvs_readiness_pct", "owasp_readiness_pct"], 0.0),
         ),
-        "name" => item_str_lc(a, &["name", "project", "path"])
-            .cmp(&item_str_lc(b, &["name", "project", "path"])),
+        "name" => item_str_lc(a, &["name", "title", "project", "control_id", "path"]).cmp(
+            &item_str_lc(b, &["name", "title", "project", "control_id", "path"]),
+        ),
         "sla" => item_u64_or(a, &["sla_breached_count"], 0).cmp(&item_u64_or(
             b,
             &["sla_breached_count"],
@@ -2265,17 +3323,24 @@ fn handle_ui_findings_page(args: &Value, active_root: Option<&Path>) -> Result<V
     };
 
     let resolved_state = match (explicit_state, proj_opt.as_deref()) {
-        (Some(sd), proj) => engine::resolve_threat_intel_state_dir(proj, Some(sd)).ok(),
-        (None, Some(proj)) => engine::peek_existing_state_dir(proj),
+        (Some(sd), proj) => peek_state_dir_no_create(proj, Some(sd), true)?,
+        (None, Some(proj)) => peek_state_dir_no_create(Some(proj), None, false)?,
         (None, None) => None,
     };
 
-    let allow_latest_fallback = explicit_project.is_none() && explicit_state.is_none();
-    let resp = with_cached_entry_for_ui(
+    let allow_latest_fallback = proj_opt.is_none() && explicit_state.is_none();
+    let requested_framework = if kind == "crosswalk" {
+        opt_str(args, "framework")
+    } else {
+        None
+    };
+    let resp = with_cached_entry_for_ui_scoped(
         resolved_state.as_deref(),
         proj_opt.as_deref(),
         kind,
         requested_std,
+        requested_framework,
+        false,
         allow_latest_fallback,
         |entry_opt, avail_versions| {
             let Some(entry) = entry_opt else {
@@ -2383,7 +3448,7 @@ fn handle_ui_findings_page(args: &Value, active_root: Option<&Path>) -> Result<V
                             frameworks: extract_crosswalk_frameworks_summary(&cw.payload),
                             gap_summary: compact_gap_summary(&cw.payload),
                         });
-                        slice_crosswalk_page(&cw.payload, offset, limit, &filters)
+                        slice_crosswalk_page(&cw.payload, offset, limit, &filters, sort_spec)
                     } else {
                         (0, 0, 0, Vec::new())
                     }
@@ -2588,6 +3653,7 @@ fn is_safe_existing_dir_nofollow(dir: &Path) -> bool {
         && meta.is_dir()
         && !is_sensitive_secret_dir(&dir.to_string_lossy())
         && !path_inside_sensitive_dir(dir)
+        && !is_sensitive_system_dir_path(dir)
         && !path_has_git_component(dir)
 }
 
@@ -2606,40 +3672,25 @@ fn resolve_ui_state_target(
         None => None,
     };
 
-    let state_dir = match (&project, explicit_state) {
-        (Some(p), Some(sd)) => {
-            if create_dir {
-                Some(engine::resolve_state_dir(p, Some(sd))?)
-            } else {
-                let candidate = Path::new(sd.trim());
-                if candidate.is_absolute() && !candidate.is_dir() {
-                    None
-                } else {
-                    Some(engine::resolve_state_dir(p, Some(sd))?)
-                }
-            }
+    let state_dir = if create_dir {
+        match (&project, explicit_state) {
+            (Some(p), s) => Some(resolve_state_dir_checked(p, s)?),
+            (None, s) => Some(resolve_threat_intel_state_dir_checked(None, s)?),
         }
-        (Some(p), None) => {
-            if create_dir {
-                Some(engine::resolve_state_dir(p, None)?)
-            } else {
-                engine::peek_existing_state_dir(p)
-            }
-        }
-        (None, Some(sd)) => Some(engine::resolve_threat_intel_state_dir(None, Some(sd))?),
-        (None, None) => {
-            if create_dir {
-                Some(engine::resolve_threat_intel_state_dir(None, None)?)
-            } else {
-                None
-            }
-        }
+    } else {
+        peek_state_dir_no_create(project.as_deref(), explicit_state, false)?
     };
 
     Ok((project, state_dir))
 }
 
 fn read_ui_state_doc(state_dir: &Path) -> Result<Option<Map<String, Value>>, String> {
+    if !is_safe_existing_dir_nofollow(state_dir) {
+        return Err(format!(
+            "Refusing unsafe UI state directory `{}`.",
+            state_dir.display()
+        ));
+    }
     let path = state_dir.join(UI_STATE_FILENAME);
     if fs::symlink_metadata(&path).is_err() {
         return Ok(None);
@@ -2657,7 +3708,13 @@ fn read_ui_state_doc(state_dir: &Path) -> Result<Option<Map<String, Value>>, Str
 fn handle_ui_state_get(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
     let (project, state_dir) = resolve_ui_state_target(args, active_root, false)?;
     let doc = match state_dir.as_deref() {
-        Some(sd) => read_ui_state_doc(sd)?,
+        Some(sd) => {
+            let lock = ui_state_mutex_for(sd);
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            read_ui_state_doc(sd)?
+        }
         None => None,
     };
     let exists = doc.is_some();
@@ -2702,6 +3759,10 @@ fn handle_ui_state_get(args: &Value, active_root: Option<&Path>) -> Result<Value
 fn handle_ui_state_set(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
     let (project, state_opt) = resolve_ui_state_target(args, active_root, true)?;
     let state_dir = state_opt.ok_or_else(|| "Unable to resolve state directory.".to_string())?;
+    let lock = ui_state_mutex_for(&state_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut doc = read_ui_state_doc(&state_dir)?.unwrap_or_default();
 
     if let Some(presets) = args.get("savedPresets") {
@@ -2792,7 +3853,8 @@ fn collect_history_artifacts_in_dir(
         return;
     };
     let roots: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-    for entry in entries.flatten().take(max_entries) {
+    let mut local: Vec<DiscoveredArtifact> = Vec::new();
+    for entry in entries.flatten().take(4096) {
         let p = entry.path();
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
@@ -2823,7 +3885,7 @@ fn collect_history_artifacts_in_dir(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
         let canon = fs::canonicalize(&p).unwrap_or(p);
-        out.push(DiscoveredArtifact {
+        local.push(DiscoveredArtifact {
             path: canon.display().to_string(),
             kind,
             modified_secs: mtime_secs,
@@ -2831,6 +3893,13 @@ fn collect_history_artifacts_in_dir(
             size_bytes: meta.len(),
         });
     }
+    local.sort_by(|a, b| {
+        b.modified_secs
+            .cmp(&a.modified_secs)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    local.truncate(max_entries);
+    out.extend(local);
 }
 
 fn discover_git_refs(project: &Path, limit: usize, cancelled: Option<&AtomicBool>) -> Vec<String> {
@@ -2897,6 +3966,9 @@ fn query_posture_snapshots_sqlite(
     limit: usize,
     cancelled: Option<&AtomicBool>,
 ) -> Vec<Value> {
+    if !is_safe_existing_dir_nofollow(state_dir) {
+        return Vec::new();
+    }
     let db_path = state_dir.join("sessions.sqlite3");
     let Ok(meta) = fs::symlink_metadata(&db_path) else {
         return Vec::new();
@@ -3099,6 +4171,9 @@ fn collect_threat_model_files(
     files_out: &mut Vec<Value>,
     models_out: &mut Vec<Value>,
 ) {
+    if files_out.len() >= 16 {
+        return;
+    }
     if !is_safe_existing_dir_nofollow(dir) {
         return;
     }
@@ -3106,10 +4181,8 @@ fn collect_threat_model_files(
         return;
     };
     let roots = vec![project.to_path_buf()];
-    for entry in entries.flatten().take(64) {
-        if files_out.len() >= 16 {
-            break;
-        }
+    let mut candidates: Vec<(u64, String, PathBuf, bool, u64)> = Vec::new();
+    for entry in entries.flatten().take(4096) {
         let p = entry.path();
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
@@ -3145,15 +4218,22 @@ fn collect_threat_model_files(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
         let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        candidates.push((mtime, canon.display().to_string(), p, is_json, meta.len()));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (mtime, canon_str, raw_p, is_json, size_bytes) in candidates {
+        if files_out.len() >= 16 {
+            break;
+        }
         files_out.push(json!({
-            "path": canon.display().to_string(),
+            "path": canon_str,
             "format": if is_json { "json" } else { "md" },
             "modified_at": format_unix_secs_utc(mtime),
-            "size_bytes": meta.len(),
+            "size_bytes": size_bytes,
         }));
         if is_json
             && models_out.len() < 4
-            && let Ok(raw) = read_regular_nofollow_limited(&p, MAX_THREAT_MODEL_FILE_BYTES)
+            && let Ok(raw) = read_regular_nofollow_limited(&raw_p, MAX_THREAT_MODEL_FILE_BYTES)
             && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
         {
             let title = parsed
@@ -3167,13 +4247,54 @@ fn collect_threat_model_files(
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
             models_out.push(json!({
-                "path": canon.display().to_string(),
+                "path": canon_str,
                 "title": title,
                 "diagrams_count": diagrams,
                 "model": parsed,
             }));
         }
     }
+}
+
+fn is_actionable_domain_audit_item(item: &Value) -> bool {
+    if item.get("passed").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let status_lc = item
+        .get("status")
+        .or_else(|| item.get("verdict"))
+        .or_else(|| item.get("result"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(ref st) = status_lc {
+        if matches!(
+            st.as_str(),
+            "pass"
+                | "passed"
+                | "ok"
+                | "compliant"
+                | "satisfied"
+                | "not_applicable"
+                | "na"
+                | "n/a"
+                | "skipped"
+                | "skip"
+                | "info"
+        ) {
+            return false;
+        }
+        return true;
+    }
+    let sev_lc = item
+        .get("severity")
+        .or_else(|| item.get("max_severity"))
+        .or_else(|| item.get("risk_level"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    !matches!(
+        sev_lc.as_deref(),
+        Some("info" | "informational" | "none" | "ok")
+    )
 }
 
 fn handle_threat_model(
@@ -3186,17 +4307,19 @@ fn handle_threat_model(
     let project = engine::validate_project_dir(
         opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
     )?;
-    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let state_dir = resolve_state_dir_checked(&project, opt_str(args, "state_dir"))?;
     let scope = opt_str(args, "scope")
         .map(|s| reject_flag_injection("scope", s))
         .transpose()?;
     let refresh = opt_bool(args, "refresh") == Some(true);
 
-    let (cached_scan, cached_da) = with_cached_entry_for_ui(
+    let (cached_scan, cached_da) = with_cached_entry_for_ui_scoped(
         Some(&state_dir),
         Some(&project),
         "findings",
         None,
+        None,
+        true,
         false,
         |entry, _| match entry {
             Some(e) => (e.scan_or_gate.clone(), e.domain_audit.clone()),
@@ -3269,7 +4392,11 @@ fn handle_threat_model(
         combined_items.extend(arr.iter());
     }
     if let Some(ref da) = cached_da {
-        combined_items.extend(extract_array_slice(da, &["checks", "findings", "results"]).iter());
+        combined_items.extend(
+            extract_array_slice(da, &["checks", "findings", "results"])
+                .iter()
+                .filter(|item| is_actionable_domain_audit_item(item)),
+        );
     }
 
     let mut threat_candidates: Vec<(&Value, &'static str)> = Vec::new();
@@ -3288,10 +4415,14 @@ fn handle_threat_model(
     threat_candidates.sort_by(|(a, _), (b, _)| {
         let sa = a
             .get("severity")
+            .or_else(|| a.get("max_severity"))
+            .or_else(|| a.get("risk_level"))
             .and_then(Value::as_str)
             .map_or(0, severity_rank);
         let sb = b
             .get("severity")
+            .or_else(|| b.get("max_severity"))
+            .or_else(|| b.get("risk_level"))
             .and_then(Value::as_str)
             .map_or(0, severity_rank);
         sb.cmp(&sa)
@@ -3303,10 +4434,10 @@ fn handle_threat_model(
         .take(15)
         .map(|(item, stride)| {
             json!({
-                "id": item.get("id").cloned().unwrap_or(Value::Null),
+                "id": item.get("id").or_else(|| item.get("check_id")).cloned().unwrap_or(Value::Null),
                 "stride": stride,
-                "severity": item.get("severity").cloned().unwrap_or_else(|| json!("medium")),
-                "rule_id": item.get("rule_id").cloned().unwrap_or(Value::Null),
+                "severity": item.get("severity").or_else(|| item.get("risk_level")).cloned().unwrap_or_else(|| json!("medium")),
+                "rule_id": item.get("rule_id").or_else(|| item.get("check_id")).cloned().unwrap_or(Value::Null),
                 "cwe": item.get("cwe").cloned().unwrap_or(Value::Null),
                 "owasp": item.get("owasp").cloned().unwrap_or(Value::Null),
                 "llm_top10": item.get("llm_top10").cloned().unwrap_or(Value::Null),
@@ -4935,5 +6066,339 @@ exit 2
             assert_eq!(snaps[0]["asvs_pct"], 75.0);
             assert_eq!(snaps[0]["posture_score"], 82.5);
         }
+    }
+
+    #[test]
+    fn redteam_allowlist_and_verify_fix_custody_reject_wildcard_flags_and_traversal() {
+        assert!(validated_redteam_allowlist(&json!({}), false, false).is_ok());
+        assert!(validated_redteam_allowlist(&json!({ "no_sandbox": true }), false, true).is_ok());
+        assert!(validated_redteam_allowlist(&json!({ "probe_live": true }), true, false).is_err());
+        assert!(
+            validated_redteam_allowlist(
+                &json!({ "probe_live": true, "stdio_allowlist": [] }),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validated_redteam_allowlist(
+                &json!({ "probe_live": true, "stdio_allowlist": ["*"] }),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validated_redteam_allowlist(
+                &json!({ "probe_live": true, "stdio_allowlist": ["a,b"] }),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validated_redteam_allowlist(
+                &json!({ "probe_live": false, "stdio_allowlist": ["srv"] }),
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validated_redteam_allowlist(
+                &json!({ "no_sandbox": true, "stdio_allowlist": ["srv"] }),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validated_redteam_allowlist(
+                &json!({ "probe_live": true, "stdio_allowlist": ["safe-mcp"] }),
+                true,
+                false
+            )
+            .unwrap(),
+            vec!["safe-mcp".to_string()]
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let proj_a_raw = tmp.path().join("vf-proj-a");
+        let proj_b_raw = tmp.path().join("vf-proj-b");
+        let sd = tmp.path().join("vf-state");
+        fs::create_dir_all(&proj_a_raw).unwrap();
+        fs::create_dir_all(&proj_b_raw).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        let proj_a = fs::canonicalize(&proj_a_raw).unwrap();
+        let proj_b = fs::canonicalize(&proj_b_raw).unwrap();
+        fs::write(proj_a.join("-flag.js"), "eval(x)").unwrap();
+        fs::write(proj_a.join("ok.js"), "ok").unwrap();
+
+        assert!(validate_verify_fix_file("./-flag.js", &proj_a).is_err());
+        assert!(validate_verify_fix_file("../outside.js", &proj_a).is_err());
+        assert!(validate_verified_finding_pair("-bad-rule", "ok.js", &proj_a).is_err());
+        assert_eq!(
+            validate_verified_finding_pair("js/eval", "ok.js", &proj_a).unwrap(),
+            ("js/eval".to_string(), "ok.js".to_string())
+        );
+
+        cache_tool_payload(
+            &sd,
+            Some(&proj_a),
+            CacheKind::Scan,
+            &json!({
+                "findings": [{
+                    "id": "vf-isolated-1",
+                    "rule_id": "-tainted-rule",
+                    "file": "ok.js"
+                }]
+            }),
+        );
+        assert!(lookup_rule_and_file_from_cache(&sd, Some(&proj_b), "vf-isolated-1").is_none());
+        let hit = lookup_rule_and_file_from_cache(&sd, Some(&proj_a), "vf-isolated-1").unwrap();
+        assert!(validate_verified_finding_pair(&hit.0, &hit.1, &proj_a).is_err());
+    }
+
+    #[test]
+    fn https_feed_url_blocks_ssrf_and_windows_prefix_boundary() {
+        assert!(validate_https_feed_url("https://kev.example.com/feed.json").is_ok());
+        assert!(validate_https_feed_url("https://example.invalid/feed.json").is_ok());
+        assert!(validate_https_feed_url("https://1.1.1.1:8443/feed.json").is_ok());
+        assert!(validate_https_feed_url("https://[2606:4700:4700::1111]/feed.json").is_ok());
+
+        for bad in [
+            "http://example.com/feed.json",
+            "https://user:pass@example.com/feed.json",
+            "https://example.com\\@127.0.0.1/feed.json",
+            "https://localhost/feed.json",
+            "https://sub.localhost/feed.json",
+            "https://metadata/latest",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://service.internal/feed.json",
+            "https://printer.local/feed.json",
+            "https://127.0.0.1/feed.json",
+            "https://0.0.0.0/feed.json",
+            "https://10.0.0.1/feed.json",
+            "https://172.16.0.5/feed.json",
+            "https://192.168.1.1/feed.json",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.100.100.200/latest/meta-data/",
+            "https://100.64.0.1/feed.json",
+            "https://2130706433/feed.json",
+            "https://0x7f000001/feed.json",
+            "https://0177.0.0.1/feed.json",
+            "https://127.1/feed.json",
+            "https://[::1]/feed.json",
+            "https://[::]/feed.json",
+            "https://[::ffff:127.0.0.1]/feed.json",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[fe80::1]/feed.json",
+            "https://[fe80::1%eth0]/feed.json",
+            "https://[fc00::1]/feed.json",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://[64:ff9b::169.254.169.254]/feed.json",
+            "https://[2002:a9fe:a9fe::]/feed.json",
+            "https://example.com:0/feed.json",
+        ] {
+            assert!(
+                validate_https_feed_url(bad).is_err(),
+                "expected SSRF/invalid URL rejection for {bad}"
+            );
+        }
+
+        assert!(windows_slash_starts_with(
+            Path::new("C:\\Foo\\Sub\\file.txt"),
+            Path::new("\\\\?\\c:/foo")
+        ));
+        assert!(!windows_slash_starts_with(
+            Path::new("C:\\foo-bar\\file.txt"),
+            Path::new("C:\\foo")
+        ));
+    }
+
+    #[test]
+    fn stderr_and_engine_error_strip_ansi_osc_and_redact_secrets() {
+        let dirty = "\x1b[31mError\x1b[0m \x1b]8;;https://evil.test\x07link\x1b]8;;\x07 \
+            https://alice:hunter2@api.example.com/v1 Bearer topsecret123 \
+            token=ghp_0123456789abcdef0123456789abcdef0123 /home/bob/.ssh/id_rsa";
+        let warnings = sanitize_stderr_warnings(dirty);
+        assert_eq!(warnings.len(), 1);
+        let w = &warnings[0];
+        assert!(!w.contains('\x1b'));
+        assert!(!w.contains("hunter2"));
+        assert!(!w.contains("topsecret123"));
+        assert!(!w.contains("ghp_0123456789abcdef"));
+        assert!(!w.contains("id_rsa"));
+        assert!(w.contains("[REDACTED]"));
+        assert!(w.contains("[REDACTED_PATH]"));
+
+        let huge_stderr = format!(
+            "Prefix ghp_abcdefghijklmnopqrstuvwxyz0123456789 {}",
+            "z".repeat(4096)
+        );
+        let formatted = format_engine_status_error(2, "", &huge_stderr);
+        assert!(formatted.len() <= MAX_ENGINE_ERROR_BYTES);
+        assert!(!formatted.contains("ghp_abcdefghijklmnopqrstuvwxyz"));
+    }
+
+    #[test]
+    fn readonly_ui_tools_do_not_create_state_dirs_and_serialize_concurrent_writes() {
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("ro-proj");
+        fs::create_dir_all(&proj_raw).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+        let fake_home = tmp.path().join("home");
+        let fake_xdg = tmp.path().join("xdg-state");
+        fs::create_dir_all(&fake_home).unwrap();
+        let mut env = engine::env::mock::MockEnv::new(&proj, &proj.join("bin/cockpit"));
+        env.set("HOME", &fake_home);
+        env.set("XDG_STATE_HOME", &fake_xdg);
+
+        let absent_sd = tmp.path().join("absent-explicit-state");
+        assert!(
+            peek_state_dir_no_create_with_env(
+                None,
+                Some(&absent_sd.to_string_lossy()),
+                false,
+                &env
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!absent_sd.exists());
+        assert!(
+            peek_state_dir_no_create_with_env(Some(&proj), None, false, &env)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!fake_xdg.exists());
+
+        assert!(peek_state_dir_no_create_with_env(None, Some("/etc/appsec"), true, &env).is_err());
+        assert!(
+            peek_state_dir_no_create_with_env(
+                None,
+                Some(&proj.join(".git/state").to_string_lossy()),
+                true,
+                &env
+            )
+            .is_err()
+        );
+        let repo_with_git = tmp.path().join("other-git-repo");
+        fs::create_dir_all(repo_with_git.join(".git")).unwrap();
+        assert!(
+            peek_state_dir_no_create_with_env(
+                None,
+                Some(&repo_with_git.join("sub").to_string_lossy()),
+                true,
+                &env
+            )
+            .is_err()
+        );
+
+        let global_sd = resolve_threat_intel_state_dir_checked_with_env(None, None, &env).unwrap();
+        assert!(global_sd.is_dir());
+        assert_eq!(
+            peek_state_dir_no_create_with_env(None, None, false, &env).unwrap(),
+            Some(global_sd)
+        );
+
+        let race_sd = tmp.path().join("race-state");
+        fs::create_dir_all(&race_sd).unwrap();
+        std::thread::scope(|scope| {
+            for idx in 0..8usize {
+                let p_ref = &proj;
+                let s_ref = &race_sd;
+                scope.spawn(move || {
+                    let args = match idx % 3 {
+                        0 => json!({ "project": p_ref, "state_dir": s_ref, "savedPresets": [{ "id": format!("p-{idx}"), "name": "N" }] }),
+                        1 => json!({ "project": p_ref, "state_dir": s_ref, "gatePolicy": { "fail_on": "high", "fail_on_kev": true } }),
+                        _ => json!({ "project": p_ref, "state_dir": s_ref, "uiPrefs": { "idx": idx } }),
+                    };
+                    handle_ui_state_set(&args, None).unwrap();
+                });
+            }
+        });
+        let final_doc = read_ui_state_doc(&race_sd).unwrap().unwrap();
+        assert!(final_doc.contains_key("savedPresets"));
+        assert!(final_doc.contains_key("gatePolicy"));
+        assert!(final_doc.contains_key("uiPrefs"));
+    }
+
+    #[test]
+    fn ui_findings_page_crosswalk_sorting_active_root_isolation_and_threat_model_filters() {
+        let tmp = TempDir::new().unwrap();
+        let proj_a_raw = tmp.path().join("iso-proj-a");
+        let proj_b_raw = tmp.path().join("iso-proj-b");
+        let sd_a = tmp.path().join("iso-sd-a");
+        fs::create_dir_all(&proj_a_raw).unwrap();
+        fs::create_dir_all(&proj_b_raw).unwrap();
+        fs::create_dir_all(&sd_a).unwrap();
+        let proj_a = fs::canonicalize(&proj_a_raw).unwrap();
+        let proj_b = fs::canonicalize(&proj_b_raw).unwrap();
+
+        cache_tool_payload(
+            &sd_a,
+            Some(&proj_a),
+            CacheKind::Scan,
+            &json!({ "findings": [{ "id": "a-1", "severity": "critical", "rule_id": "r1" }] }),
+        );
+        // With `active_root = Some(&proj_b)` (unscanned), ui_findings_page must NOT fall back to proj_a.
+        let miss_b =
+            handle_ui_findings_page(&json!({ "kind": "findings" }), Some(&proj_b)).unwrap();
+        assert_eq!(miss_b["cached"], false);
+        assert_eq!(miss_b["items"], json!([]));
+
+        // Crosswalk sorting + post-budget warnings attachment.
+        let cw = finalize_crosswalk_payload_with_warnings(
+            &json!({
+                "ok": true,
+                "standard_version": "asvs_v5",
+                "frameworks": [{
+                    "id": "soc2",
+                    "title": "SOC 2",
+                    "controls": [
+                        { "control_id": "CC9", "status": "fail", "severity": "low" },
+                        { "control_id": "CC1", "status": "fail", "severity": "critical" },
+                    ]
+                }]
+            })
+            .to_string(),
+            &sd_a,
+            &proj_a,
+            0,
+            &json!({ "project": proj_a, "framework": "soc2", "standard": "asvs_v5" }),
+            &["sample-warning".to_string()],
+        );
+        assert_eq!(cw["warnings"], json!(["sample-warning"]));
+        let sorted_cw = handle_ui_findings_page(
+            &json!({
+                "project": proj_a,
+                "state_dir": sd_a,
+                "kind": "crosswalk",
+                "standard": "asvs_v5",
+                "framework": "soc2",
+                "sort": "severity",
+                "sort_dir": "desc"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sorted_cw["cached"], true);
+        assert_eq!(sorted_cw["items"][0]["control_id"], "CC1");
+
+        // Passing/info domain audit checks do not count as actionable threats.
+        assert!(!is_actionable_domain_audit_item(
+            &json!({ "check_id": "c1", "passed": true, "severity": "high" })
+        ));
+        assert!(!is_actionable_domain_audit_item(
+            &json!({ "check_id": "c2", "status": "pass", "severity": "medium" })
+        ));
+        assert!(!is_actionable_domain_audit_item(
+            &json!({ "check_id": "c3", "severity": "info" })
+        ));
+        assert!(is_actionable_domain_audit_item(
+            &json!({ "check_id": "c4", "status": "warn", "severity": "medium" })
+        ));
     }
 }
