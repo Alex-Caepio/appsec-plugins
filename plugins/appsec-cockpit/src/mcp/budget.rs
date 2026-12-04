@@ -3,19 +3,67 @@
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
+    fs,
     path::Path,
     sync::{LazyLock, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+fn cache_path_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
 
 pub(super) const MAX_STRUCTURED_BYTES: usize = 768 * 1024;
 pub(super) const MAX_CACHE_ENTRIES: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(super) enum CacheKind<'a> {
+    Scan,
+    Sarif,
+    Gate,
+    Portfolio,
+    Crosswalk(&'a str),
+    DomainAudit,
+    Redteam,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedCrosswalk {
+    pub standard_version: String,
+    pub payload: Value,
+    pub cached_at: String,
+}
 
 #[derive(Clone, Default)]
 pub(super) struct CachedEntry {
     pub state_dir: String,
     pub project: Option<String>,
     pub scan_or_gate: Option<Value>,
+    pub scan_source_tool: Option<String>,
+    pub scan_cached_at: Option<String>,
+    pub sarif: Option<Value>,
+    pub sarif_cached_at: Option<String>,
+    pub gate: Option<Value>,
+    pub gate_cached_at: Option<String>,
     pub portfolio: Option<Value>,
+    pub portfolio_cached_at: Option<String>,
+    pub crosswalks: HashMap<String, CachedCrosswalk>,
+    pub latest_crosswalk_version: Option<String>,
+    pub domain_audit: Option<Value>,
+    pub domain_audit_cached_at: Option<String>,
+    pub redteam: Option<Value>,
+    pub redteam_cached_at: Option<String>,
+}
+
+impl CachedEntry {
+    pub(super) fn available_crosswalk_versions(&self) -> Vec<String> {
+        let mut versions: Vec<String> = self.crosswalks.keys().cloned().collect();
+        versions.sort();
+        versions
+    }
 }
 
 #[derive(Default)]
@@ -24,10 +72,111 @@ struct SessionCache {
     entries: HashMap<String, CachedEntry>,
     latest_scan_key: Option<String>,
     latest_portfolio_key: Option<String>,
+    latest_crosswalk_key: Option<String>,
+    latest_domain_audit_key: Option<String>,
+    latest_redteam_key: Option<String>,
 }
 
 static SESSION_CACHE: LazyLock<Mutex<SessionCache>> =
     LazyLock::new(|| Mutex::new(SessionCache::default()));
+
+pub(super) fn format_unix_secs_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Proleptic Gregorian civil date from Unix day count (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub(super) fn current_utc_iso_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format_unix_secs_utc(secs)
+}
+
+fn sarif_level_to_severity(level: Option<&str>) -> &'static str {
+    match level.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("error") => "high",
+        Some("warning") => "medium",
+        Some("note") => "low",
+        Some("none") => "info",
+        _ => "medium",
+    }
+}
+
+/// Convert a SARIF 2.1.0 report into a lightweight scan summary payload for UI paging
+/// when no richer JSON scan has been cached yet.
+fn sarif_to_findings_summary(sarif: &Value, state_dir: &Path, project: Option<&Path>) -> Value {
+    let mut findings = Vec::new();
+    if let Some(runs) = sarif.get("runs").and_then(Value::as_array) {
+        for run in runs {
+            let driver_name = run
+                .pointer("/tool/driver/name")
+                .and_then(Value::as_str)
+                .unwrap_or("sarif");
+            if let Some(results) = run.get("results").and_then(Value::as_array) {
+                for (idx, res) in results.iter().enumerate() {
+                    let rule_id = res
+                        .get("ruleId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("sarif.finding");
+                    let sev = sarif_level_to_severity(res.get("level").and_then(Value::as_str));
+                    let file = res
+                        .pointer("/locations/0/physicalLocation/artifactLocation/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-");
+                    let line = res
+                        .pointer("/locations/0/physicalLocation/region/startLine")
+                        .and_then(Value::as_u64);
+                    let msg = res
+                        .pointer("/message/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mut item = json!({
+                        "id": format!("sarif-{idx}"),
+                        "rule_id": rule_id,
+                        "severity": sev,
+                        "file": file,
+                        "source_tool": driver_name,
+                        "title": msg,
+                    });
+                    if let Some(l) = line
+                        && let Some(m) = item.as_object_mut()
+                    {
+                        m.insert("line".to_string(), json!(l));
+                    }
+                    findings.push(item);
+                }
+            }
+        }
+    }
+    let count = findings.len();
+    let severity_counts = compute_severity_counts(&findings);
+    json!({
+        "ok": true,
+        "format": "sarif",
+        "state_dir": state_dir.display().to_string(),
+        "project": project.map(|p| p.display().to_string()),
+        "findings_count": count,
+        "severity_counts": severity_counts,
+        "findings": findings,
+    })
+}
 
 impl SessionCache {
     fn touch(&mut self, key: &str) {
@@ -47,9 +196,19 @@ impl SessionCache {
             if self.latest_portfolio_key.as_deref() == Some(oldest.as_str()) {
                 self.latest_portfolio_key = None;
             }
+            if self.latest_crosswalk_key.as_deref() == Some(oldest.as_str()) {
+                self.latest_crosswalk_key = None;
+            }
+            if self.latest_domain_audit_key.as_deref() == Some(oldest.as_str()) {
+                self.latest_domain_audit_key = None;
+            }
+            if self.latest_redteam_key.as_deref() == Some(oldest.as_str()) {
+                self.latest_redteam_key = None;
+            }
         }
     }
 
+    #[cfg(test)]
     fn insert_payload(
         &mut self,
         state_dir: &Path,
@@ -57,8 +216,29 @@ impl SessionCache {
         is_portfolio: bool,
         payload: &Value,
     ) {
-        let key = state_dir.display().to_string();
-        let proj_str = project.map(|p| p.display().to_string());
+        let kind = if is_portfolio {
+            CacheKind::Portfolio
+        } else if payload.get("blocked").is_some()
+            || payload.get("gate_passed").is_some()
+            || payload.get("decision").is_some()
+        {
+            CacheKind::Gate
+        } else {
+            CacheKind::Scan
+        };
+        self.insert_with_kind(state_dir, project, kind, payload);
+    }
+
+    fn insert_with_kind(
+        &mut self,
+        state_dir: &Path,
+        project: Option<&Path>,
+        kind: CacheKind<'_>,
+        payload: &Value,
+    ) {
+        let key = cache_path_key(state_dir);
+        let proj_str = project.map(cache_path_key);
+        let now_iso = current_utc_iso_timestamp();
         if !self.entries.contains_key(&key) {
             self.evict_lru_if_full();
         }
@@ -78,12 +258,63 @@ impl SessionCache {
                 .and_then(Value::as_str)
                 .map(str::to_string);
         }
-        if is_portfolio {
-            entry.portfolio = Some(payload.clone());
-            self.latest_portfolio_key = Some(key);
-        } else {
-            entry.scan_or_gate = Some(payload.clone());
-            self.latest_scan_key = Some(key);
+        match kind {
+            CacheKind::Scan => {
+                entry.scan_or_gate = Some(payload.clone());
+                entry.scan_source_tool = Some("appsec_scan".to_string());
+                entry.scan_cached_at = Some(now_iso);
+                self.latest_scan_key = Some(key);
+            }
+            CacheKind::Sarif => {
+                entry.sarif = Some(payload.clone());
+                entry.sarif_cached_at = Some(now_iso.clone());
+                if entry.scan_or_gate.is_none() {
+                    entry.scan_or_gate =
+                        Some(sarif_to_findings_summary(payload, state_dir, project));
+                    entry.scan_source_tool = Some("appsec_scan_sarif".to_string());
+                    entry.scan_cached_at = Some(now_iso);
+                    self.latest_scan_key = Some(key);
+                }
+            }
+            CacheKind::Gate => {
+                entry.gate = Some(payload.clone());
+                entry.gate_cached_at = Some(now_iso.clone());
+                let has_findings = payload.get("findings").and_then(Value::as_array).is_some();
+                if entry.scan_or_gate.is_none() || has_findings {
+                    entry.scan_or_gate = Some(payload.clone());
+                    entry.scan_source_tool = Some("appsec_gate".to_string());
+                    entry.scan_cached_at = Some(now_iso);
+                }
+                self.latest_scan_key = Some(key);
+            }
+            CacheKind::Portfolio => {
+                entry.portfolio = Some(payload.clone());
+                entry.portfolio_cached_at = Some(now_iso);
+                self.latest_portfolio_key = Some(key);
+            }
+            CacheKind::Crosswalk(std_ver) => {
+                let ver = std_ver.to_string();
+                entry.crosswalks.insert(
+                    ver.clone(),
+                    CachedCrosswalk {
+                        standard_version: ver.clone(),
+                        payload: payload.clone(),
+                        cached_at: now_iso,
+                    },
+                );
+                entry.latest_crosswalk_version = Some(ver);
+                self.latest_crosswalk_key = Some(key);
+            }
+            CacheKind::DomainAudit => {
+                entry.domain_audit = Some(payload.clone());
+                entry.domain_audit_cached_at = Some(now_iso);
+                self.latest_domain_audit_key = Some(key);
+            }
+            CacheKind::Redteam => {
+                entry.redteam = Some(payload.clone());
+                entry.redteam_cached_at = Some(now_iso);
+                self.latest_redteam_key = Some(key);
+            }
         }
     }
 
@@ -92,12 +323,12 @@ impl SessionCache {
         state_dir: &Path,
         finding_id: &str,
     ) -> Option<(String, String)> {
-        let key = state_dir.display().to_string();
+        let key = cache_path_key(state_dir);
         if self.entries.contains_key(&key) {
             self.touch(&key);
         }
         let entry = self.entries.get(&key)?;
-        let scan_val = entry.scan_or_gate.as_ref()?;
+        let scan_val = entry.scan_or_gate.as_ref().or(entry.gate.as_ref())?;
         let findings = scan_val.get("findings").and_then(Value::as_array)?;
         let f = findings.iter().find(|f| {
             f["id"].as_str() == Some(finding_id)
@@ -116,25 +347,99 @@ impl SessionCache {
         Some((rule.to_string(), file.to_string()))
     }
 
+    fn entry_has_kind(entry: &CachedEntry, kind: &str, crosswalk_std: Option<&str>) -> bool {
+        match kind {
+            "portfolio" => entry.portfolio.is_some(),
+            "crosswalk" => match crosswalk_std {
+                Some(std_ver) => entry.crosswalks.contains_key(std_ver),
+                None => !entry.crosswalks.is_empty(),
+            },
+            "domain_audit" => entry.domain_audit.is_some(),
+            "redteam" => entry.redteam.is_some(),
+            _ => entry.scan_or_gate.is_some(),
+        }
+    }
+
+    fn entry_matches_project(entry: &CachedEntry, proj_str: &str, kind: &str) -> bool {
+        if entry.project.as_deref() == Some(proj_str) {
+            return true;
+        }
+        if kind == "portfolio"
+            && let Some(projects) = entry
+                .portfolio
+                .as_ref()
+                .and_then(|p| p.get("projects"))
+                .and_then(Value::as_array)
+        {
+            return projects.iter().any(|row| {
+                row.get("path")
+                    .or_else(|| row.get("project"))
+                    .and_then(Value::as_str)
+                    == Some(proj_str)
+            });
+        }
+        false
+    }
+
+    #[cfg(test)]
     fn resolve_for_ui(
         &mut self,
         resolved_state: Option<&Path>,
         project: Option<&Path>,
         kind: &str,
-    ) -> Option<CachedEntry> {
-        let matched_key = resolved_state
-            .map(|sd| sd.display().to_string())
-            .filter(|k| self.entries.contains_key(k))
+    ) -> Option<&CachedEntry> {
+        self.resolve_for_ui_with_options(resolved_state, project, kind, None, project.is_none())
+    }
+
+    #[cfg(test)]
+    fn resolve_for_ui_with_options(
+        &mut self,
+        resolved_state: Option<&Path>,
+        project: Option<&Path>,
+        kind: &str,
+        crosswalk_std: Option<&str>,
+        allow_latest_fallback: bool,
+    ) -> Option<&CachedEntry> {
+        let key = self.resolve_key_for_ui(
+            resolved_state,
+            project,
+            kind,
+            crosswalk_std,
+            allow_latest_fallback,
+        )?;
+        self.touch(&key);
+        self.entries.get(&key)
+    }
+
+    fn resolve_key_for_ui(
+        &self,
+        resolved_state: Option<&Path>,
+        project: Option<&Path>,
+        kind: &str,
+        crosswalk_std: Option<&str>,
+        allow_latest_fallback: bool,
+    ) -> Option<String> {
+        let proj_str = project.map(cache_path_key);
+        resolved_state
+            .map(cache_path_key)
+            .filter(|k| {
+                self.entries.get(k).is_some_and(|e| {
+                    Self::entry_has_kind(e, kind, crosswalk_std)
+                        && match proj_str.as_deref() {
+                            Some(ps) => {
+                                Self::entry_matches_project(e, ps, kind) || e.project.is_none()
+                            }
+                            None => true,
+                        }
+                })
+            })
             .or_else(|| {
-                project.and_then(|proj| {
-                    let p_str = proj.display().to_string();
+                proj_str.as_deref().and_then(|p_str| {
                     self.order.iter().rev().find_map(|k| {
                         let e = self.entries.get(k)?;
-                        let has_kind = match kind {
-                            "portfolio" => e.portfolio.is_some(),
-                            _ => e.scan_or_gate.is_some(),
-                        };
-                        if has_kind && e.project.as_deref() == Some(p_str.as_str()) {
+                        if Self::entry_has_kind(e, kind, crosswalk_std)
+                            && Self::entry_matches_project(e, p_str, kind)
+                        {
                             Some(k.clone())
                         } else {
                             None
@@ -143,17 +448,45 @@ impl SessionCache {
                 })
             })
             .or_else(|| {
-                if kind == "portfolio" {
-                    self.latest_portfolio_key.clone()
-                } else {
-                    self.latest_scan_key.clone()
+                if !allow_latest_fallback {
+                    return None;
                 }
-            })?;
-        self.touch(&matched_key);
-        self.entries.get(&matched_key).cloned()
+                let primary = match kind {
+                    "portfolio" => self.latest_portfolio_key.clone(),
+                    "crosswalk" => self.latest_crosswalk_key.clone(),
+                    "domain_audit" => self.latest_domain_audit_key.clone(),
+                    "redteam" => self.latest_redteam_key.clone(),
+                    _ => self.latest_scan_key.clone(),
+                };
+                primary
+                    .filter(|k| {
+                        self.entries
+                            .get(k)
+                            .is_some_and(|e| Self::entry_has_kind(e, kind, crosswalk_std))
+                    })
+                    .or_else(|| {
+                        self.order.iter().rev().find_map(|k| {
+                            let e = self.entries.get(k)?;
+                            Self::entry_has_kind(e, kind, crosswalk_std).then(|| k.clone())
+                        })
+                    })
+            })
     }
 }
 
+pub(super) fn cache_tool_payload(
+    state_dir: &Path,
+    project: Option<&Path>,
+    kind: CacheKind<'_>,
+    payload: &Value,
+) {
+    let mut cache = SESSION_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert_with_kind(state_dir, project, kind, payload);
+}
+
+#[cfg(test)]
 pub(super) fn cache_payload(
     state_dir: &Path,
     project: Option<&Path>,
@@ -176,15 +509,91 @@ pub(super) fn lookup_rule_and_file_from_cache(
     cache.lookup_rule_and_file(state_dir, finding_id)
 }
 
-pub(super) fn resolve_cached_entry_for_ui(
+/// Inspect and slice a cached UI entry strictly by reference under `SESSION_CACHE` lock
+/// without cloning the `CachedEntry` or full payload arrays.
+pub(super) fn with_cached_entry_for_ui<R>(
     resolved_state: Option<&Path>,
     project: Option<&Path>,
     kind: &str,
-) -> Option<CachedEntry> {
+    crosswalk_std: Option<&str>,
+    allow_latest_fallback: bool,
+    f: impl FnOnce(Option<&CachedEntry>, &[String]) -> R,
+) -> R {
     let mut cache = SESSION_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.resolve_for_ui(resolved_state, project, kind)
+    let matched_key = cache.resolve_key_for_ui(
+        resolved_state,
+        project,
+        kind,
+        crosswalk_std,
+        allow_latest_fallback,
+    );
+    if let Some(key) = matched_key {
+        cache.touch(&key);
+        let entry = cache.entries.get(&key);
+        let avail = if kind == "crosswalk" {
+            entry
+                .map(CachedEntry::available_crosswalk_versions)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        f(entry, &avail)
+    } else {
+        let avail = if kind == "crosswalk" && crosswalk_std.is_some() {
+            cache
+                .resolve_key_for_ui(
+                    resolved_state,
+                    project,
+                    "crosswalk",
+                    None,
+                    allow_latest_fallback,
+                )
+                .and_then(|k| cache.entries.get(&k))
+                .map(CachedEntry::available_crosswalk_versions)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        f(None, &avail)
+    }
+}
+
+pub(super) fn build_compact_gate_summary(gate: &Value, cached_at: Option<&str>) -> Value {
+    let mut map = Map::new();
+    for key in [
+        "gate_passed",
+        "blocked",
+        "exit_code",
+        "decision",
+        "counts",
+        "policy",
+    ] {
+        if let Some(v) = gate.get(key)
+            && !v.is_null()
+        {
+            map.insert(key.to_string(), v.clone());
+        }
+    }
+    let explicit_vc = gate
+        .get("violations_count")
+        .or_else(|| gate.get("total_violations"))
+        .filter(|v| !v.is_null());
+    if let Some(violations) = gate.get("violations").and_then(Value::as_array) {
+        let count_val = explicit_vc
+            .cloned()
+            .unwrap_or_else(|| json!(violations.len()));
+        map.insert("violations_count".to_string(), count_val);
+        let preview: Vec<Value> = violations.iter().take(10).cloned().collect();
+        map.insert("violations".to_string(), Value::Array(preview));
+    } else if let Some(vc) = explicit_vc {
+        map.insert("violations_count".to_string(), vc.clone());
+    }
+    if let Some(ts) = cached_at {
+        map.insert("cached_at".to_string(), json!(ts));
+    }
+    Value::Object(map)
 }
 
 pub(super) fn severity_rank(sev: &str) -> u8 {
@@ -208,30 +617,124 @@ pub(super) fn value_contains_icase(val: &Value, needle_lc: &str) -> bool {
     }
 }
 
-pub(super) fn filter_findings_payload(mut val: Value, args: &Value) -> Value {
-    let summary_only = args.get("summary_only").and_then(Value::as_bool) == Some(true);
-    let min_sev = args
-        .get("min_severity")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(severity_rank);
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+const LARGE_STR_FIELDS: &[&str] = &[
+    "markdown",
+    "markdown_report",
+    "template",
+    "raw_output",
+    "diff",
+    "patch",
+    "patch_diff",
+    "stdout",
+    "stderr",
+];
 
+#[derive(Clone, Copy)]
+struct FilterArgs {
+    summary_only: bool,
+    min_sev: Option<u8>,
+    limit: Option<usize>,
+    offset: usize,
+}
+
+impl FilterArgs {
+    fn parse(args: &Value) -> Self {
+        let summary_only = args.get("summary_only").and_then(Value::as_bool) == Some(true);
+        let min_sev = args
+            .get("min_severity")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(severity_rank);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        Self {
+            summary_only,
+            min_sev,
+            limit,
+            offset,
+        }
+    }
+
+    fn has_controls(self) -> bool {
+        self.summary_only || self.min_sev.is_some() || self.limit.is_some() || self.offset > 0
+    }
+}
+
+pub(super) fn compute_severity_counts(items: &[Value]) -> Value {
+    let mut critical = 0u64;
+    let mut high = 0u64;
+    let mut medium = 0u64;
+    let mut low = 0u64;
+    let mut info = 0u64;
+
+    for item in items {
+        if let Some(sev) = item.get("severity").and_then(Value::as_str) {
+            match sev.trim().to_ascii_lowercase().as_str() {
+                "critical" => critical += 1,
+                "high" => high += 1,
+                "medium" => medium += 1,
+                "low" => low += 1,
+                "info" => info += 1,
+                _ => {}
+            }
+        }
+    }
+
+    json!({
+        "critical": critical,
+        "high": high,
+        "medium": medium,
+        "low": low,
+        "info": info,
+    })
+}
+
+fn item_matches_min_severity(item: &Value, min_rank: u8) -> bool {
+    let sev = item
+        .get("severity")
+        .or_else(|| item.get("max_severity"))
+        .or_else(|| item.get("risk_level"))
+        .and_then(Value::as_str);
+    sev.is_none_or(|s| severity_rank(s) >= min_rank)
+}
+
+fn compute_slice_window(
+    total: usize,
+    filtered_total: usize,
+    opts: FilterArgs,
+) -> (usize, usize, bool) {
+    if opts.summary_only {
+        (0, 0, total > 0)
+    } else {
+        let start = opts.offset.min(filtered_total);
+        let end = match opts.limit {
+            Some(lim) => start.saturating_add(lim).min(filtered_total),
+            None => filtered_total,
+        };
+        let truncated = start > 0 || end < filtered_total || filtered_total < total;
+        (start, end, truncated)
+    }
+}
+
+pub(super) fn filter_findings_payload(mut val: Value, args: &Value) -> Value {
+    let opts = FilterArgs::parse(args);
     let Some(orig_findings) = val.get("findings").and_then(Value::as_array).cloned() else {
         return enforce_payload_budget(val);
     };
     let total_findings = orig_findings.len();
-    let has_controls = summary_only || min_sev.is_some() || limit.is_some() || offset > 0;
-    if !has_controls {
+    let severity_counts = compute_severity_counts(&orig_findings);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("severity_counts".to_string(), severity_counts);
+    }
+    if !opts.has_controls() {
         return enforce_payload_budget(val);
     }
 
-    let mut filtered: Vec<Value> = if let Some(min_rank) = min_sev {
+    let mut filtered: Vec<Value> = if let Some(min_rank) = opts.min_sev {
         orig_findings
             .into_iter()
             .filter(|f| {
@@ -244,16 +747,11 @@ pub(super) fn filter_findings_payload(mut val: Value, args: &Value) -> Value {
     };
     let filtered_total = filtered.len();
 
-    let (slice, truncated) = if summary_only {
-        (Vec::new(), total_findings > 0)
+    let (start, end, truncated) = compute_slice_window(total_findings, filtered_total, opts);
+    let slice: Vec<Value> = if opts.summary_only {
+        Vec::new()
     } else {
-        let start = offset.min(filtered_total);
-        let end = match limit {
-            Some(lim) => start.saturating_add(lim).min(filtered_total),
-            None => filtered_total,
-        };
-        let is_trunc = start > 0 || end < filtered_total || filtered_total < total_findings;
-        (filtered.drain(start..end).collect(), is_trunc)
+        filtered.drain(start..end).collect()
     };
     let returned = slice.len();
 
@@ -262,16 +760,18 @@ pub(super) fn filter_findings_payload(mut val: Value, args: &Value) -> Value {
         obj.insert("total_findings".to_string(), json!(total_findings));
         obj.insert("filtered_findings".to_string(), json!(filtered_total));
         obj.insert("returned_findings".to_string(), json!(returned));
-        if offset > 0 {
-            obj.insert("offset".to_string(), json!(offset));
+        if opts.offset > 0 {
+            obj.insert("offset".to_string(), json!(opts.offset));
         }
-        if summary_only {
+        if opts.summary_only {
             obj.insert("summary_only".to_string(), json!(true));
             if let Some(sa) = obj.get_mut("secret_audit").and_then(Value::as_object_mut)
                 && let Some(receipts) = sa.get("receipts").and_then(Value::as_array)
             {
                 let count = receipts.len();
-                sa.insert("receipts_count".to_string(), json!(count));
+                sa.entry("receipts_count").or_insert_with(|| json!(count));
+                sa.entry("total_receipts").or_insert_with(|| json!(count));
+                sa.insert("returned_receipts".to_string(), json!(0));
                 sa.insert("receipts".to_string(), json!([]));
             }
         }
@@ -284,63 +784,148 @@ pub(super) fn filter_findings_payload(mut val: Value, args: &Value) -> Value {
     enforce_payload_budget(val)
 }
 
-pub(super) fn filter_named_array_payload(mut val: Value, key: &str, args: &Value) -> Value {
-    let summary_only = args.get("summary_only").and_then(Value::as_bool) == Some(true);
-    let min_sev = args
-        .get("min_severity")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(severity_rank);
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+fn has_nested_framework_controls(val: &Value) -> bool {
+    val.get("frameworks")
+        .and_then(Value::as_array)
+        .is_some_and(|fws| {
+            fws.is_empty()
+                || fws
+                    .iter()
+                    .any(|fw| fw.get("controls").and_then(Value::as_array).is_some())
+        })
+}
 
+fn filter_nested_frameworks_controls(mut val: Value, opts: FilterArgs) -> Value {
+    let Some(orig_fws) = val.get("frameworks").and_then(Value::as_array).cloned() else {
+        return enforce_payload_budget(val);
+    };
+    let mut total = 0usize;
+    let mut filtered_total = 0usize;
+    let mut per_fw: Vec<Option<(usize, Vec<Value>)>> = Vec::with_capacity(orig_fws.len());
+
+    for fw in &orig_fws {
+        if let Some(orig_controls) = fw.get("controls").and_then(Value::as_array) {
+            let orig_len = orig_controls.len();
+            total += orig_len;
+            let filtered_controls: Vec<Value> = if let Some(min_rank) = opts.min_sev {
+                orig_controls
+                    .iter()
+                    .filter(|item| item_matches_min_severity(item, min_rank))
+                    .cloned()
+                    .collect()
+            } else {
+                orig_controls.clone()
+            };
+            filtered_total += filtered_controls.len();
+            per_fw.push(Some((orig_len, filtered_controls)));
+        } else {
+            per_fw.push(None);
+        }
+    }
+
+    let (start, end, truncated) = compute_slice_window(total, filtered_total, opts);
+    let returned = if opts.summary_only {
+        0
+    } else {
+        end.saturating_sub(start)
+    };
+
+    if let Some(fws_mut) = val.get_mut("frameworks").and_then(Value::as_array_mut) {
+        let mut cursor = 0usize;
+        for (fw_val, slot) in fws_mut.iter_mut().zip(per_fw) {
+            let Some((orig_len, mut fw_filtered)) = slot else {
+                continue;
+            };
+            let len = fw_filtered.len();
+            let kept: Vec<Value> = if opts.summary_only {
+                Vec::new()
+            } else {
+                let local_start = start.saturating_sub(cursor).min(len);
+                let local_end = end.saturating_sub(cursor).min(len);
+                if local_start < local_end {
+                    fw_filtered.drain(local_start..local_end).collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            cursor += len;
+            let kept_len = kept.len();
+            if let Some(fw_obj) = fw_val.as_object_mut() {
+                fw_obj
+                    .entry("total_controls")
+                    .or_insert_with(|| json!(orig_len));
+                fw_obj.insert("returned_controls".to_string(), json!(kept_len));
+                fw_obj.insert("controls".to_string(), Value::Array(kept));
+            }
+        }
+    }
+
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("total_controls".to_string(), json!(total));
+        if opts.min_sev.is_some() {
+            obj.insert("filtered_controls".to_string(), json!(filtered_total));
+        }
+        obj.insert("returned_controls".to_string(), json!(returned));
+        if opts.offset > 0 {
+            obj.insert("offset".to_string(), json!(opts.offset));
+        }
+        if opts.summary_only {
+            obj.insert("summary_only".to_string(), json!(true));
+        }
+        obj.insert("truncated".to_string(), json!(truncated));
+        if truncated {
+            obj.insert("ui_page_available".to_string(), json!(true));
+        }
+    }
+
+    enforce_payload_budget(val)
+}
+
+pub(super) fn filter_named_array_payload(mut val: Value, key: &str, args: &Value) -> Value {
+    let opts = FilterArgs::parse(args);
     let Some(orig) = val.get(key).and_then(Value::as_array).cloned() else {
+        if key == "controls" && has_nested_framework_controls(&val) && opts.has_controls() {
+            return filter_nested_frameworks_controls(val, opts);
+        }
         return enforce_payload_budget(val);
     };
     let total = orig.len();
-    if !(summary_only || min_sev.is_some() || limit.is_some() || offset > 0) {
+    if !opts.has_controls() {
         return enforce_payload_budget(val);
     }
 
-    let mut filtered: Vec<Value> = if let Some(min_rank) = min_sev {
+    let mut filtered: Vec<Value> = if let Some(min_rank) = opts.min_sev {
         orig.into_iter()
-            .filter(|item| {
-                let sev = item
-                    .get("severity")
-                    .or_else(|| item.get("max_severity"))
-                    .or_else(|| item.get("risk_level"))
-                    .and_then(Value::as_str);
-                sev.is_none_or(|s| severity_rank(s) >= min_rank)
-            })
+            .filter(|item| item_matches_min_severity(item, min_rank))
             .collect()
     } else {
         orig
     };
     let filtered_total = filtered.len();
-    let (slice, truncated) = if summary_only {
-        (Vec::new(), total > 0)
+    let (start, end, truncated) = compute_slice_window(total, filtered_total, opts);
+    let slice: Vec<Value> = if opts.summary_only {
+        Vec::new()
     } else {
-        let start = offset.min(filtered_total);
-        let end = match limit {
-            Some(lim) => start.saturating_add(lim).min(filtered_total),
-            None => filtered_total,
-        };
-        (
-            filtered.drain(start..end).collect(),
-            start > 0 || end < filtered_total || filtered_total < total,
-        )
+        filtered.drain(start..end).collect()
     };
     let returned = slice.len();
     if let Some(obj) = val.as_object_mut() {
         obj.insert(key.to_string(), Value::Array(slice));
         obj.insert(format!("total_{key}"), json!(total));
         obj.insert(format!("returned_{key}"), json!(returned));
+        if opts.offset > 0 {
+            obj.insert("offset".to_string(), json!(opts.offset));
+        }
+        if opts.summary_only {
+            obj.insert("summary_only".to_string(), json!(true));
+        }
         obj.insert("truncated".to_string(), json!(truncated));
-        if truncated && key == "projects" {
+        if truncated
+            && matches!(
+                key,
+                "projects" | "controls" | "checks" | "probes" | "findings"
+            )
+        {
             obj.insert("ui_page_available".to_string(), json!(true));
         }
     }
@@ -376,19 +961,330 @@ pub(super) fn shrink_array_to_budget(
     Some((total, lo))
 }
 
-fn truncate_str_field(obj: &mut Map<String, Value>, field: &str, max_len: usize) {
-    if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::to_string)
-        && s.len() > max_len
-    {
-        let suffix = "\n... [truncated to fit 768 KiB MCP budget]";
-        let target = max_len.saturating_sub(suffix.len());
-        let mut end = target.min(s.len());
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
+fn set_frameworks_controls_cap(val: &mut Value, orig: &[Option<Vec<Value>>], cap: usize) {
+    let Some(fws) = val.get_mut("frameworks").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for (fw_val, slot) in fws.iter_mut().zip(orig.iter()) {
+        if let Some(orig_controls) = slot
+            && let Some(arr) = fw_val.get_mut("controls").and_then(Value::as_array_mut)
+        {
+            let take = cap.min(orig_controls.len());
+            *arr = orig_controls[..take].to_vec();
         }
-        let prefix = &s[..end];
-        obj.insert(field.to_string(), json!(format!("{prefix}{suffix}")));
+    }
+}
+
+fn apply_frameworks_metadata(
+    val: &mut Value,
+    orig: &[Option<Vec<Value>>],
+    cap: usize,
+    orig_total: usize,
+) -> usize {
+    let mut kept_total = 0usize;
+    if let Some(fws_mut) = val.get_mut("frameworks").and_then(Value::as_array_mut) {
+        for (fw_val, slot) in fws_mut.iter_mut().zip(orig.iter()) {
+            let Some(orig_controls) = slot else {
+                continue;
+            };
+            let kept_len = cap.min(orig_controls.len());
+            kept_total += kept_len;
+            if kept_len < orig_controls.len()
+                && let Some(fw_obj) = fw_val.as_object_mut()
+            {
+                fw_obj
+                    .entry("total_controls")
+                    .or_insert_with(|| json!(orig_controls.len()));
+                fw_obj.insert("returned_controls".to_string(), json!(kept_len));
+            }
+        }
+    }
+    if kept_total < orig_total
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.entry("total_controls")
+            .or_insert_with(|| json!(orig_total));
+        obj.insert("returned_controls".to_string(), json!(kept_total));
         obj.insert("truncated".to_string(), json!(true));
+        obj.insert("ui_page_available".to_string(), json!(true));
+    }
+    kept_total
+}
+
+fn shrink_crosswalk_frameworks_to_budget(val: &mut Value, max_bytes: usize) {
+    let Some(fws) = val.get("frameworks").and_then(Value::as_array) else {
+        return;
+    };
+    let orig: Vec<Option<Vec<Value>>> = fws
+        .iter()
+        .map(|fw| fw.get("controls").and_then(Value::as_array).cloned())
+        .collect();
+    let orig_total: usize = orig.iter().flatten().map(Vec::len).sum();
+    let max_len = orig.iter().flatten().map(Vec::len).max().unwrap_or(0);
+    if max_len == 0 {
+        return;
+    }
+
+    let mut lo = 0usize;
+    let mut hi = max_len;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        set_frameworks_controls_cap(val, &orig, mid);
+        if serde_json::to_vec(val).is_ok_and(|v| v.len() <= max_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    set_frameworks_controls_cap(val, &orig, lo);
+    apply_frameworks_metadata(val, &orig, lo, orig_total);
+
+    // Metadata fields inserted above can push a boundary-exact fit just over `max_bytes`.
+    while lo > 0 && serde_json::to_vec(val).is_ok_and(|v| v.len() > max_bytes) {
+        lo -= 1;
+        set_frameworks_controls_cap(val, &orig, lo);
+        apply_frameworks_metadata(val, &orig, lo, orig_total);
+    }
+}
+
+fn truncate_string_to_budget(s: &str, max_len: usize) -> Option<String> {
+    if s.len() <= max_len {
+        return None;
+    }
+    let suffix = "\n... [truncated to fit 768 KiB MCP budget]";
+    let target = max_len.saturating_sub(suffix.len());
+    let mut end = target.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{suffix}", &s[..end]))
+}
+
+fn truncate_str_field(obj: &mut Map<String, Value>, field: &str, max_len: usize) -> bool {
+    if let Some(s) = obj.get(field).and_then(Value::as_str)
+        && let Some(truncated) = truncate_string_to_budget(s, max_len)
+    {
+        obj.insert(field.to_string(), json!(truncated));
+        obj.insert("truncated".to_string(), json!(true));
+        return true;
+    }
+    false
+}
+
+fn truncate_oversized_strings_in_value(val: &mut Value, max_len: usize) -> bool {
+    match val {
+        Value::String(s) => {
+            if let Some(truncated) = truncate_string_to_budget(s, max_len) {
+                *s = truncated;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for item in arr.iter_mut() {
+                changed |= truncate_oversized_strings_in_value(item, max_len);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for v in map.values_mut() {
+                changed |= truncate_oversized_strings_in_value(v, max_len);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn max_nested_array_len(val: &Value) -> usize {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .map(max_nested_array_len)
+            .fold(arr.len(), usize::max),
+        Value::Object(map) => map.values().map(max_nested_array_len).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn cap_nested_arrays(val: &mut Value, cap: usize) {
+    match val {
+        Value::Array(arr) => {
+            if arr.len() > cap {
+                arr.truncate(cap);
+            }
+            for item in arr.iter_mut() {
+                cap_nested_arrays(item, cap);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                cap_nested_arrays(v, cap);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn shrink_feeds_object_to_budget(val: &mut Value, max_bytes: usize, force: bool) {
+    let Some(feeds_val) = val.get("feeds").filter(|v| v.is_object()) else {
+        return;
+    };
+    let orig_total = feeds_val.as_object().map_or(0, Map::len);
+    if orig_total == 0 {
+        return;
+    }
+    let feeds_bytes = serde_json::to_vec(feeds_val).map_or(0, |v| v.len());
+    if !force && feeds_bytes <= max_bytes / 4 {
+        return;
+    }
+
+    let mut modified = false;
+    if let Some(feeds_mut) = val.get_mut("feeds") {
+        modified |= truncate_oversized_strings_in_value(feeds_mut, 4096);
+    }
+
+    if serde_json::to_vec(val).is_ok_and(|v| v.len() > max_bytes) {
+        let max_arr = val.get("feeds").map_or(0, max_nested_array_len);
+        if max_arr > 0 {
+            let orig_feeds = val.get("feeds").cloned().expect("checked feeds object");
+            let mut lo = 0usize;
+            let mut hi = max_arr;
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if let Some(feeds_mut) = val.get_mut("feeds") {
+                    *feeds_mut = orig_feeds.clone();
+                    cap_nested_arrays(feeds_mut, mid);
+                }
+                if serde_json::to_vec(val).is_ok_and(|v| v.len() <= max_bytes) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if let Some(feeds_mut) = val.get_mut("feeds") {
+                *feeds_mut = orig_feeds;
+                cap_nested_arrays(feeds_mut, lo);
+            }
+            if lo < max_arr {
+                modified = true;
+            }
+        }
+    }
+
+    if serde_json::to_vec(val).is_ok_and(|v| v.len() > max_bytes) {
+        let orig_map = val
+            .get("feeds")
+            .and_then(Value::as_object)
+            .cloned()
+            .expect("checked feeds object");
+        let entries: Vec<(String, Value)> = orig_map.into_iter().collect();
+        let mut lo = 0usize;
+        let mut hi = entries.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if let Some(feeds_map) = val.get_mut("feeds").and_then(Value::as_object_mut) {
+                *feeds_map = entries[..mid].iter().cloned().collect();
+            }
+            if serde_json::to_vec(val).is_ok_and(|v| v.len() <= max_bytes) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if let Some(feeds_map) = val.get_mut("feeds").and_then(Value::as_object_mut) {
+            *feeds_map = entries.into_iter().take(lo).collect();
+        }
+    }
+
+    let mut kept = val
+        .get("feeds")
+        .and_then(Value::as_object)
+        .map_or(0, Map::len);
+    if modified || kept < orig_total {
+        if let Some(obj) = val.as_object_mut() {
+            obj.entry("total_feeds")
+                .or_insert_with(|| json!(orig_total));
+            obj.insert("returned_feeds".to_string(), json!(kept));
+            obj.insert("truncated".to_string(), json!(true));
+        }
+        while kept > 0 && serde_json::to_vec(val).is_ok_and(|v| v.len() > max_bytes) {
+            let Some(feeds_map) = val.get_mut("feeds").and_then(Value::as_object_mut) else {
+                break;
+            };
+            let Some(last_key) = feeds_map.keys().next_back().cloned() else {
+                break;
+            };
+            feeds_map.remove(&last_key);
+            kept = feeds_map.len();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("returned_feeds".to_string(), json!(kept));
+            }
+        }
+    }
+}
+
+fn trim_pointer_array_to_fit(val: &mut Value, pointer: &str, max_bytes: usize) -> usize {
+    while serde_json::to_vec(val).is_ok_and(|v| v.len() > max_bytes) {
+        let Some(arr) = val.pointer_mut(pointer).and_then(Value::as_array_mut) else {
+            break;
+        };
+        if arr.pop().is_none() {
+            break;
+        }
+    }
+    val.pointer(pointer)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+fn shrink_pointer_array_with_meta(val: &mut Value, ptr: &str, ui_avail: bool, max_bytes: usize) {
+    let Some((total, kept)) = shrink_array_to_budget(val, ptr, max_bytes) else {
+        return;
+    };
+    if kept >= total {
+        return;
+    }
+    let key_name = ptr.rsplit('/').next().unwrap_or("items");
+    let parent_ptr = ptr
+        .rsplit_once('/')
+        .map(|(p, _)| p)
+        .filter(|p| !p.is_empty());
+
+    let apply_meta = |target: &mut Value, cur_kept: usize| {
+        if let Some(parent) = parent_ptr
+            && let Some(sub_obj) = target.pointer_mut(parent).and_then(Value::as_object_mut)
+        {
+            if ptr == "/secret_audit/receipts" {
+                sub_obj
+                    .entry("receipts_count")
+                    .or_insert_with(|| json!(total));
+            }
+            sub_obj
+                .entry(format!("total_{key_name}"))
+                .or_insert_with(|| json!(total));
+            sub_obj.insert(format!("returned_{key_name}"), json!(cur_kept));
+            sub_obj.insert("truncated".to_string(), json!(true));
+        }
+        if let Some(root_obj) = target.as_object_mut() {
+            root_obj
+                .entry(format!("total_{key_name}"))
+                .or_insert_with(|| json!(total));
+            root_obj.insert(format!("returned_{key_name}"), json!(cur_kept));
+            root_obj.insert("truncated".to_string(), json!(true));
+            if ui_avail {
+                root_obj.insert("ui_page_available".to_string(), json!(true));
+            }
+        }
+    };
+
+    apply_meta(val, kept);
+    let final_kept = trim_pointer_array_to_fit(val, ptr, max_bytes);
+    if final_kept != kept {
+        apply_meta(val, final_kept);
     }
 }
 
@@ -397,58 +1293,66 @@ pub(super) fn enforce_payload_budget(mut val: Value) -> Value {
         return val;
     }
 
+    let pre_findings_counts = val
+        .get("findings")
+        .and_then(Value::as_array)
+        .map(|arr| compute_severity_counts(arr));
     if let Some((total, kept)) = shrink_array_to_budget(&mut val, "/findings", MAX_STRUCTURED_BYTES)
         && kept < total
-        && let Some(obj) = val.as_object_mut()
     {
-        obj.entry("total_findings").or_insert_with(|| json!(total));
-        obj.insert("returned_findings".to_string(), json!(kept));
-        obj.insert("truncated".to_string(), json!(true));
-        obj.insert("ui_page_available".to_string(), json!(true));
+        if let Some(obj) = val.as_object_mut() {
+            obj.entry("total_findings").or_insert_with(|| json!(total));
+            obj.insert("returned_findings".to_string(), json!(kept));
+            if let Some(counts) = pre_findings_counts {
+                obj.entry("severity_counts").or_insert(counts);
+            }
+            obj.insert("truncated".to_string(), json!(true));
+            obj.insert("ui_page_available".to_string(), json!(true));
+        }
+        let final_kept = trim_pointer_array_to_fit(&mut val, "/findings", MAX_STRUCTURED_BYTES);
+        if final_kept != kept
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("returned_findings".to_string(), json!(final_kept));
+        }
     }
     if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
         return val;
     }
 
-    for (ptr, key_name, ui_avail) in [
-        ("/secret_audit/receipts", "receipts", true),
-        ("/projects", "projects", true),
-        ("/portfolio/projects", "projects", false),
-        ("/checks", "checks", false),
-        ("/probes", "probes", false),
-        ("/results", "results", false),
-        ("/controls", "controls", false),
-        ("/items", "items", false),
-        ("/feeds", "feeds", false),
+    for (ptr, ui_avail) in [
+        ("/secret_audit/receipts", true),
+        ("/projects", true),
+        ("/portfolio/projects", false),
+        ("/checks", true),
+        ("/probes", true),
+        ("/results", false),
+        ("/controls", false),
+        ("/items", false),
+        ("/feeds", false),
     ] {
-        if let Some((total, kept)) = shrink_array_to_budget(&mut val, ptr, MAX_STRUCTURED_BYTES)
-            && kept < total
-            && let Some(obj) = val.as_object_mut()
-        {
-            if !ptr[1..].contains('/') {
-                obj.entry(format!("total_{key_name}"))
-                    .or_insert_with(|| json!(total));
-                obj.insert(format!("returned_{key_name}"), json!(kept));
-            }
-            obj.insert("truncated".to_string(), json!(true));
-            if ui_avail {
-                obj.insert("ui_page_available".to_string(), json!(true));
-            }
-        }
+        shrink_pointer_array_with_meta(&mut val, ptr, ui_avail, MAX_STRUCTURED_BYTES);
         if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
             return val;
         }
     }
 
-    for field in [
-        "markdown",
-        "template",
-        "raw_output",
-        "diff",
-        "patch",
-        "stdout",
-        "stderr",
-    ] {
+    shrink_feeds_object_to_budget(&mut val, MAX_STRUCTURED_BYTES, false);
+    if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+        return val;
+    }
+
+    shrink_crosswalk_frameworks_to_budget(&mut val, MAX_STRUCTURED_BYTES);
+    if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+        return val;
+    }
+
+    shrink_pointer_array_with_meta(&mut val, "/gap_summary/gaps", false, MAX_STRUCTURED_BYTES);
+    if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+        return val;
+    }
+
+    for field in LARGE_STR_FIELDS {
         if let Some(obj) = val.as_object_mut() {
             truncate_str_field(obj, field, MAX_STRUCTURED_BYTES / 2);
         }
@@ -457,24 +1361,95 @@ pub(super) fn enforce_payload_budget(mut val: Value) -> Value {
         }
     }
 
+    for (ptr, cap) in [
+        ("/result", MAX_STRUCTURED_BYTES / 2),
+        ("/patch", MAX_STRUCTURED_BYTES / 4),
+        ("/result/patch", MAX_STRUCTURED_BYTES / 4),
+    ] {
+        if let Some(nested_obj) = val.pointer_mut(ptr).and_then(Value::as_object_mut) {
+            let mut changed = false;
+            for field in LARGE_STR_FIELDS {
+                changed |= truncate_str_field(nested_obj, field, cap);
+            }
+            if changed && let Some(root_obj) = val.as_object_mut() {
+                root_obj.insert("truncated".to_string(), json!(true));
+            }
+        }
+        if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+            return val;
+        }
+    }
+
     // Final guarantee for arbitrary oversized arrays/strings not matching known keys.
     if let Some(obj) = val.as_object_mut() {
-        let keys: Vec<String> = obj.keys().cloned().collect();
-        for key in keys {
+        let mut oversized_entries: Vec<(String, usize, bool)> = obj
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Value::Array(arr) if !arr.is_empty() => {
+                    let bytes = serde_json::to_vec(v).map_or(0, |b| b.len());
+                    Some((k.clone(), bytes, true))
+                }
+                Value::String(s) if s.len() > 4096 && !LARGE_STR_FIELDS.contains(&k.as_str()) => {
+                    Some((k.clone(), s.len(), false))
+                }
+                _ => None,
+            })
+            .collect();
+        // Trim/clear largest entries first so small metadata arrays (e.g. gate `violations`) survive intact.
+        oversized_entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut dropped_arrays = match obj.get("dropped_arrays").and_then(Value::as_object) {
+            Some(existing) => existing.clone(),
+            None => Map::new(),
+        };
+        let mut total_dropped = obj
+            .get("dropped_items")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        for (key, _, is_array) in &oversized_entries {
             if serde_json::to_vec(obj).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
                 break;
             }
-            let val_ref = &obj[&key];
-            if val_ref.is_array() || val_ref.is_object() {
-                if let Some(len) = val_ref.as_array().map(Vec::len) {
-                    obj.insert(key, json!([]));
+            if *is_array {
+                if let Some(len) = obj.get(key).and_then(Value::as_array).map(Vec::len)
+                    && len > 0
+                {
+                    if key == "violations" {
+                        obj.entry("violations_count").or_insert_with(|| json!(len));
+                    }
+                    obj.entry(format!("total_{key}"))
+                        .or_insert_with(|| json!(len));
+                    obj.insert(format!("returned_{key}"), json!(0));
+                    obj.insert(key.clone(), json!([]));
                     obj.insert("truncated".to_string(), json!(true));
-                    obj.entry("dropped_items").or_insert_with(|| json!(len));
+                    total_dropped = total_dropped.saturating_add(len as u64);
+                    obj.insert("dropped_items".to_string(), json!(total_dropped));
+                    dropped_arrays.insert(key.clone(), json!(len));
                 }
-            } else if val_ref.is_string() {
-                truncate_str_field(obj, &key, 4096);
+            } else {
+                truncate_str_field(obj, key, 4096);
             }
         }
+        if !dropped_arrays.is_empty() {
+            obj.insert("dropped_arrays".to_string(), Value::Object(dropped_arrays));
+        }
+
+        let keys: Vec<String> = obj.keys().cloned().collect();
+        for key in &keys {
+            if serde_json::to_vec(obj).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
+                break;
+            }
+            if obj[key].is_string() {
+                truncate_str_field(obj, key, 4096);
+            }
+        }
+        if serde_json::to_vec(obj).is_ok_and(|v| v.len() > MAX_STRUCTURED_BYTES) {
+            obj.remove("dropped_arrays");
+        }
+    }
+    if serde_json::to_vec(&val).is_ok_and(|v| v.len() > MAX_STRUCTURED_BYTES) {
+        shrink_feeds_object_to_budget(&mut val, MAX_STRUCTURED_BYTES, true);
     }
     val
 }
@@ -488,15 +1463,25 @@ pub(super) fn cap_sarif_budget(mut val: Value) -> (Value, bool) {
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     let mut trimmed = false;
+    let mut last_trimmed_ptr: Option<String> = None;
     for idx in 0..runs_len {
         let ptr = format!("/runs/{idx}/results");
         if let Some((total, kept)) = shrink_array_to_budget(&mut val, &ptr, MAX_STRUCTURED_BYTES)
             && kept < total
         {
             trimmed = true;
+            last_trimmed_ptr = Some(ptr);
         }
         if serde_json::to_vec(&val).is_ok_and(|v| v.len() <= MAX_STRUCTURED_BYTES) {
-            return (val, trimmed);
+            break;
+        }
+    }
+    if trimmed {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("sarif_results_truncated".to_string(), json!(true));
+        }
+        if let Some(ptr) = last_trimmed_ptr {
+            trim_pointer_array_to_fit(&mut val, &ptr, MAX_STRUCTURED_BYTES);
         }
     }
     (val, trimmed)
@@ -537,7 +1522,10 @@ mod tests {
         let hit0 = cache
             .resolve_for_ui(Some(&sd0), Some(&proj0), "findings")
             .unwrap();
-        assert_eq!(hit0.scan_or_gate.unwrap()["findings"][0]["id"], "id-0");
+        assert_eq!(
+            hit0.scan_or_gate.as_ref().unwrap()["findings"][0]["id"],
+            "id-0"
+        );
 
         // Insert entry MAX_CACHE_ENTRIES -> evicts entry 1, preserving touched entry 0.
         let (sd_next, proj_next) = mk_paths(MAX_CACHE_ENTRIES);
@@ -588,6 +1576,674 @@ mod tests {
             cache
                 .resolve_for_ui(Some(&sd2), Some(&proj2), "findings")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn filter_findings_payload_includes_full_severity_counts_across_truncation() {
+        let payload = json!({
+            "ok": true,
+            "findings": [
+                { "id": "f1", "severity": "critical" },
+                { "id": "f2", "severity": "HIGH" },
+                { "id": "f3", "severity": "high" },
+                { "id": "f4", "severity": "medium" },
+                { "id": "f5", "severity": "low" },
+                { "id": "f6", "severity": "info" }
+            ]
+        });
+        let expected_counts = json!({
+            "critical": 1,
+            "high": 2,
+            "medium": 1,
+            "low": 1,
+            "info": 1
+        });
+
+        let summary = filter_findings_payload(payload.clone(), &json!({ "summary_only": true }));
+        assert_eq!(summary["findings"], json!([]));
+        assert_eq!(summary["total_findings"], 6);
+        assert_eq!(summary["returned_findings"], 0);
+        assert_eq!(summary["truncated"], true);
+        assert_eq!(summary["severity_counts"], expected_counts);
+
+        let paged = filter_findings_payload(
+            payload.clone(),
+            &json!({ "min_severity": "high", "limit": 1, "offset": 1 }),
+        );
+        assert_eq!(paged["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["findings"][0]["id"], "f2");
+        assert_eq!(paged["total_findings"], 6);
+        assert_eq!(paged["filtered_findings"], 3);
+        assert_eq!(paged["returned_findings"], 1);
+        assert_eq!(paged["severity_counts"], expected_counts);
+
+        let full = filter_findings_payload(payload, &json!({}));
+        assert_eq!(full["severity_counts"], expected_counts);
+
+        let huge_findings: Vec<Value> = (0..1800)
+            .map(|i| {
+                let sev = match i % 5 {
+                    0 => "critical",
+                    1 => "high",
+                    2 => "medium",
+                    3 => "low",
+                    _ => "info",
+                };
+                json!({
+                    "id": format!("f-{i}"),
+                    "severity": sev,
+                    "evidence": "e".repeat(700)
+                })
+            })
+            .collect();
+        let budgeted =
+            filter_findings_payload(json!({ "ok": true, "findings": huge_findings }), &json!({}));
+        assert!(serde_json::to_vec(&budgeted).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(budgeted["truncated"], true);
+        assert_eq!(budgeted["total_findings"], 1800);
+        assert!(budgeted["returned_findings"].as_u64().unwrap() < 1800);
+        assert_eq!(
+            budgeted["severity_counts"],
+            json!({ "critical": 360, "high": 360, "medium": 360, "low": 360, "info": 360 })
+        );
+    }
+
+    #[test]
+    fn budget_preserves_patch_diff_and_shrinks_nested_framework_controls() {
+        let huge_diff = format!(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n{}",
+            "+x".repeat(450_000)
+        );
+        let capped_top = enforce_payload_budget(json!({
+            "ok": true,
+            "patch_diff": huge_diff
+        }));
+        assert!(serde_json::to_vec(&capped_top).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(capped_top["truncated"], true);
+        let diff_str = capped_top["patch_diff"].as_str().unwrap();
+        assert!(diff_str.contains("truncated to fit 768 KiB MCP budget"));
+        assert!(diff_str.len() > 100_000);
+
+        let half_diff = "d".repeat(500_000);
+        let capped_both = enforce_payload_budget(json!({
+            "ok": true,
+            "patch_diff": half_diff.clone(),
+            "patch": {
+                "patch_id": "p-1",
+                "patch_diff": half_diff
+            }
+        }));
+        assert!(serde_json::to_vec(&capped_both).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(capped_both["truncated"], true);
+        assert!(capped_both["patch_diff"].as_str().unwrap().len() > 100_000);
+        assert!(capped_both["patch"]["patch_diff"].as_str().unwrap().len() > 100_000);
+
+        let make_controls = |prefix: &str, count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|i| {
+                    json!({
+                        "control_id": format!("{prefix}-{i}"),
+                        "status": "gap",
+                        "description": "c".repeat(700)
+                    })
+                })
+                .collect()
+        };
+        let cw_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "kind": "compliance-crosswalk",
+            "frameworks": [
+                {
+                    "id": "nist_ssdf",
+                    "title": "NIST SSDF SP 800-218",
+                    "readiness_pct": 55.0,
+                    "controls": make_controls("SSDF", 800)
+                },
+                {
+                    "id": "pci_dss_v4",
+                    "title": "PCI-DSS v4.0",
+                    "readiness_pct": 70.0,
+                    "controls": make_controls("PCI", 800)
+                }
+            ]
+        }));
+        assert!(serde_json::to_vec(&cw_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(cw_capped["truncated"], true);
+        let fws = cw_capped["frameworks"].as_array().unwrap();
+        assert_eq!(fws.len(), 2);
+        assert_eq!(fws[0]["id"], "nist_ssdf");
+        assert_eq!(fws[1]["id"], "pci_dss_v4");
+        assert!(!fws[0]["controls"].as_array().unwrap().is_empty());
+        assert!(!fws[1]["controls"].as_array().unwrap().is_empty());
+        assert_eq!(cw_capped["total_controls"], 1600);
+        assert!(cw_capped["returned_controls"].as_u64().unwrap() < 1600);
+    }
+
+    #[test]
+    fn filter_named_array_payload_handles_nested_crosswalk_and_legacy_shapes() {
+        let nested = json!({
+            "ok": true,
+            "kind": "compliance-crosswalk",
+            "frameworks": [
+                {
+                    "id": "nist_ssdf",
+                    "title": "NIST SSDF",
+                    "readiness_pct": 60.0,
+                    "controls": [
+                        { "control_id": "PO.1.1" },
+                        { "control_id": "PO.1.2" },
+                        { "control_id": "PO.1.3" }
+                    ]
+                },
+                {
+                    "id": "soc2",
+                    "title": "SOC 2",
+                    "readiness_pct": 80.0,
+                    "controls": [
+                        { "control_id": "CC6.1" },
+                        { "control_id": "CC6.2" }
+                    ]
+                }
+            ]
+        });
+
+        let paged = filter_named_array_payload(
+            nested.clone(),
+            "controls",
+            &json!({ "limit": 2, "offset": 2 }),
+        );
+        assert_eq!(paged["total_controls"], 5);
+        assert_eq!(paged["returned_controls"], 2);
+        assert_eq!(paged["offset"], 2);
+        assert_eq!(paged["truncated"], true);
+        assert_eq!(
+            paged["frameworks"][0]["controls"],
+            json!([{ "control_id": "PO.1.3" }])
+        );
+        assert_eq!(
+            paged["frameworks"][1]["controls"],
+            json!([{ "control_id": "CC6.1" }])
+        );
+        assert_eq!(paged["frameworks"][0]["readiness_pct"], 60.0);
+
+        let summary =
+            filter_named_array_payload(nested, "controls", &json!({ "summary_only": true }));
+        assert_eq!(summary["total_controls"], 5);
+        assert_eq!(summary["returned_controls"], 0);
+        assert_eq!(summary["summary_only"], true);
+        assert_eq!(summary["truncated"], true);
+        assert_eq!(summary["frameworks"][0]["controls"], json!([]));
+        assert_eq!(summary["frameworks"][1]["controls"], json!([]));
+
+        let legacy_top = filter_named_array_payload(
+            json!({
+                "ok": true,
+                "controls": [
+                    { "control_id": "C1" },
+                    { "control_id": "C2" },
+                    { "control_id": "C3" }
+                ]
+            }),
+            "controls",
+            &json!({ "limit": 1, "offset": 1 }),
+        );
+        assert_eq!(legacy_top["total_controls"], 3);
+        assert_eq!(legacy_top["returned_controls"], 1);
+        assert_eq!(legacy_top["controls"], json!([{ "control_id": "C2" }]));
+
+        let legacy_obj = filter_named_array_payload(
+            json!({ "ok": true, "frameworks": { "nist_ssdf": 10, "asvs_v5": 12 } }),
+            "controls",
+            &json!({ "summary_only": true }),
+        );
+        assert_eq!(legacy_obj["frameworks"]["asvs_v5"], 12);
+    }
+
+    #[test]
+    fn utc_iso_formatter_and_project_scoped_cache_and_crosswalk_versions() {
+        assert_eq!(format_unix_secs_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_secs_utc(1_709_210_096), "2024-02-29T12:34:56Z");
+
+        let mut cache = SessionCache::default();
+        let sd_a = PathBuf::from("/tmp/sd-proj-a");
+        let proj_a = PathBuf::from("/tmp/proj-a");
+        let sd_b = PathBuf::from("/tmp/sd-proj-b");
+        let proj_b = PathBuf::from("/tmp/proj-b");
+
+        cache.insert_with_kind(
+            &sd_a,
+            Some(&proj_a),
+            CacheKind::Scan,
+            &json!({
+                "ok": true,
+                "project": proj_a,
+                "findings": [{ "id": "fa-1", "rule_id": "r.a", "file": "a.rs", "severity": "high" }]
+            }),
+        );
+        // Gate without `findings` preserves scan findings while populating separate `gate`.
+        cache.insert_with_kind(
+            &sd_a,
+            Some(&proj_a),
+            CacheKind::Gate,
+            &json!({
+                "ok": false,
+                "exit_code": 2,
+                "gate_passed": false,
+                "blocked": true,
+                "decision": "blocked",
+                "violations": [{ "rule": "fail_on_high", "count": 1 }]
+            }),
+        );
+        // Portfolio only for proj_b must NOT satisfy `findings` nor cross-match proj_a.
+        cache.insert_with_kind(
+            &sd_b,
+            Some(&proj_b),
+            CacheKind::Portfolio,
+            &json!({
+                "ok": true,
+                "projects_total": 1,
+                "projects": [{ "path": proj_b, "open_findings": 0 }]
+            }),
+        );
+
+        // Explicit `proj_b` query for `findings` returns None (never silently returns proj_a).
+        assert!(
+            cache
+                .resolve_for_ui_with_options(Some(&sd_b), Some(&proj_b), "findings", None, false)
+                .is_none()
+        );
+        // Mismatched `(sd_a, proj_b)` is also rejected.
+        assert!(
+            cache
+                .resolve_for_ui_with_options(Some(&sd_a), Some(&proj_b), "findings", None, false)
+                .is_none()
+        );
+        // Exact `(None, proj_a)` resolves `sd_a` with preserved scan + gate + source_tool.
+        let hit_a = cache
+            .resolve_for_ui_with_options(None, Some(&proj_a), "findings", None, false)
+            .unwrap();
+        assert_eq!(hit_a.state_dir, sd_a.display().to_string());
+        assert_eq!(hit_a.scan_source_tool.as_deref(), Some("appsec_scan"));
+        assert_eq!(
+            hit_a.scan_or_gate.as_ref().unwrap()["findings"][0]["id"],
+            "fa-1"
+        );
+        let summary = build_compact_gate_summary(
+            hit_a.gate.as_ref().unwrap(),
+            hit_a.gate_cached_at.as_deref(),
+        );
+        assert_eq!(summary["blocked"], true);
+        assert_eq!(summary["exit_code"], 2);
+        assert_eq!(summary["violations_count"], 1);
+        assert!(summary["cached_at"].as_str().is_some());
+
+        // Fallback when neither project nor state_dir is provided returns `latest_scan_key` (`sd_a`).
+        let fallback = cache
+            .resolve_for_ui_with_options(None, None, "findings", None, true)
+            .unwrap();
+        assert_eq!(fallback.state_dir, sd_a.display().to_string());
+
+        // Crosswalk caching by `(state_dir, standard_version)` keeps both v4 and v5 independently.
+        cache.insert_with_kind(
+            &sd_a,
+            Some(&proj_a),
+            CacheKind::Crosswalk("asvs_v4"),
+            &json!({ "ok": true, "standard_version": "asvs_v4", "summary": { "readiness_pct": 55.0 } }),
+        );
+        cache.insert_with_kind(
+            &sd_a,
+            Some(&proj_a),
+            CacheKind::Crosswalk("asvs_v5"),
+            &json!({ "ok": true, "standard_version": "asvs_v5", "summary": { "readiness_pct": 62.5 } }),
+        );
+        let cw_hit = cache
+            .resolve_for_ui_with_options(
+                Some(&sd_a),
+                Some(&proj_a),
+                "crosswalk",
+                Some("asvs_v4"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            cw_hit.available_crosswalk_versions(),
+            vec!["asvs_v4".to_string(), "asvs_v5".to_string()]
+        );
+        assert_eq!(
+            cw_hit.crosswalks["asvs_v4"].payload["summary"]["readiness_pct"],
+            55.0
+        );
+        assert_eq!(
+            cw_hit.crosswalks["asvs_v5"].payload["summary"]["readiness_pct"],
+            62.5
+        );
+    }
+
+    #[test]
+    fn enforce_payload_budget_preserves_secret_receipts_counts_and_slices_by_reference() {
+        let receipts: Vec<Value> = (0..1500)
+            .map(|i| {
+                json!({
+                    "path": format!("secrets/file_{i}.env"),
+                    "line": i + 1,
+                    "key_name": "API_SECRET",
+                    "snippet": "s".repeat(700)
+                })
+            })
+            .collect();
+        let capped = enforce_payload_budget(json!({
+            "ok": true,
+            "secret_audit": {
+                "receipts": receipts
+            }
+        }));
+        assert!(serde_json::to_vec(&capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["ui_page_available"], true);
+        assert_eq!(capped["total_receipts"], 1500);
+        assert_eq!(capped["secret_audit"]["receipts_count"], 1500);
+        assert_eq!(capped["secret_audit"]["total_receipts"], 1500);
+        let kept = capped["secret_audit"]["receipts"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 1500);
+        assert_eq!(capped["returned_receipts"], kept);
+        assert_eq!(capped["secret_audit"]["returned_receipts"], kept);
+
+        // `with_cached_entry_for_ui` inspects cached entries by reference and resolves available versions.
+        let sd = PathBuf::from("/tmp/wave4-ref-slice-state");
+        let proj = PathBuf::from("/tmp/wave4-ref-slice-proj");
+        cache_tool_payload(
+            &sd,
+            Some(&proj),
+            CacheKind::Crosswalk("asvs_v4"),
+            &json!({ "ok": true, "standard_version": "asvs_v4", "controls": [{ "control_id": "C1" }] }),
+        );
+        let (hit_sd, hit_avail) = with_cached_entry_for_ui(
+            Some(&sd),
+            Some(&proj),
+            "crosswalk",
+            Some("asvs_v4"),
+            false,
+            |entry, avail| (entry.map(|e| e.state_dir.clone()), avail.to_vec()),
+        );
+        assert_eq!(hit_sd.as_deref(), Some("/tmp/wave4-ref-slice-state"));
+        assert_eq!(hit_avail, vec!["asvs_v4".to_string()]);
+
+        let (miss_present, miss_avail) = with_cached_entry_for_ui(
+            Some(&sd),
+            Some(&proj),
+            "crosswalk",
+            Some("asvs_v5"),
+            false,
+            |entry, avail| (entry.is_some(), avail.to_vec()),
+        );
+        assert!(!miss_present);
+        assert_eq!(miss_avail, vec!["asvs_v4".to_string()]);
+    }
+
+    #[test]
+    fn enforce_payload_budget_handles_object_map_feeds_from_sync_threat_intel() {
+        // 1. Nested oversized arrays inside object-map `feeds` shrink while preserving all 3 feed keys.
+        let huge_entries: Vec<Value> = (0..1800)
+            .map(|i| json!({ "cve": format!("CVE-2025-{i:04}"), "note": "x".repeat(600) }))
+            .collect();
+        let nested_feeds_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "preset": "offline",
+            "total_kev": 1800,
+            "total_epss": 24,
+            "total_osv": 16,
+            "feeds": {
+                "cisa_kev": { "feed_name": "cisa_kev", "record_count": 1800, "entries": huge_entries },
+                "first_epss": { "feed_name": "first_epss", "record_count": 24, "status": "ok" },
+                "osv_dev": { "feed_name": "osv_dev", "record_count": 16, "status": "ok" }
+            }
+        }));
+        assert!(serde_json::to_vec(&nested_feeds_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(nested_feeds_capped["truncated"], true);
+        assert_eq!(nested_feeds_capped["total_feeds"], 3);
+        assert_eq!(nested_feeds_capped["returned_feeds"], 3);
+        let feeds_obj = nested_feeds_capped["feeds"].as_object().unwrap();
+        assert!(feeds_obj.contains_key("cisa_kev"));
+        assert!(feeds_obj.contains_key("first_epss"));
+        assert!(feeds_obj.contains_key("osv_dev"));
+        assert!(feeds_obj["cisa_kev"]["entries"].as_array().unwrap().len() < 1800);
+
+        // 2. Oversized string field (e.g. `error`) inside object-map `feeds` is truncated without dropping feeds.
+        let str_feeds_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "feeds": {
+                "cisa_kev": { "feed_name": "cisa_kev", "error": "e".repeat(900_000) },
+                "first_epss": { "feed_name": "first_epss", "status": "ok" }
+            }
+        }));
+        assert!(serde_json::to_vec(&str_feeds_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(str_feeds_capped["truncated"], true);
+        assert_eq!(str_feeds_capped["total_feeds"], 2);
+        assert_eq!(str_feeds_capped["returned_feeds"], 2);
+        assert!(
+            str_feeds_capped["feeds"]["cisa_kev"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("truncated to fit 768 KiB MCP budget")
+        );
+
+        // 3. Large map with thousands of feed keys stays under budget with `total_feeds` / `returned_feeds`.
+        let mut many_feeds = Map::new();
+        for i in 0..1600 {
+            many_feeds.insert(
+                format!("feed_{i:04}"),
+                json!({ "feed_name": format!("feed_{i:04}"), "detail": "d".repeat(650) }),
+            );
+        }
+        let many_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "feeds": Value::Object(many_feeds)
+        }));
+        assert!(serde_json::to_vec(&many_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(many_capped["truncated"], true);
+        assert_eq!(many_capped["total_feeds"], 1600);
+        let kept = many_capped["feeds"].as_object().unwrap().len();
+        assert!(kept > 0 && kept < 1600);
+        assert_eq!(many_capped["returned_feeds"], kept);
+
+        // 4. Small object-map `feeds` is preserved intact when another unrelated array blows the budget.
+        let big_other: Vec<Value> = (0..1800)
+            .map(|i| json!({ "id": i, "blob": "z".repeat(600) }))
+            .collect();
+        let unrelated_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "feeds": {
+                "cisa_kev": { "feed_name": "cisa_kev", "status": "ok" },
+                "first_epss": { "feed_name": "first_epss", "status": "ok" }
+            },
+            "extra_items": big_other
+        }));
+        assert!(serde_json::to_vec(&unrelated_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(unrelated_capped["truncated"], true);
+        assert_eq!(unrelated_capped["feeds"]["cisa_kev"]["status"], "ok");
+        assert_eq!(unrelated_capped["feeds"]["first_epss"]["status"], "ok");
+    }
+
+    #[test]
+    fn nested_portfolio_gaps_fallback_wipe_and_sarif_truncation_preserve_metadata() {
+        // 1. Nested `/portfolio/projects` preserves `total_projects` and `returned_projects` on both parent and root.
+        let big_projects: Vec<Value> = (0..1500)
+            .map(|i| json!({ "path": format!("/repos/p-{i}"), "note": "p".repeat(700) }))
+            .collect();
+        let port_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "portfolio": { "projects_total": 1500, "projects": big_projects }
+        }));
+        assert!(serde_json::to_vec(&port_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(port_capped["truncated"], true);
+        assert_eq!(port_capped["total_projects"], 1500);
+        assert_eq!(port_capped["portfolio"]["total_projects"], 1500);
+        let kept_proj = port_capped["portfolio"]["projects"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(kept_proj > 0 && kept_proj < 1500);
+        assert_eq!(port_capped["returned_projects"], kept_proj);
+        assert_eq!(port_capped["portfolio"]["returned_projects"], kept_proj);
+
+        // 2. Nested `/gap_summary/gaps` preserves `total_gaps` and `returned_gaps` and stays under cap.
+        let big_gaps: Vec<Value> = (0..1500)
+            .map(|i| json!({ "control_id": format!("C-{i}"), "detail": "g".repeat(700) }))
+            .collect();
+        let gaps_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "gap_summary": { "gaps": big_gaps }
+        }));
+        assert!(serde_json::to_vec(&gaps_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(gaps_capped["truncated"], true);
+        assert_eq!(gaps_capped["total_gaps"], 1500);
+        assert_eq!(gaps_capped["gap_summary"]["total_gaps"], 1500);
+        let kept_gaps = gaps_capped["gap_summary"]["gaps"].as_array().unwrap().len();
+        assert!(kept_gaps < 1500);
+        assert_eq!(gaps_capped["returned_gaps"], kept_gaps);
+        assert_eq!(gaps_capped["gap_summary"]["returned_gaps"], kept_gaps);
+
+        // 3. Fallback array wipe clears largest arrays first (leaving small `violations` intact),
+        //    tracks every cleared array, and never masks `violations_count` when `violations` itself is wiped.
+        let big_deps: Vec<Value> = (0..1500)
+            .map(|i| json!({ "pkg": format!("dep-{i}"), "blob": "d".repeat(600) }))
+            .collect();
+        let big_extra: Vec<Value> = (0..1500)
+            .map(|i| json!({ "id": i, "blob": "e".repeat(600) }))
+            .collect();
+        let gate_multi_capped = enforce_payload_budget(json!({
+            "ok": false,
+            "blocked": true,
+            "violations": [{ "rule": "fail_on_kev" }, { "rule": "fail_on_sla" }],
+            "dependencies": big_deps,
+            "extra_audit": big_extra
+        }));
+        assert!(serde_json::to_vec(&gate_multi_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(gate_multi_capped["truncated"], true);
+        assert_eq!(gate_multi_capped["violations"].as_array().unwrap().len(), 2);
+        assert_eq!(gate_multi_capped["dropped_items"], 3000);
+        assert_eq!(gate_multi_capped["dropped_arrays"]["dependencies"], 1500);
+        assert_eq!(gate_multi_capped["dropped_arrays"]["extra_audit"], 1500);
+
+        let huge_violations: Vec<Value> = (0..1500)
+            .map(|i| json!({ "rule": format!("r-{i}"), "evidence": "v".repeat(700) }))
+            .collect();
+        let gate_viol_capped = enforce_payload_budget(json!({
+            "ok": false,
+            "blocked": true,
+            "violations": huge_violations
+        }));
+        assert!(serde_json::to_vec(&gate_viol_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(gate_viol_capped["truncated"], true);
+        assert_eq!(gate_viol_capped["violations"], json!([]));
+        assert_eq!(gate_viol_capped["violations_count"], 1500);
+        assert_eq!(gate_viol_capped["total_violations"], 1500);
+        assert_eq!(gate_viol_capped["returned_violations"], 0);
+        let summary = build_compact_gate_summary(&gate_viol_capped, None);
+        assert_eq!(summary["violations_count"], 1500);
+
+        // 4. `cap_sarif_budget` records `sarif_results_truncated: true` directly in `structuredContent`.
+        let huge_sarif_results: Vec<Value> = (0..1400)
+            .map(|i| json!({ "ruleId": format!("r.{i}"), "message": { "text": "s".repeat(700) } }))
+            .collect();
+        let (capped_sarif, trimmed) = cap_sarif_budget(json!({
+            "version": "2.1.0",
+            "runs": [{ "results": huge_sarif_results }]
+        }));
+        assert!(trimmed);
+        assert_eq!(capped_sarif["sarif_results_truncated"], true);
+        assert!(serde_json::to_vec(&capped_sarif).unwrap().len() <= MAX_STRUCTURED_BYTES);
+    }
+
+    #[test]
+    fn wave7_budget_domain_audit_findings_markdown_report_and_sarif_cache() {
+        // 1. `filter_named_array_payload` sets `ui_page_available: true` when slicing `"findings"`.
+        let da = filter_named_array_payload(
+            json!({
+                "ok": true,
+                "findings_count": 3,
+                "findings": [
+                    { "id": "d1", "severity": "critical" },
+                    { "id": "d2", "severity": "high" },
+                    { "id": "d3", "severity": "low" }
+                ]
+            }),
+            "findings",
+            &json!({ "limit": 1, "offset": 0 }),
+        );
+        assert_eq!(da["total_findings"], 3);
+        assert_eq!(da["returned_findings"], 1);
+        assert_eq!(da["truncated"], true);
+        assert_eq!(da["ui_page_available"], true);
+
+        // 2. Oversized `markdown_report` is truncated within 768 KiB budget.
+        let md_capped = enforce_payload_budget(json!({
+            "ok": true,
+            "markdown_report": "m".repeat(900_000)
+        }));
+        assert!(serde_json::to_vec(&md_capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(md_capped["truncated"], true);
+        assert!(
+            md_capped["markdown_report"]
+                .as_str()
+                .unwrap()
+                .contains("truncated to fit 768 KiB MCP budget")
+        );
+
+        // 3. `CacheKind::Sarif` hydrates `scan_or_gate` if absent, and preserves richer JSON scan if present.
+        let mut cache = SessionCache::default();
+        let sd = PathBuf::from("/tmp/w7-sarif-sd");
+        let proj = PathBuf::from("/tmp/w7-sarif-proj");
+        cache.insert_with_kind(
+            &sd,
+            Some(&proj),
+            CacheKind::Sarif,
+            &json!({
+                "version": "2.1.0",
+                "runs": [{
+                    "tool": { "driver": { "name": "infra-engine" } },
+                    "results": [{
+                        "ruleId": "CWE-89",
+                        "level": "error",
+                        "message": { "text": "SQLi" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "a.php" }, "region": { "startLine": 12 } } }]
+                    }]
+                }]
+            }),
+        );
+        let hit1 = cache
+            .resolve_for_ui_with_options(Some(&sd), Some(&proj), "findings", None, false)
+            .unwrap();
+        assert_eq!(hit1.scan_source_tool.as_deref(), Some("appsec_scan_sarif"));
+        assert_eq!(
+            hit1.scan_or_gate.as_ref().unwrap()["findings"][0]["rule_id"],
+            "CWE-89"
+        );
+        assert_eq!(
+            hit1.scan_or_gate.as_ref().unwrap()["findings"][0]["severity"],
+            "high"
+        );
+
+        cache.insert_with_kind(
+            &sd,
+            Some(&proj),
+            CacheKind::Scan,
+            &json!({ "ok": true, "findings": [{ "id": "rich-1", "rule_id": "R1", "severity": "critical" }] }),
+        );
+        cache.insert_with_kind(
+            &sd,
+            Some(&proj),
+            CacheKind::Sarif,
+            &json!({ "version": "2.1.0", "runs": [] }),
+        );
+        let hit2 = cache
+            .resolve_for_ui_with_options(Some(&sd), Some(&proj), "findings", None, false)
+            .unwrap();
+        assert_eq!(hit2.scan_source_tool.as_deref(), Some("appsec_scan"));
+        assert_eq!(
+            hit2.scan_or_gate.as_ref().unwrap()["findings"][0]["id"],
+            "rich-1"
         );
     }
 }

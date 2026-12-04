@@ -18,7 +18,7 @@ Avoid context exhaustion and noisy whole-tree scans when auditing monorepos or m
 
 - **Summary-first pagination pattern (always on large repos)**:
   1. Call `appsec_scan` with `project: "<repo-root>"`, `summary_only: true` (or `min_severity: "high"`) to inspect totals and severity breakdown without flooding context.
-  2. Page through high-priority findings incrementally using `limit` (1–500, e.g., `50`) and `offset` (`0`, `50`, ...). The same `summary_only`/`min_severity`/`limit`/`offset` flags work on `appsec_gate`, `appsec_crosswalk`, and `appsec_portfolio`.
+  2. Page through high-priority findings incrementally using `limit` (1–500, e.g., `50`) and `offset` (`0`, `50`, ...). The same `summary_only`/`min_severity`/`limit`/`offset` flags work on `appsec_gate`, `appsec_crosswalk`, `appsec_domain_audit`, `appsec_redteam`, and `appsec_portfolio`.
 - **Targeted PR/branch reviews**: Always pass `base` and `target` (plus `baseline` + `new_only: true` when baselined) to `appsec_scan`, `appsec_sarif`, and `appsec_gate` so only touched paths and regressions block velocity.
 - **Per-package sub-projects**: If sub-services have independent git checkouts or large isolated roots, pass `projects: ["<repo>/services/auth", "<repo>/services/billing"]` and `scan: true` (when sub-projects lack prior scans) to `appsec_portfolio` (`cve`, `deny_license`, `sort: "risk_desc"`, `summary_only` / `limit` / `offset`).
 - **Large single-repo root (filtering by service directory)**:

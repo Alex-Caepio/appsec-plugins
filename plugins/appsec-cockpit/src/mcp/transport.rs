@@ -1,7 +1,7 @@
 //! Stdio JSON-RPC 2.0 transport with concurrent tool workers, cancellation,
 //! progress notifications, `roots/list` discovery, MCP Apps `resources/*`, and size caps.
 
-use super::handlers::{call_tool_for_transport, is_known_tool, tool_timeout_for};
+use super::handlers::{call_tool_for_transport_with_progress, is_known_tool, tool_timeout_for};
 use super::schema::{SUPPORTED_PROTOCOL_VERSIONS, tools_list};
 use super::ui::{read_resource, resources_list};
 use crate::engine::{self, VERSION};
@@ -12,9 +12,10 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -111,26 +112,85 @@ fn normalize_file_uri_str(uri: &str, windows_style: bool) -> Option<String> {
     let after_scheme = &uri[7..];
     let rest = if after_scheme.len() >= 9
         && after_scheme[..9].eq_ignore_ascii_case("localhost")
-        && after_scheme.as_bytes().get(9) == Some(&b'/')
+        && matches!(after_scheme.as_bytes().get(9), Some(b'/' | b'\\'))
     {
         &after_scheme[9..]
     } else {
         after_scheme
     };
-    if !rest.starts_with('/') {
+
+    if rest.starts_with('/') {
+        let decoded = percent_decode(rest);
+        if windows_style {
+            if let Some(unc_tail) = decoded
+                .strip_prefix("//?/UNC/")
+                .or_else(|| decoded.strip_prefix("/?/UNC/"))
+                .or_else(|| decoded.strip_prefix("//?/unc/"))
+                .or_else(|| decoded.strip_prefix("/?/unc/"))
+            {
+                let norm = unc_tail.replace('\\', "/");
+                let clean = norm.trim_start_matches('/');
+                let mut parts = clean.split('/').filter(|s| !s.is_empty());
+                if parts.next().is_some() && parts.next().is_some() {
+                    return Some(format!("//{clean}"));
+                }
+                return None;
+            }
+            let trimmed_q = decoded
+                .strip_prefix("//?/")
+                .or_else(|| decoded.strip_prefix("/?/"))
+                .unwrap_or(decoded.as_str());
+            let tb = trimmed_q.as_bytes();
+            if tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':' {
+                return Some(trimmed_q.to_string());
+            }
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                return Some(decoded[1..].to_string());
+            }
+            if let Some(unc_tail) = decoded
+                .strip_prefix("//")
+                .or_else(|| decoded.strip_prefix("/\\\\"))
+            {
+                let norm = unc_tail.replace('\\', "/");
+                let clean = norm.trim_start_matches('/');
+                let mut parts = clean.split('/').filter(|s| !s.is_empty());
+                if parts.next().is_some() && parts.next().is_some() {
+                    return Some(format!("//{clean}"));
+                }
+                return None;
+            }
+        }
+        return Some(decoded);
+    }
+
+    if !windows_style {
         return None;
     }
+
     let decoded = percent_decode(rest);
-    let bytes = decoded.as_bytes();
-    if windows_style
-        && bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
+    let norm = decoded.replace('\\', "/");
+    let nb = norm.as_bytes();
+    if nb.len() >= 2
+        && nb[0].is_ascii_alphabetic()
+        && nb[1] == b':'
+        && nb.get(2).is_none_or(|&b| b == b'/')
     {
-        return Some(decoded[1..].to_string());
+        return Some(decoded);
     }
-    Some(decoded)
+
+    let clean = norm.trim_start_matches('/');
+    let mut parts = clean.splitn(3, '/');
+    let server = parts.next().unwrap_or("");
+    let share = parts.next().unwrap_or("");
+    if !server.is_empty() && !share.is_empty() {
+        return Some(format!("//{clean}"));
+    }
+    None
 }
 
 fn parse_file_uri(uri: &str) -> Option<PathBuf> {
@@ -471,6 +531,175 @@ fn build_tool_result(tool_name: &str, payload: Value, note: Option<String>) -> V
     result
 }
 
+struct ProgressState {
+    last_pct: u64,
+    last_emit: Instant,
+    emitted_mid: bool,
+    done: bool,
+}
+
+struct ProgressTracker<'a, W: Write> {
+    writer: &'a Mutex<W>,
+    token: &'a Value,
+    tool_name: &'a str,
+    cancel_flag: &'a AtomicBool,
+    start: Instant,
+    state: Mutex<ProgressState>,
+}
+
+impl<'a, W: Write> ProgressTracker<'a, W> {
+    fn new(
+        writer: &'a Mutex<W>,
+        token: &'a Value,
+        tool_name: &'a str,
+        cancel_flag: &'a AtomicBool,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            writer,
+            token,
+            tool_name,
+            cancel_flag,
+            start: now,
+            state: Mutex::new(ProgressState {
+                last_pct: 0,
+                last_emit: now,
+                emitted_mid: false,
+                done: false,
+            }),
+        }
+    }
+
+    fn stage_label(&self, elapsed_secs: u64) -> &'static str {
+        match self.tool_name {
+            "appsec_scan" | "appsec_sarif" => {
+                if elapsed_secs < 4 {
+                    "Scanning repository AST, secrets & dependencies"
+                } else if elapsed_secs < 12 {
+                    "Analyzing taint paths & reachability"
+                } else {
+                    "Finalizing scan findings & provenance"
+                }
+            }
+            "appsec_gate" => {
+                if elapsed_secs < 5 {
+                    "Running policy gate scan & domain audit"
+                } else {
+                    "Evaluating KEV/EPSS, SLA & license rules"
+                }
+            }
+            "appsec_domain_audit" => "Auditing AI/MCP & IaC/CI-CD configs",
+            "appsec_redteam" => "Running adversarial MCP red-team probes",
+            "appsec_crosswalk" => "Mapping controls to ASVS & compliance frameworks",
+            "appsec_remediate" => "Synthesizing patch & detached sandbox verification",
+            "appsec_verify_fix" => "Verifying structural closure & regressions",
+            "appsec_portfolio" => "Aggregating multi-repo posture & SBOM rollups",
+            "appsec_sync_threat_intel" => "Synchronizing KEV/EPSS/OSV threat intelligence",
+            "appsec_threat_model" => "Building attack surface & STRIDE threat model",
+            "appsec_ensure_engine" => "Verifying or provisioning infra-engine binary",
+            _ => "Executing tool",
+        }
+    }
+
+    fn send_start(&self) {
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = send_json_locked(
+            self.writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": self.token,
+                    "progress": 0,
+                    "total": 100,
+                    "message": format!("Running {}", self.tool_name)
+                }
+            }),
+        );
+    }
+
+    fn emit_stage(&self, elapsed_ms: u64, hint: Option<&str>) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.done || self.cancel_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let elapsed_secs = elapsed_ms / 1000;
+        let raw_pct = 5 + (elapsed_ms.saturating_mul(90)) / (elapsed_ms.saturating_add(12_000));
+        let pct = raw_pct.max(st.last_pct.saturating_add(1)).min(95);
+        st.last_pct = pct;
+        st.last_emit = Instant::now();
+        st.emitted_mid = true;
+
+        let label = self.stage_label(elapsed_secs);
+        let msg = match hint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => format!("{label}: {h} ({elapsed_secs}s)"),
+            None => format!("{label} ({elapsed_secs}s)"),
+        };
+        let _ = send_json_locked(
+            self.writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": self.token,
+                    "progress": pct,
+                    "total": 100,
+                    "message": msg
+                }
+            }),
+        );
+    }
+
+    fn maybe_heartbeat(&self) {
+        let should_emit = {
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.done || self.cancel_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            if !st.emitted_mid {
+                self.start.elapsed() >= Duration::from_millis(500)
+            } else {
+                st.last_emit.elapsed() >= Duration::from_millis(1600)
+            }
+        };
+        if should_emit {
+            self.emit_stage(self.start.elapsed().as_millis() as u64, None);
+        }
+    }
+
+    fn finish_and_send_complete(&self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.done = true;
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = send_json_locked(
+            self.writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": self.token,
+                    "progress": 100,
+                    "total": 100,
+                    "message": format!("Completed {}", self.tool_name)
+                }
+            }),
+        );
+    }
+}
+
 struct CancelAllOnDrop<'a> {
     active: &'a Mutex<HashMap<String, Arc<AtomicBool>>>,
     armed: bool,
@@ -733,7 +962,7 @@ pub fn serve<R: BufRead, W: Write + Send>(
                                 "version": VERSION
                             },
                             "instructions": format!(
-                                "AppSec Cockpit MCP server (15 model-visible tools + appsec_ui_findings_page UI helper + ui://appsec-cockpit/cockpit.html MCP App; roots_aware={client_supports_roots}). Always pass explicit `project` path to target repository; all AppSec databases, DSSE keys, and Cockpit logs remain strictly external to target repositories."
+                                "AppSec Cockpit MCP server (16 model-visible tools + 4 app-only UI helpers: appsec_ui_findings_page, appsec_ui_state_get, appsec_ui_state_set, appsec_ui_history + ui://appsec-cockpit/cockpit.html MCP App; roots_aware={client_supports_roots}). Always pass explicit `project` path to target repository; all AppSec databases, DSSE keys, and Cockpit logs remain strictly external to target repositories."
                             )
                         }
                     });
@@ -881,29 +1110,65 @@ pub fn serve<R: BufRead, W: Write + Send>(
                     let active_ref = &active_calls;
 
                     scope.spawn(move || {
-                        if let Some(ref token) = progress_token {
-                            let _ = send_json_locked(
-                                writer_ref,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "notifications/progress",
-                                    "params": {
-                                        "progressToken": token,
-                                        "progress": 0,
-                                        "total": 100,
-                                        "message": format!("Running {tool_name_owned}")
-                                    }
-                                }),
-                            );
+                        let tracker = progress_token.as_ref().map(|token| {
+                            ProgressTracker::new(writer_ref, token, &tool_name_owned, &cancel_flag)
+                        });
+                        if let Some(ref tr) = tracker {
+                            tr.send_start();
                         }
 
-                        let outcome = call_tool_for_transport(
-                            &tool_name_owned,
-                            &args,
-                            root_snapshot.as_deref(),
-                            timeout,
-                            Some(&cancel_flag),
-                        );
+                        let outcome = if let Some(ref tr) = tracker {
+                            let done_pair = (Mutex::new(false), Condvar::new());
+                            std::thread::scope(|inner| {
+                                inner.spawn(|| {
+                                    let (mtx, cvar) = &done_pair;
+                                    let mut guard = mtx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    while !*guard && !cancel_flag.load(Ordering::SeqCst) {
+                                        let (next, _) = cvar
+                                            .wait_timeout(guard, Duration::from_millis(200))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        guard = next;
+                                        if *guard || cancel_flag.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        drop(guard);
+                                        tr.maybe_heartbeat();
+                                        guard = mtx
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    }
+                                });
+                                let cb = |elapsed_ms: u64, hint: Option<&str>| {
+                                    tr.emit_stage(elapsed_ms, hint);
+                                };
+                                let res = call_tool_for_transport_with_progress(
+                                    &tool_name_owned,
+                                    &args,
+                                    root_snapshot.as_deref(),
+                                    timeout,
+                                    Some(&cancel_flag),
+                                    Some(&cb),
+                                );
+                                let (mtx, cvar) = &done_pair;
+                                let mut guard = mtx
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *guard = true;
+                                cvar.notify_all();
+                                res
+                            })
+                        } else {
+                            call_tool_for_transport_with_progress(
+                                &tool_name_owned,
+                                &args,
+                                root_snapshot.as_deref(),
+                                timeout,
+                                Some(&cancel_flag),
+                                None,
+                            )
+                        };
 
                         {
                             let mut guard = active_ref
@@ -923,20 +1188,8 @@ pub fn serve<R: BufRead, W: Write + Send>(
                             Err(msg) => err_result(msg),
                         };
 
-                        if let Some(ref token) = progress_token {
-                            let _ = send_json_locked(
-                                writer_ref,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "notifications/progress",
-                                    "params": {
-                                        "progressToken": token,
-                                        "progress": 100,
-                                        "total": 100,
-                                        "message": format!("Completed {tool_name_owned}")
-                                    }
-                                }),
-                            );
+                        if let Some(ref tr) = tracker {
+                            tr.finish_and_send_complete();
                         }
 
                         let resp = json!({
@@ -1045,6 +1298,32 @@ mod tests {
         assert_eq!(
             normalize_file_uri_str("file:///C:/Users/dev/my%20repo", true).as_deref(),
             Some("C:/Users/dev/my repo")
+        );
+        assert_eq!(
+            normalize_file_uri_str("file://C:/Users/dev/my%20repo", true).as_deref(),
+            Some("C:/Users/dev/my repo")
+        );
+        assert_eq!(
+            normalize_file_uri_str("file://C%3A/Users/dev/my%20repo", true).as_deref(),
+            Some("C:/Users/dev/my repo")
+        );
+        assert_eq!(
+            normalize_file_uri_str("file:///?/C:/Users/dev/my%20repo", true).as_deref(),
+            Some("C:/Users/dev/my repo")
+        );
+        assert_eq!(
+            normalize_file_uri_str("file://server/share/my%20repo", true).as_deref(),
+            Some("//server/share/my repo")
+        );
+        assert_eq!(
+            normalize_file_uri_str("file:////server/share/my%20repo", true).as_deref(),
+            Some("//server/share/my repo")
+        );
+        assert_eq!(normalize_file_uri_str("file://server", true), None);
+        assert_eq!(normalize_file_uri_str("file://server/", true), None);
+        assert_eq!(
+            normalize_file_uri_str("file://server/share/my%20repo", false),
+            None
         );
         assert_eq!(
             normalize_file_uri_str("file:///tmp/my%20repo", false).as_deref(),
@@ -1177,7 +1456,7 @@ mod tests {
         assert_eq!(resps.len(), 5);
         assert!(resps[0].get("result").is_some());
         assert_eq!(resps[1]["result"], json!({}));
-        assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 20);
         assert_eq!(resps[3]["result"]["resources"].as_array().unwrap().len(), 1);
         assert_eq!(resps[4]["error"]["code"], -32602);
 
@@ -1245,5 +1524,44 @@ mod tests {
             .find(|r| r["id"] == 12)
             .expect("missing response 12");
         assert!(r_12["result"]["structuredContent"]["project"].is_null());
+    }
+
+    #[test]
+    fn progress_tracker_emits_monotonic_mid_progress_and_suppresses_after_cancel() {
+        let out = Mutex::new(Vec::<u8>::new());
+        let token = json!("tok-w7");
+        let cancel = AtomicBool::new(false);
+        let tracker = ProgressTracker::new(&out, &token, "appsec_scan", &cancel);
+        tracker.send_start();
+        tracker.emit_stage(600, Some("indexing graph"));
+        tracker.emit_stage(2200, None);
+        tracker.finish_and_send_complete();
+
+        let text = String::from_utf8(out.into_inner().unwrap()).unwrap();
+        let msgs: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["params"]["progress"], 0);
+        let p1 = msgs[1]["params"]["progress"].as_u64().unwrap();
+        let p2 = msgs[2]["params"]["progress"].as_u64().unwrap();
+        assert!((1..=95).contains(&p1));
+        assert!(p2 > p1 && p2 <= 95);
+        assert!(
+            msgs[1]["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("indexing graph")
+        );
+        assert_eq!(msgs[3]["params"]["progress"], 100);
+
+        // Once cancelled, neither stage updates nor completion are emitted.
+        let out_cancel = Mutex::new(Vec::<u8>::new());
+        let cancel2 = AtomicBool::new(true);
+        let tracker2 = ProgressTracker::new(&out_cancel, &token, "appsec_gate", &cancel2);
+        tracker2.emit_stage(700, Some("should skip"));
+        tracker2.finish_and_send_complete();
+        assert!(out_cancel.into_inner().unwrap().is_empty());
     }
 }

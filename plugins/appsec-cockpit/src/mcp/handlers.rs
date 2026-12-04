@@ -1,26 +1,41 @@
 //! Tool dispatch handlers, path/CLI validation, session pagination cache, CI templates, and Cockpit lifecycle.
 
+#[cfg(test)]
+use super::budget::cache_payload;
 use super::budget::{
-    cache_payload, cap_sarif_budget, enforce_payload_budget, filter_findings_payload,
-    filter_named_array_payload, lookup_rule_and_file_from_cache, resolve_cached_entry_for_ui,
-    severity_rank, value_contains_icase,
+    CacheKind, MAX_STRUCTURED_BYTES, build_compact_gate_summary, cache_tool_payload,
+    cap_sarif_budget, compute_severity_counts, current_utc_iso_timestamp, enforce_payload_budget,
+    filter_findings_payload, filter_named_array_payload, format_unix_secs_utc,
+    lookup_rule_and_file_from_cache, severity_rank, value_contains_icase, with_cached_entry_for_ui,
 };
 use super::cockpit::{
-    handle_ci_init, handle_cockpit_stop, handle_cockpit_url, handle_ensure_engine,
-    probe_cockpit_health, reap_finished_children,
+    cockpit_source_available, handle_ci_init, handle_cockpit_stop, handle_cockpit_url,
+    handle_ensure_engine, probe_cockpit_health, reap_finished_children,
 };
 use super::schema::{
-    UI_PAGE_TOOL_NAME, canonical_tool_name, reject_flag_injection, tools_list, validate_args,
+    UI_HISTORY_TOOL_NAME, UI_PAGE_TOOL_NAME, UI_STATE_GET_TOOL_NAME, UI_STATE_SET_TOOL_NAME,
+    canonical_tool_name, reject_flag_injection, tools_list, validate_args,
 };
-use crate::engine::{self, ResolvedEngine, VERSION, canonical_or_missing};
-use crate::hooks::policy::is_sensitive_secret_path_with_roots;
-use serde_json::{Value, json};
+use crate::engine::{self, ChildProgressCallback, ResolvedEngine, VERSION, canonical_or_missing};
+use crate::hooks::policy::{is_sensitive_secret_dir, is_sensitive_secret_path_with_roots};
+use serde_json::{Map, Value, json};
 use std::{
-    fs,
+    cmp::Ordering as CmpOrdering,
+    fs::{self, OpenOptions},
+    io::Read,
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
+
+const MAX_INPUT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_UI_STATE_BYTES: usize = 64 * 1024;
+const MAX_THREAT_MODEL_FILE_BYTES: u64 = 512 * 1024;
+const MAX_STDERR_WARNINGS: usize = 16;
+const MAX_STDERR_WARNING_BYTES: usize = 512;
+const MAX_STDERR_WARNINGS_TOTAL_BYTES: usize = 4096;
+const UI_STATE_FILENAME: &str = "cockpit-ui-state.json";
 
 pub struct ToolExecution {
     pub payload: Value,
@@ -51,7 +66,7 @@ pub(super) fn opt_bool(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
 }
 
-fn opt_string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
+pub(super) fn opt_string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
     let Some(val) = args.get(key) else {
         return Ok(Vec::new());
     };
@@ -119,11 +134,28 @@ impl CliArgs {
     }
 }
 
+pub(super) fn path_inside_sensitive_dir(path: &Path) -> bool {
+    path.ancestors()
+        .any(|anc| !anc.as_os_str().is_empty() && is_sensitive_secret_dir(&anc.to_string_lossy()))
+}
+
+pub(super) fn path_has_git_component(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
+pub(super) fn find_git_repo_ancestor(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|anc| !anc.as_os_str().is_empty() && fs::symlink_metadata(anc.join(".git")).is_ok())
+        .map(Path::to_path_buf)
+}
+
 /// Validate external write target: checks `symlink_metadata(&abs)` BEFORE canonicalizing
-/// so dangling or target-escaping symlinks cannot bypass overwrite checks.
-pub(super) fn validate_external_out_path(
+/// so dangling or target-escaping symlinks cannot bypass overwrite checks, and blocks
+/// sensitive secret targets, plugin directories, and git repositories.
+pub(super) fn validate_external_out_path_with_env(
     raw_out: &str,
     project: Option<&Path>,
+    env: &dyn engine::env::Env,
 ) -> Result<PathBuf, String> {
     let trimmed = raw_out.trim();
     if trimmed.is_empty()
@@ -136,6 +168,14 @@ pub(super) fn validate_external_out_path(
     if trimmed.starts_with('-') {
         return Err("Invalid `out` path: must not start with `-`.".to_string());
     }
+    let roots: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+    if is_sensitive_secret_path_with_roots(trimmed, &roots, true)
+        || is_sensitive_secret_dir(trimmed)
+        || path_inside_sensitive_dir(Path::new(trimmed))
+    {
+        return Err("Refusing sensitive secret path in `out`.".to_string());
+    }
+
     let pb = PathBuf::from(trimmed);
     let abs = if pb.is_absolute() {
         pb
@@ -148,15 +188,34 @@ pub(super) fn validate_external_out_path(
         );
     };
 
+    if is_sensitive_secret_path_with_roots(&abs.to_string_lossy(), &roots, true)
+        || path_inside_sensitive_dir(&abs)
+        || path_has_git_component(&abs)
+    {
+        return Err(format!(
+            "Refusing `out` path `{}` targeting sensitive secret or `.git` path.",
+            abs.display()
+        ));
+    }
+
     if let Ok(meta) = fs::symlink_metadata(&abs)
         && (meta.file_type().is_symlink() || meta.is_dir())
     {
         return Err("`out` path must not be a symlink or directory.".to_string());
     }
 
-    let canon = canonical_or_missing(&abs)?;
+    let canon = engine::state::canonical_or_missing_with_env(&abs, env)?;
+    if is_sensitive_secret_path_with_roots(&canon.to_string_lossy(), &roots, true)
+        || path_inside_sensitive_dir(&canon)
+        || path_has_git_component(&canon)
+    {
+        return Err(format!(
+            "Refusing `out` path `{}` targeting sensitive secret or `.git` path.",
+            canon.display()
+        ));
+    }
     if let Some(proj) = project
-        && engine::inside_dir(&canon, proj)
+        && engine::state::inside_dir_with_env(&canon, proj, env)
     {
         return Err(format!(
             "Refusing `out` path `{}` inside target repository `{}`; write exports outside the repository.",
@@ -164,10 +223,20 @@ pub(super) fn validate_external_out_path(
             proj.display()
         ));
     }
-    if canon.ancestors().any(engine::is_plugin_dir) {
+    if canon
+        .ancestors()
+        .any(|anc| engine::state::is_plugin_dir_with_env(anc, env))
+    {
         return Err(format!(
             "Refusing `out` path `{}` inside plugin directory.",
             canon.display()
+        ));
+    }
+    if let Some(git_root) = find_git_repo_ancestor(&canon) {
+        return Err(format!(
+            "Refusing `out` path `{}` inside target repository `{}`; write exports outside the repository.",
+            canon.display(),
+            git_root.display()
         ));
     }
     if let Ok(meta) = fs::symlink_metadata(&canon)
@@ -176,6 +245,46 @@ pub(super) fn validate_external_out_path(
         return Err("`out` path must not be a symlink or directory.".to_string());
     }
     Ok(canon)
+}
+
+pub(super) fn validate_external_out_path(
+    raw_out: &str,
+    project: Option<&Path>,
+) -> Result<PathBuf, String> {
+    validate_external_out_path_with_env(raw_out, project, &engine::env::SystemEnv)
+}
+
+fn is_allowed_system_symlink_prefix(anc: &Path) -> bool {
+    if anc.parent() == Some(Path::new("/")) {
+        return true;
+    }
+    let temp_dir = std::env::temp_dir();
+    if !temp_dir.as_os_str().is_empty() && temp_dir.starts_with(anc) {
+        return true;
+    }
+    engine::home_dir().is_some_and(|h| h.starts_with(anc))
+}
+
+fn path_starts_with_lexical(candidate: &Path, parent: &Path) -> bool {
+    let c_lex = engine::normalize_lexical(candidate);
+    let p_lex = engine::normalize_lexical(parent);
+    #[cfg(windows)]
+    {
+        c_lex
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .starts_with(
+                &p_lex
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase(),
+            )
+    }
+    #[cfg(not(windows))]
+    {
+        c_lex == p_lex || c_lex.starts_with(&p_lex)
+    }
 }
 
 fn validate_input_file_path(
@@ -196,6 +305,18 @@ fn validate_input_file_path(
     if trimmed.starts_with('-') {
         return Err(format!("Argument `{field}` must not start with `-`."));
     }
+
+    let roots: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+    if is_sensitive_secret_path_with_roots(trimmed, &roots, true)
+        || is_sensitive_secret_dir(trimmed)
+        || path_inside_sensitive_dir(Path::new(trimmed))
+        || path_has_git_component(Path::new(trimmed))
+    {
+        return Err(format!(
+            "Refusing sensitive secret or `.git` path in `{field}`."
+        ));
+    }
+
     let pb = PathBuf::from(trimmed);
     let abs = if pb.is_absolute() {
         pb
@@ -212,9 +333,50 @@ fn validate_input_file_path(
         cwd.join(pb)
     };
 
-    let roots: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-    if is_sensitive_secret_path_with_roots(&abs.to_string_lossy(), &roots, true) {
-        return Err(format!("Refusing sensitive secret file path in `{field}`."));
+    if is_sensitive_secret_path_with_roots(&abs.to_string_lossy(), &roots, true)
+        || is_sensitive_secret_dir(&abs.to_string_lossy())
+        || path_inside_sensitive_dir(&abs)
+        || path_has_git_component(&abs)
+    {
+        return Err(format!(
+            "Refusing sensitive secret or `.git` path in `{field}`."
+        ));
+    }
+
+    let sym_meta = fs::symlink_metadata(&abs).map_err(|e| {
+        format!(
+            "Input file `{field}` (`{}`) is unreadable: {e}",
+            abs.display()
+        )
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symlinked input file `{field}` (`{}`).",
+            abs.display()
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(format!(
+            "Argument `{field}` (`{}`) must be a regular file.",
+            abs.display()
+        ));
+    }
+
+    if let Some(parent) = abs.parent() {
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(anc_meta) = fs::symlink_metadata(anc)
+                && anc_meta.file_type().is_symlink()
+                && !is_allowed_system_symlink_prefix(anc)
+            {
+                return Err(format!(
+                    "Refusing symlinked parent directory `{}` in `{field}`.",
+                    anc.display()
+                ));
+            }
+        }
     }
 
     let canon = fs::canonicalize(&abs).map_err(|e| {
@@ -223,9 +385,22 @@ fn validate_input_file_path(
             abs.display()
         )
     })?;
-    if is_sensitive_secret_path_with_roots(&canon.to_string_lossy(), &roots, true) {
+    if let Some(proj) = project
+        && path_starts_with_lexical(&abs, proj)
+        && !engine::inside_dir(&canon, proj)
+    {
         return Err(format!(
-            "Refusing symlinked sensitive secret file in `{field}`."
+            "Refusing `{field}` symlink parent escape outside repository `{}`.",
+            proj.display()
+        ));
+    }
+    if is_sensitive_secret_path_with_roots(&canon.to_string_lossy(), &roots, true)
+        || is_sensitive_secret_dir(&canon.to_string_lossy())
+        || path_inside_sensitive_dir(&canon)
+        || path_has_git_component(&canon)
+    {
+        return Err(format!(
+            "Refusing sensitive secret or `.git` path in `{field}`."
         ));
     }
     let meta = fs::metadata(&canon).map_err(|e| {
@@ -237,6 +412,12 @@ fn validate_input_file_path(
     if !meta.is_file() {
         return Err(format!(
             "Argument `{field}` (`{}`) must be a regular file.",
+            canon.display()
+        ));
+    }
+    if meta.len() > MAX_INPUT_FILE_BYTES {
+        return Err(format!(
+            "Input file `{field}` (`{}`) exceeds maximum allowed size of {MAX_INPUT_FILE_BYTES} bytes.",
             canon.display()
         ));
     }
@@ -256,6 +437,82 @@ fn parse_json_or_wrap(raw: &str) -> Value {
         .unwrap_or_else(|_| json!({ "raw_output": raw.trim() }))
 }
 
+fn sanitize_stderr_warnings(stderr: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut total_bytes = 0usize;
+    for raw_line in stderr.lines() {
+        if warnings.len() >= MAX_STDERR_WARNINGS {
+            break;
+        }
+        let mut clean = String::new();
+        let mut chars = raw_line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if !c.is_control() {
+                clean.push(c);
+            } else if c == '\t' {
+                clean.push(' ');
+            }
+        }
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut end = trimmed.len().min(MAX_STDERR_WARNING_BYTES);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let bounded = &trimmed[..end];
+        if warnings.iter().any(|existing: &String| existing == bounded) {
+            continue;
+        }
+        if total_bytes.saturating_add(bounded.len()) > MAX_STDERR_WARNINGS_TOTAL_BYTES {
+            break;
+        }
+        total_bytes += bounded.len();
+        warnings.push(bounded.to_string());
+    }
+    warnings
+}
+
+fn attach_stderr_warnings(val: &mut Value, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let warning_vals: Vec<Value> = warnings.iter().cloned().map(Value::String).collect();
+    match obj.get_mut("warnings") {
+        None => {
+            obj.insert("warnings".to_string(), Value::Array(warning_vals));
+        }
+        Some(Value::Array(arr)) => {
+            for w in warnings {
+                if arr.len() >= MAX_STDERR_WARNINGS * 2 {
+                    break;
+                }
+                if !arr.iter().any(|item| item.as_str() == Some(w.as_str())) {
+                    arr.push(Value::String(w.clone()));
+                }
+            }
+        }
+        Some(_) => {
+            obj.insert("_warnings".to_string(), Value::Array(warning_vals));
+        }
+    }
+}
+
 pub(super) fn format_engine_status_error(exit_code: i32, stdout: &str, stderr: &str) -> String {
     if !stderr.trim().is_empty() {
         stderr.trim().to_string()
@@ -266,6 +523,46 @@ pub(super) fn format_engine_status_error(exit_code: i32, stdout: &str, stderr: &
     }
 }
 
+fn run_appsec_raw_with_progress(
+    engine: &ResolvedEngine,
+    cli_args: &[String],
+    allow_exit2: bool,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
+) -> Result<(i32, String, Vec<String>), String> {
+    check_cancelled(cancelled)?;
+    let (exit_code, stdout, stderr) =
+        engine::run_infra_appsec_with_progress(engine, cli_args, timeout, cancelled, on_progress)?;
+    let exit_ok = exit_code == 0 || (allow_exit2 && exit_code == 2);
+    if !exit_ok {
+        return Err(format_engine_status_error(exit_code, &stdout, &stderr));
+    }
+    let warnings = sanitize_stderr_warnings(&stderr);
+    Ok((exit_code, stdout, warnings))
+}
+
+fn run_appsec_json_with_progress(
+    engine: &ResolvedEngine,
+    cli_args: &[String],
+    allow_exit2: bool,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
+) -> Result<(i32, Value, Vec<String>), String> {
+    let (exit_code, stdout, warnings) = run_appsec_raw_with_progress(
+        engine,
+        cli_args,
+        allow_exit2,
+        timeout,
+        cancelled,
+        on_progress,
+    )?;
+    let val = parse_json_or_wrap(&stdout);
+    Ok((exit_code, val, warnings))
+}
+
+#[cfg(all(test, unix))]
 fn run_appsec_json_with_control(
     engine: &ResolvedEngine,
     cli_args: &[String],
@@ -273,14 +570,10 @@ fn run_appsec_json_with_control(
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
 ) -> Result<(i32, Value), String> {
-    check_cancelled(cancelled)?;
-    let (exit_code, stdout, stderr) =
-        engine::run_infra_appsec_with_control(engine, cli_args, timeout, cancelled)?;
-    let exit_ok = exit_code == 0 || (allow_exit2 && exit_code == 2);
-    if !exit_ok {
-        return Err(format_engine_status_error(exit_code, &stdout, &stderr));
-    }
-    Ok((exit_code, parse_json_or_wrap(&stdout)))
+    let (exit_code, mut val, warnings) =
+        run_appsec_json_with_progress(engine, cli_args, allow_exit2, timeout, cancelled, None)?;
+    attach_stderr_warnings(&mut val, &warnings);
+    Ok((exit_code, val))
 }
 
 fn attach_state_metadata(
@@ -303,49 +596,70 @@ fn attach_state_metadata(
     val
 }
 
-fn handle_status(
+fn handle_status_with_env_and_progress(
     args: &Value,
     active_root: Option<&Path>,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    env: &dyn engine::env::Env,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     reap_finished_children();
     let explicit_project = opt_str(args, "project");
     let explicit_state = opt_str(args, "state_dir");
     let project = match explicit_project {
-        Some(p) => Some(engine::validate_project_dir(p)?),
+        Some(p) => Some(engine::state::validate_project_dir_with_env(p, env)?),
         None if explicit_state.is_none() => active_root
-            .filter(|r| !engine::is_plugin_dir(r) && r.is_dir())
+            .filter(|r| !engine::state::is_plugin_dir_with_env(r, env) && r.is_dir())
             .map(Path::to_path_buf),
         None => None,
     };
     let state_dir = match (&project, explicit_state) {
-        (Some(p), s) => Some(engine::resolve_state_dir(p, s)?),
-        (None, Some(s)) => Some(engine::resolve_threat_intel_state_dir(None, Some(s))?),
+        (Some(p), s) => Some(engine::state::resolve_state_dir_with_env(p, s, env)?),
+        (None, Some(s)) => Some(engine::state::resolve_threat_intel_state_dir_with_env(
+            None,
+            Some(s),
+            env,
+        )?),
         (None, None) => None,
     };
 
-    let (engine_res, engine_error) = match engine::locate_engine_local() {
+    let (engine_res, engine_error) = match engine::locator::locate_engine_local_with_env(env) {
         Ok(res) => (res, None),
         Err(err) => (None, Some(err)),
     };
     let cockpit = state_dir.as_deref().and_then(probe_cockpit_health);
+    let source_available = cockpit_source_available(
+        engine_res.as_ref().map(|e| e.path.as_path()),
+        project.as_deref(),
+        env,
+    );
 
+    let mut portfolio_cached = false;
     let portfolio = match (&engine_res, &project, &state_dir) {
         (Some(eng), Some(proj), Some(sd)) => {
             let mut cli = CliArgs::new("portfolio");
             cli.push_path("--project", proj);
             cli.push_path("--state-dir", sd);
-            match run_appsec_json_with_control(eng, &cli.0, false, timeout, cancelled) {
-                Ok((_, v)) => Some(v),
+            match run_appsec_json_with_progress(eng, &cli.0, false, timeout, cancelled, on_progress)
+            {
+                Ok((code, mut v, warnings)) => {
+                    attach_stderr_warnings(&mut v, &warnings);
+                    let enriched = attach_state_metadata(v, sd, Some(proj), Some(code));
+                    if enriched.get("ok").and_then(Value::as_bool) != Some(false) {
+                        cache_tool_payload(sd, Some(proj), CacheKind::Portfolio, &enriched);
+                        portfolio_cached = true;
+                    }
+                    Some(enriched)
+                }
                 Err(e) => Some(json!({ "ok": false, "error": e })),
             }
         }
         _ => None,
     };
 
-    Ok(enforce_payload_budget(json!({
+    let mut out = enforce_payload_budget(json!({
         "ok": true,
         "plugin": "appsec-cockpit",
         "version": VERSION,
@@ -358,15 +672,113 @@ fn handle_status(
         "project": project,
         "active_root": active_root,
         "state_dir": state_dir,
+        "cockpit_source_available": source_available,
         "cockpit": cockpit.unwrap_or_else(|| json!({"running": false, "url": Value::Null, "port": Value::Null})),
         "portfolio": portfolio,
-    })))
+    }));
+    if portfolio_cached {
+        let port_truncated = out.pointer("/portfolio/truncated").and_then(Value::as_bool)
+            == Some(true)
+            || out.get("truncated").and_then(Value::as_bool) == Some(true)
+            || out.get("portfolio").is_some_and(|p| {
+                let total = p
+                    .get("total_projects")
+                    .or_else(|| p.get("projects_total"))
+                    .and_then(Value::as_u64);
+                let ret = p
+                    .get("returned_projects")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        p.get("projects")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                    });
+                matches!((total, ret), (Some(t), Some(r)) if r < t)
+            });
+        if port_truncated {
+            if let Some(p_obj) = out.get_mut("portfolio").and_then(Value::as_object_mut) {
+                p_obj.insert("ui_page_available".to_string(), json!(true));
+            }
+            if let Some(root_obj) = out.as_object_mut() {
+                root_obj.insert("ui_page_available".to_string(), json!(true));
+            }
+            if serde_json::to_vec(&out).is_ok_and(|v| v.len() > MAX_STRUCTURED_BYTES) {
+                out = enforce_payload_budget(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, unix))]
+fn handle_status_with_env(
+    args: &Value,
+    active_root: Option<&Path>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    env: &dyn engine::env::Env,
+) -> Result<Value, String> {
+    handle_status_with_env_and_progress(args, active_root, timeout, cancelled, env, None)
+}
+
+fn handle_status(
+    args: &Value,
+    active_root: Option<&Path>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
+) -> Result<Value, String> {
+    handle_status_with_env_and_progress(
+        args,
+        active_root,
+        timeout,
+        cancelled,
+        &engine::env::SystemEnv,
+        on_progress,
+    )
+}
+
+fn build_sarif_summary_note(
+    state_dir: &Path,
+    code: i32,
+    trimmed: bool,
+    val: &Value,
+    extra: Option<&str>,
+    warnings: &[String],
+) -> String {
+    let (runs_count, total_results) = val
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            let total: usize = runs
+                .iter()
+                .filter_map(|r| r.get("results").and_then(Value::as_array).map(Vec::len))
+                .sum();
+            (runs.len(), total)
+        })
+        .unwrap_or((0, 0));
+    let mut parts = Vec::new();
+    if let Some(ex) = extra.filter(|s| !s.is_empty()) {
+        parts.push(ex.to_string());
+    }
+    parts.push(format!("state_dir={}", state_dir.display()));
+    parts.push(format!("exit_code={code}"));
+    parts.push(format!("sarif_runs={runs_count}"));
+    parts.push(format!("total_results={total_results}"));
+    if trimmed {
+        parts.push("sarif_results_truncated=true".to_string());
+    }
+    if !warnings.is_empty() {
+        parts.push(format!("warnings={}", warnings.join(" | ")));
+    }
+    parts.join(", ")
 }
 
 fn handle_scan(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<ToolExecution, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -390,39 +802,163 @@ fn handle_scan(
         cli.push_path("--vex", &validated);
     }
     cli.push_bool_flag(args, "ignore_vex_not_affected", "--ignore-vex-not-affected");
+    cli.push_bool_flag(args, "publish", "--publish");
     cli.push_safe_str(args, "standard", "--standard")?;
     cli.push_safe_str(args, "format", "--format")?;
 
+    let out_file = opt_str(args, "out")
+        .map(|raw| validate_external_out_path(raw, Some(&project)))
+        .transpose()?;
+    if let Some(ref p) = out_file {
+        cli.push_path("--out", p);
+    }
+
     let engine = engine::ensure_engine(true)?;
-    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    let (code, mut val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
+    if let Some(p) = out_file {
+        let mut resp = json!({
+            "ok": true,
+            "out": p,
+            "project": project,
+            "state_dir": state_dir,
+            "exit_code": code,
+            "format": opt_str(args, "format").unwrap_or("json"),
+            "summary": val,
+        });
+        attach_stderr_warnings(&mut resp, &warnings);
+        return Ok(ToolExecution {
+            payload: enforce_payload_budget(resp),
+            summary_note: None,
+        });
+    }
     if opt_str(args, "format") == Some("sarif") {
+        cache_tool_payload(&state_dir, Some(&project), CacheKind::Sarif, &val);
         let (capped, trimmed) = cap_sarif_budget(val);
-        let note = format!(
-            "state_dir={}, exit_code={code}{}",
-            state_dir.display(),
-            if trimmed {
-                ", sarif_results_truncated=true"
-            } else {
-                ""
-            }
-        );
+        let note = build_sarif_summary_note(&state_dir, code, trimmed, &capped, None, &warnings);
         return Ok(ToolExecution {
             payload: capped,
             summary_note: Some(note),
         });
     }
+    attach_stderr_warnings(&mut val, &warnings);
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
-    cache_payload(&state_dir, Some(&project), false, &enriched);
+    cache_tool_payload(&state_dir, Some(&project), CacheKind::Scan, &enriched);
     Ok(ToolExecution {
         payload: filter_findings_payload(enriched, args),
         summary_note: None,
     })
 }
 
+fn detect_array_key<'a>(val: &Value, candidates: &[&'a str], default: &'a str) -> &'a str {
+    candidates
+        .iter()
+        .copied()
+        .find(|k| {
+            val.get(*k)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|k| val.get(*k).and_then(Value::as_array).is_some())
+        })
+        .unwrap_or(default)
+}
+
+fn extract_array_slice<'a>(val: &'a Value, candidates: &[&str]) -> &'a [Value] {
+    candidates
+        .iter()
+        .find_map(|k| {
+            val.get(*k)
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find_map(|k| val.get(*k).and_then(Value::as_array))
+        })
+        .map_or(&[][..], Vec::as_slice)
+}
+
+fn sync_domain_audit_count_parity(out: &mut Value, primary_key: &str) {
+    let total_val = out
+        .get(format!("total_{primary_key}"))
+        .or_else(|| out.get("total_checks"))
+        .or_else(|| out.get("total_findings"))
+        .or_else(|| out.get("findings_count"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            out.get(primary_key)
+                .and_then(Value::as_array)
+                .map(|a| a.len() as u64)
+        });
+    let returned_val = out
+        .get(format!("returned_{primary_key}"))
+        .or_else(|| out.get("returned_checks"))
+        .or_else(|| out.get("returned_findings"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            out.get(primary_key)
+                .and_then(Value::as_array)
+                .map(|a| a.len() as u64)
+        });
+    let truncated = out.get("truncated").and_then(Value::as_bool) == Some(true);
+    let Some(obj) = out.as_object_mut() else {
+        return;
+    };
+    if let Some(tot) = total_val {
+        obj.entry("total_checks").or_insert_with(|| json!(tot));
+        obj.entry("total_findings").or_insert_with(|| json!(tot));
+    }
+    if let Some(ret) = returned_val {
+        obj.insert("returned_checks".to_string(), json!(ret));
+        obj.insert("returned_findings".to_string(), json!(ret));
+    }
+    if truncated {
+        obj.insert("ui_page_available".to_string(), json!(true));
+    }
+}
+
+fn finalize_audit_payload(
+    enriched: Value,
+    state_dir: &Path,
+    project: &Path,
+    kind: CacheKind<'_>,
+    candidates: &[&str],
+    default_key: &str,
+    args: &Value,
+) -> Value {
+    cache_tool_payload(state_dir, Some(project), kind, &enriched);
+    let array_key = detect_array_key(&enriched, candidates, default_key);
+    let mut out = filter_named_array_payload(enriched, array_key, args);
+    if matches!(kind, CacheKind::DomainAudit) {
+        sync_domain_audit_count_parity(&mut out, array_key);
+        if serde_json::to_vec(&out).is_ok_and(|v| v.len() > MAX_STRUCTURED_BYTES) {
+            out = enforce_payload_budget(out);
+            sync_domain_audit_count_parity(&mut out, array_key);
+        }
+    } else if out.get("truncated").and_then(Value::as_bool) == Some(true)
+        && out.get("ui_page_available").is_none()
+    {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("ui_page_available".to_string(), json!(true));
+        }
+        if serde_json::to_vec(&out).is_ok_and(|v| v.len() > MAX_STRUCTURED_BYTES) {
+            out = enforce_payload_budget(out);
+        }
+    }
+    out
+}
+
 fn handle_domain_audit(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -436,15 +972,26 @@ fn handle_domain_audit(
     cli.push_safe_str(args, "mode", "--mode")?;
 
     let engine = engine::ensure_engine(true)?;
-    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    let (code, mut val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
+    attach_stderr_warnings(&mut val, &warnings);
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
-    Ok(enforce_payload_budget(enriched))
+    Ok(finalize_audit_payload(
+        enriched,
+        &state_dir,
+        &project,
+        CacheKind::DomainAudit,
+        &["checks", "findings", "results"],
+        "checks",
+        args,
+    ))
 }
 
 fn handle_redteam(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -452,12 +999,20 @@ fn handle_redteam(
     )?;
     let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
 
+    let probe_live = opt_bool(args, "probe_live") == Some(true);
+    let no_sandbox = opt_bool(args, "no_sandbox") == Some(true);
+    if probe_live && no_sandbox {
+        return Err("Cannot combine `probe_live: true` with `no_sandbox: true`.".to_string());
+    }
+
     let mut cli = CliArgs::new("redteam");
     cli.push_path("--project", &project);
     cli.push_path("--state-dir", &state_dir);
-    if opt_bool(args, "probe_live") == Some(true) {
+    if probe_live {
         cli.push_raw("--allow-sandbox");
         cli.push_raw("--execute-stdio-probes");
+    } else if no_sandbox {
+        cli.push_raw("--no-sandbox");
     }
     cli.push_joined_list(args, "stdio_allowlist", "--stdio-allowlist")?;
     cli.push_joined_list(args, "families", "--families")?;
@@ -467,9 +1022,19 @@ fn handle_redteam(
         cli.push_raw(t.to_string());
     }
     let engine = engine::ensure_engine(true)?;
-    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    let (code, mut val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
+    attach_stderr_warnings(&mut val, &warnings);
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
-    Ok(enforce_payload_budget(enriched))
+    Ok(finalize_audit_payload(
+        enriched,
+        &state_dir,
+        &project,
+        CacheKind::Redteam,
+        &["probes", "results", "findings"],
+        "probes",
+        args,
+    ))
 }
 
 fn normalize_asvs_standard(raw: &str) -> Result<&'static str, String> {
@@ -482,10 +1047,47 @@ fn normalize_asvs_standard(raw: &str) -> Result<&'static str, String> {
     }
 }
 
+fn infer_crosswalk_standard(payload: &Value, args: &Value) -> &'static str {
+    payload
+        .get("standard_version")
+        .and_then(Value::as_str)
+        .and_then(|s| normalize_asvs_standard(s).ok())
+        .or_else(|| {
+            opt_str(args, "standard")
+                .or_else(|| opt_str(args, "asvs_version"))
+                .and_then(|s| normalize_asvs_standard(s).ok())
+        })
+        .unwrap_or("asvs_v4")
+}
+
+fn finalize_crosswalk_payload(
+    raw_json: &str,
+    state_dir: &Path,
+    project: &Path,
+    exit_code: i32,
+    args: &Value,
+) -> Value {
+    let enriched = attach_state_metadata(
+        parse_json_or_wrap(raw_json),
+        state_dir,
+        Some(project),
+        Some(exit_code),
+    );
+    let std_ver = infer_crosswalk_standard(&enriched, args);
+    cache_tool_payload(
+        state_dir,
+        Some(project),
+        CacheKind::Crosswalk(std_ver),
+        &enriched,
+    );
+    filter_named_array_payload(enriched, "controls", args)
+}
+
 fn handle_crosswalk(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -504,27 +1106,22 @@ fn handle_crosswalk(
     cli.push_safe_str(args, "format", "--format")?;
 
     let engine = engine::ensure_engine(true)?;
-    let (exit_code, stdout, stderr) =
-        engine::run_infra_appsec_with_control(&engine, &cli.0, timeout, cancelled)?;
-    if exit_code != 0 {
-        return Err(format_engine_status_error(exit_code, &stdout, &stderr));
-    }
+    let (exit_code, stdout, warnings) =
+        run_appsec_raw_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
     if opt_str(args, "format") == Some("md") {
-        Ok(enforce_payload_budget(json!({
+        let mut resp = json!({
             "ok": true,
             "format": "md",
             "project": project,
             "state_dir": state_dir,
             "markdown": stdout,
-        })))
+        });
+        attach_stderr_warnings(&mut resp, &warnings);
+        Ok(enforce_payload_budget(resp))
     } else {
-        let enriched = attach_state_metadata(
-            parse_json_or_wrap(&stdout),
-            &state_dir,
-            Some(&project),
-            Some(exit_code),
-        );
-        Ok(filter_named_array_payload(enriched, "controls", args))
+        let mut out = finalize_crosswalk_payload(&stdout, &state_dir, &project, exit_code, args);
+        attach_stderr_warnings(&mut out, &warnings);
+        Ok(out)
     }
 }
 
@@ -532,6 +1129,7 @@ fn handle_sarif(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<ToolExecution, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -565,29 +1163,24 @@ fn handle_sarif(
     }
 
     let engine = engine::ensure_engine(true)?;
-    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    let (code, val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
     if let Some(p) = out_file {
+        let mut resp = json!({
+            "ok": true,
+            "out": p,
+            "state_dir": state_dir,
+            "exit_code": code,
+            "summary": val,
+        });
+        attach_stderr_warnings(&mut resp, &warnings);
         Ok(ToolExecution {
-            payload: enforce_payload_budget(json!({
-                "ok": true,
-                "out": p,
-                "state_dir": state_dir,
-                "exit_code": code,
-                "summary": val,
-            })),
+            payload: enforce_payload_budget(resp),
             summary_note: None,
         })
     } else {
         let (capped, trimmed) = cap_sarif_budget(val);
-        let note = format!(
-            "state_dir={}, exit_code={code}{}",
-            state_dir.display(),
-            if trimmed {
-                ", sarif_results_truncated=true"
-            } else {
-                ""
-            }
-        );
+        let note = build_sarif_summary_note(&state_dir, code, trimmed, &capped, None, &warnings);
         Ok(ToolExecution {
             payload: capped,
             summary_note: Some(note),
@@ -602,6 +1195,7 @@ fn lookup_rule_and_file_from_scan(
     finding_id: &str,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<(String, String), String> {
     if let Some(hit) = lookup_rule_and_file_from_cache(state_dir, finding_id) {
         return Ok(hit);
@@ -609,10 +1203,11 @@ fn lookup_rule_and_file_from_scan(
     let mut scan_cli = CliArgs::new("scan");
     scan_cli.push_path("--project", project);
     scan_cli.push_path("--state-dir", state_dir);
-    let (code, scan_val) =
-        run_appsec_json_with_control(engine, &scan_cli.0, false, timeout, cancelled)?;
+    let (code, mut scan_val, warnings) =
+        run_appsec_json_with_progress(engine, &scan_cli.0, false, timeout, cancelled, on_progress)?;
+    attach_stderr_warnings(&mut scan_val, &warnings);
     let enriched = attach_state_metadata(scan_val.clone(), state_dir, Some(project), Some(code));
-    cache_payload(state_dir, Some(project), false, &enriched);
+    cache_tool_payload(state_dir, Some(project), CacheKind::Scan, &enriched);
     let findings = scan_val["findings"]
         .as_array()
         .ok_or_else(|| "Scan did not return a `findings` array.".to_string())?;
@@ -642,10 +1237,79 @@ fn lookup_rule_and_file_from_scan(
     Ok((rule.to_string(), file.to_string()))
 }
 
+fn relative_repo_slash_path(resolved: &Path, canon_project: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let r_str = resolved.to_string_lossy().replace('\\', "/");
+        let p_str = canon_project.to_string_lossy().replace('\\', "/");
+        let r_lc = r_str.to_ascii_lowercase();
+        let p_lc = p_str.trim_end_matches('/').to_ascii_lowercase();
+        if let Some(rest) = r_lc.strip_prefix(&format!("{p_lc}/")) {
+            let start = r_str.len() - rest.len();
+            return r_str[start..].to_string();
+        }
+        r_str
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+            .strip_prefix(canon_project)
+            .unwrap_or(resolved)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+}
+
+fn validate_verify_fix_file(raw_file: &str, project: &Path) -> Result<String, String> {
+    let clean = reject_flag_injection("file", raw_file)?;
+    if clean == "~" || clean.starts_with("~/") || clean.starts_with("~\\") {
+        return Err(
+            "Argument `file` must be a repository path, not a home-relative `~` path.".to_string(),
+        );
+    }
+    let roots = vec![project.to_path_buf()];
+    if is_sensitive_secret_path_with_roots(&clean, &roots, true)
+        || is_sensitive_secret_dir(&clean)
+        || path_inside_sensitive_dir(Path::new(&clean))
+    {
+        return Err("Refusing sensitive secret file path in `file`.".to_string());
+    }
+    let pb = Path::new(&clean);
+    let abs = if pb.is_absolute() {
+        pb.to_path_buf()
+    } else {
+        project.join(pb)
+    };
+    let lex = engine::normalize_lexical(&abs);
+    if !engine::inside_dir(&lex, project) || lex == project {
+        return Err(
+            "Argument `file` must stay within `project` (path traversal outside repository blocked)."
+                .to_string(),
+        );
+    }
+    let canon = canonical_or_missing(&abs)?;
+    if !engine::inside_dir(&canon, project) || canon == project {
+        return Err("Argument `file` resolves outside `project`.".to_string());
+    }
+    if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir())
+        || fs::metadata(&canon).is_ok_and(|m| m.is_dir())
+    {
+        return Err("Argument `file` must refer to a file, not a directory.".to_string());
+    }
+    if is_sensitive_secret_path_with_roots(&canon.to_string_lossy(), &roots, true)
+        || path_inside_sensitive_dir(&canon)
+        || path_has_git_component(&canon)
+    {
+        return Err("Refusing sensitive secret or `.git` file path in `file`.".to_string());
+    }
+    Ok(relative_repo_slash_path(&canon, project))
+}
+
 fn handle_verify_fix(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -659,7 +1323,7 @@ fn handle_verify_fix(
     let explicit_pair = match (opt_str(args, "rule_id"), opt_str(args, "file")) {
         (Some(r), Some(f)) => Some((
             reject_flag_injection("rule_id", r)?,
-            reject_flag_injection("file", f)?,
+            validate_verify_fix_file(f, &project)?,
         )),
         (None, None) => {
             if finding_id.is_none() {
@@ -694,7 +1358,13 @@ fn handle_verify_fix(
             } else {
                 let eng = engine::ensure_engine(true)?;
                 let hit = lookup_rule_and_file_from_scan(
-                    &eng, &project, &state_dir, fid, timeout, cancelled,
+                    &eng,
+                    &project,
+                    &state_dir,
+                    fid,
+                    timeout,
+                    cancelled,
+                    on_progress,
                 )?;
                 resolved_engine = Some(eng);
                 hit
@@ -719,7 +1389,9 @@ fn handle_verify_fix(
         Some(eng) => eng,
         None => engine::ensure_engine(true)?,
     };
-    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
+    let (code, mut val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, true, timeout, cancelled, on_progress)?;
+    attach_stderr_warnings(&mut val, &warnings);
     let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
     Ok(enforce_payload_budget(enriched))
 }
@@ -728,6 +1400,7 @@ fn handle_remediate(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -754,17 +1427,21 @@ fn handle_remediate(
     }
 
     let engine = engine::ensure_engine(true)?;
-    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
+    let (code, mut val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, true, timeout, cancelled, on_progress)?;
     if let Some(p) = out_file {
-        Ok(enforce_payload_budget(json!({
+        let mut resp = json!({
             "ok": code == 0,
             "exit_code": code,
             "project": project,
             "out": p,
             "state_dir": state_dir,
             "result": val,
-        })))
+        });
+        attach_stderr_warnings(&mut resp, &warnings);
+        Ok(enforce_payload_budget(resp))
     } else {
+        attach_stderr_warnings(&mut val, &warnings);
         let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
         Ok(enforce_payload_budget(enriched))
     }
@@ -774,6 +1451,7 @@ fn handle_gate(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<ToolExecution, String> {
     check_cancelled(cancelled)?;
     let project = engine::validate_project_dir(
@@ -809,30 +1487,50 @@ fn handle_gate(
         cli.push_raw(max_open.to_string());
     }
     cli.push_repeated_list(args, "presets", "--preset")?;
+    cli.push_bool_flag(args, "publish", "--publish");
     cli.push_safe_str(args, "standard", "--standard")?;
     cli.push_safe_str(args, "format", "--format")?;
 
+    let out_file = opt_str(args, "out")
+        .map(|raw| validate_external_out_path(raw, Some(&project)))
+        .transpose()?;
+    if let Some(ref p) = out_file {
+        cli.push_path("--out", p);
+    }
+
     let engine = engine::ensure_engine(true)?;
-    let (code, mut val) = run_appsec_json_with_control(&engine, &cli.0, true, timeout, cancelled)?;
+    let (code, mut val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, true, timeout, cancelled, on_progress)?;
+    if let Some(p) = out_file {
+        let mut resp = json!({
+            "ok": code == 0,
+            "exit_code": code,
+            "gate_passed": code == 0,
+            "blocked": code == 2,
+            "project": project,
+            "out": p,
+            "state_dir": state_dir,
+            "format": opt_str(args, "format").unwrap_or("json"),
+            "summary": val,
+        });
+        attach_stderr_warnings(&mut resp, &warnings);
+        return Ok(ToolExecution {
+            payload: enforce_payload_budget(resp),
+            summary_note: None,
+        });
+    }
     if opt_str(args, "format") == Some("sarif") {
         let (capped, trimmed) = cap_sarif_budget(val);
-        let note = format!(
-            "exit_code={code}, gate_passed={}, blocked={}, state_dir={}{}",
-            code == 0,
-            code == 2,
-            state_dir.display(),
-            if trimmed {
-                ", sarif_results_truncated=true"
-            } else {
-                ""
-            }
-        );
+        let extra = format!("gate_passed={}, blocked={}", code == 0, code == 2);
+        let note =
+            build_sarif_summary_note(&state_dir, code, trimmed, &capped, Some(&extra), &warnings);
         return Ok(ToolExecution {
             payload: capped,
             summary_note: Some(note),
         });
     }
 
+    attach_stderr_warnings(&mut val, &warnings);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("exit_code".into(), json!(code));
         obj.insert("gate_passed".into(), json!(code == 0));
@@ -841,11 +1539,26 @@ fn handle_gate(
         obj.entry("project")
             .or_insert_with(|| json!(project.display().to_string()));
     }
-    cache_payload(&state_dir, Some(&project), false, &val);
+    cache_tool_payload(&state_dir, Some(&project), CacheKind::Gate, &val);
     Ok(ToolExecution {
         payload: filter_findings_payload(val, args),
         summary_note: None,
     })
+}
+
+fn validate_https_feed_url(raw_url: &str) -> Result<String, String> {
+    let clean = reject_flag_injection("url", raw_url)?;
+    if clean.chars().any(char::is_whitespace) {
+        return Err("Argument `url` must not contain whitespace.".to_string());
+    }
+    let Some(rest) = clean.strip_prefix("https://") else {
+        return Err("Argument `url` must use an explicit `https://` URL.".to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Argument `url` has invalid HTTPS authority.".to_string());
+    }
+    Ok(clean)
 }
 
 fn handle_portfolio(
@@ -853,6 +1566,7 @@ fn handle_portfolio(
     active_root: Option<&Path>,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     let mut raw_projects = opt_string_list(args, "projects")?;
@@ -874,6 +1588,23 @@ fn handle_portfolio(
         }
     }
     let state_dir = engine::resolve_portfolio_state_dir(&projects, opt_str(args, "state_dir"))?;
+
+    let out_file = if let Some(raw_out) = opt_str(args, "out") {
+        let validated =
+            validate_external_out_path(raw_out, projects.first().map(PathBuf::as_path))?;
+        for proj in &projects {
+            if engine::inside_dir(&validated, proj) {
+                return Err(format!(
+                    "Refusing `out` path `{}` inside target repository `{}`; write exports outside all repositories.",
+                    validated.display(),
+                    proj.display()
+                ));
+            }
+        }
+        Some(validated)
+    } else {
+        None
+    };
 
     if projects.is_empty() && opt_str(args, "state_dir").is_none() {
         let engine_ready = engine::locate_engine_local()?.is_some();
@@ -900,31 +1631,48 @@ fn handle_portfolio(
     cli.push_bool_flag(args, "dsse", "--dsse");
     cli.push_bool_flag(args, "scan", "--scan");
     cli.push_safe_str(args, "format", "--format")?;
+    if let Some(ref p) = out_file {
+        cli.push_path("--out", p);
+    }
 
     let engine = engine::ensure_engine(true)?;
-    let (exit_code, stdout, stderr) =
-        engine::run_infra_appsec_with_control(&engine, &cli.0, timeout, cancelled)?;
-    if exit_code != 0 {
-        return Err(format_engine_status_error(exit_code, &stdout, &stderr));
+    let (exit_code, stdout, warnings) =
+        run_appsec_raw_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
+    if let Some(p) = out_file {
+        let mut resp = json!({
+            "ok": true,
+            "out": p,
+            "format": opt_str(args, "format").unwrap_or("json"),
+            "state_dir": state_dir,
+            "exit_code": exit_code,
+            "projects_total": projects.len(),
+            "result": parse_json_or_wrap(&stdout),
+        });
+        attach_stderr_warnings(&mut resp, &warnings);
+        return Ok(enforce_payload_budget(resp));
     }
     if opt_str(args, "format") == Some("md") {
-        Ok(enforce_payload_budget(json!({
+        let mut resp = json!({
             "ok": true,
             "format": "md",
             "state_dir": state_dir,
             "markdown": stdout,
-        })))
+        });
+        attach_stderr_warnings(&mut resp, &warnings);
+        Ok(enforce_payload_budget(resp))
     } else {
+        let mut parsed = parse_json_or_wrap(&stdout);
+        attach_stderr_warnings(&mut parsed, &warnings);
         let enriched = attach_state_metadata(
-            parse_json_or_wrap(&stdout),
+            parsed,
             &state_dir,
             projects.first().map(PathBuf::as_path),
             Some(exit_code),
         );
-        cache_payload(
+        cache_tool_payload(
             &state_dir,
             projects.first().map(PathBuf::as_path),
-            true,
+            CacheKind::Portfolio,
             &enriched,
         );
         Ok(filter_named_array_payload(enriched, "projects", args))
@@ -935,6 +1683,7 @@ fn handle_sync_threat_intel(
     args: &Value,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
     let project = opt_str(args, "project")
@@ -950,6 +1699,12 @@ fn handle_sync_threat_intel(
     }
     cli.push_safe_str(args, "preset", "--preset")?;
     cli.push_joined_list(args, "feeds", "--feeds")?;
+    cli.push_safe_str(args, "feed", "--feed")?;
+    if let Some(raw_url) = opt_str(args, "url") {
+        let valid_url = validate_https_feed_url(raw_url)?;
+        cli.push_raw("--url");
+        cli.push_raw(valid_url);
+    }
     if let Some(bundle) = opt_str(args, "bundle") {
         let validated = validate_input_file_path(bundle, "bundle", project.as_deref())?;
         cli.push_path("--bundle", &validated);
@@ -957,13 +1712,523 @@ fn handle_sync_threat_intel(
     cli.push_bool_flag(args, "dry_run", "--dry-run");
 
     let engine = engine::ensure_engine(true)?;
-    let (code, val) = run_appsec_json_with_control(&engine, &cli.0, false, timeout, cancelled)?;
+    let (code, mut val, warnings) =
+        run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
+    attach_stderr_warnings(&mut val, &warnings);
     Ok(enforce_payload_budget(attach_state_metadata(
         val,
         &state_dir,
         project.as_deref(),
         Some(code),
     )))
+}
+
+fn is_reintroduced_finding(item: &Value) -> bool {
+    item.get("reintroduced").and_then(Value::as_bool) == Some(true)
+        || item.get("new").and_then(Value::as_bool) == Some(true)
+        || item.get("status").and_then(Value::as_str).is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("reintroduced")
+                || trimmed.eq_ignore_ascii_case("regressed")
+                || trimmed.eq_ignore_ascii_case("new")
+        })
+}
+
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_vex_obj_token(val: Option<&Value>, allow_string: bool) -> Option<&str> {
+    match val? {
+        Value::Object(map) => {
+            non_empty_trimmed(map.get("state")).or_else(|| non_empty_trimmed(map.get("status")))
+        }
+        Value::String(s) if allow_string => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        _ => None,
+    }
+}
+
+fn is_vex_status_token(status: &str) -> bool {
+    let mut norm = String::with_capacity(status.len());
+    let mut prev_underscore = false;
+    for ch in status.trim().chars() {
+        if ch == '-' || ch.is_ascii_whitespace() {
+            if !prev_underscore {
+                norm.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                norm.push(lc);
+            }
+            prev_underscore = false;
+        }
+    }
+    matches!(
+        norm.as_str(),
+        "not_affected"
+            | "vex_not_affected"
+            | "under_investigation"
+            | "in_triage"
+            | "false_positive"
+            | "affected"
+            | "exploitable"
+            | "resolved_with_pedigree"
+            | "vex_suppressed"
+    ) || norm.starts_with("vex_")
+        || norm.starts_with("vex:")
+}
+
+fn finding_has_vex_state(item: &Value) -> bool {
+    let explicit = non_empty_trimmed(item.get("vex_state"))
+        .or_else(|| extract_vex_obj_token(item.get("vex"), true))
+        .or_else(|| non_empty_trimmed(item.pointer("/properties/vex_state")))
+        .or_else(|| extract_vex_obj_token(item.pointer("/properties/vex"), false));
+
+    if explicit.is_some_and(|tok| {
+        !tok.eq_ignore_ascii_case("none")
+            && !tok.eq_ignore_ascii_case("null")
+            && !tok.eq_ignore_ascii_case("unset")
+    }) {
+        return true;
+    }
+
+    item.get("status")
+        .and_then(Value::as_str)
+        .is_some_and(is_vex_status_token)
+}
+
+fn compute_receipts_count(scan_or_gate: Option<&Value>) -> usize {
+    let Some(val) = scan_or_gate else {
+        return 0;
+    };
+    val.pointer("/secret_audit/receipts")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .or_else(|| {
+            val.pointer("/secret_audit/receipts_count")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+        })
+        .unwrap_or(0)
+}
+
+fn materialize_crosswalk_control(
+    ctrl: &Value,
+    fw_id: Option<&str>,
+    fw_title: Option<&str>,
+) -> Value {
+    let mut item = ctrl.clone();
+    if let Some(obj) = item.as_object_mut() {
+        if !obj.contains_key("framework")
+            && let Some(id) = fw_id
+        {
+            obj.insert("framework".to_string(), json!(id));
+        }
+        if !obj.contains_key("framework_title")
+            && let Some(title) = fw_title
+        {
+            obj.insert("framework_title".to_string(), json!(title));
+        }
+    }
+    item
+}
+
+fn extract_crosswalk_frameworks_summary(payload: &Value) -> Option<Value> {
+    match payload.get("frameworks") {
+        Some(Value::Array(fws)) => {
+            let stripped: Vec<Value> = fws
+                .iter()
+                .map(|fw| match fw.as_object() {
+                    Some(obj) => {
+                        let mut m = obj.clone();
+                        m.remove("controls");
+                        Value::Object(m)
+                    }
+                    None => fw.clone(),
+                })
+                .collect();
+            Some(Value::Array(stripped))
+        }
+        Some(other) if !other.is_null() => Some(other.clone()),
+        _ => None,
+    }
+}
+
+fn compact_gap_summary(payload: &Value) -> Option<Value> {
+    let gs = payload.get("gap_summary")?;
+    let Some(obj) = gs.as_object() else {
+        return (!gs.is_null()).then(|| gs.clone());
+    };
+    let mut out = serde_json::Map::new();
+    for k in ["total_gaps", "by_framework"] {
+        if let Some(v) = obj.get(k) {
+            out.insert(k.to_string(), v.clone());
+        }
+    }
+    if let Some(gaps) = obj.get("gaps").and_then(Value::as_array) {
+        out.insert(
+            "gaps".to_string(),
+            Value::Array(gaps.iter().take(25).cloned().collect()),
+        );
+    }
+    Some(Value::Object(out))
+}
+
+struct CrosswalkPageMeta {
+    standard_version: String,
+    available_versions: Vec<String>,
+    summary: Option<Value>,
+    frameworks: Option<Value>,
+    gap_summary: Option<Value>,
+}
+
+struct UiPageFilters {
+    search_lc: Option<String>,
+    min_sev: Option<u8>,
+    kev_only: bool,
+    sla_breached: bool,
+    reintroduced: bool,
+    vex_only: bool,
+    exclude_vex: bool,
+    framework_filter: Option<String>,
+    status_filter: Option<String>,
+}
+
+fn item_matches_non_crosswalk_filters(item: &Value, kind: &str, filters: &UiPageFilters) -> bool {
+    if let Some(min_rank) = filters.min_sev {
+        let item_sev = item
+            .get("severity")
+            .or_else(|| item.get("max_severity"))
+            .or_else(|| item.get("risk_level"))
+            .and_then(Value::as_str);
+        if item_sev.is_some_and(|s| severity_rank(s) < min_rank)
+            || (kind == "findings" && item_sev.is_none())
+        {
+            return false;
+        }
+    }
+    if kind == "findings" {
+        if filters.kev_only && item.get("kev").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        if filters.sla_breached && item.get("sla_breached").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        if filters.reintroduced && !is_reintroduced_finding(item) {
+            return false;
+        }
+        if filters.vex_only && !finding_has_vex_state(item) {
+            return false;
+        }
+        if filters.exclude_vex && finding_has_vex_state(item) {
+            return false;
+        }
+    }
+    if matches!(kind, "domain_audit" | "redteam")
+        && let Some(st) = filters.status_filter.as_deref()
+    {
+        let item_st = item
+            .get("verdict")
+            .or_else(|| item.get("status"))
+            .and_then(Value::as_str);
+        if !item_st.is_some_and(|s| s.eq_ignore_ascii_case(st)) {
+            return false;
+        }
+    }
+    if let Some(needle) = filters.search_lc.as_deref() {
+        return value_contains_icase(item, needle);
+    }
+    true
+}
+
+fn crosswalk_control_matches(
+    ctrl: &Value,
+    fw_id: Option<&str>,
+    fw_title: Option<&str>,
+    filters: &UiPageFilters,
+) -> bool {
+    if let Some(min_rank) = filters.min_sev {
+        let item_sev = ctrl
+            .get("severity")
+            .or_else(|| ctrl.get("max_severity"))
+            .or_else(|| ctrl.get("risk_level"))
+            .and_then(Value::as_str);
+        if item_sev.is_some_and(|s| severity_rank(s) < min_rank) {
+            return false;
+        }
+    }
+    if let Some(fw) = filters.framework_filter.as_deref() {
+        let eff_fw = ctrl.get("framework").and_then(Value::as_str).or(fw_id);
+        if !eff_fw.is_some_and(|s| s.eq_ignore_ascii_case(fw)) {
+            return false;
+        }
+    }
+    if let Some(st) = filters.status_filter.as_deref() {
+        let matches_st = ctrl
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case(st));
+        if !matches_st {
+            return false;
+        }
+    }
+    if let Some(needle) = filters.search_lc.as_deref() {
+        if value_contains_icase(ctrl, needle) {
+            return true;
+        }
+        let has_fw_key = ctrl
+            .as_object()
+            .is_some_and(|m| m.contains_key("framework"));
+        let has_fw_title_key = ctrl
+            .as_object()
+            .is_some_and(|m| m.contains_key("framework_title"));
+        return (!has_fw_key && fw_id.is_some_and(|s| s.to_ascii_lowercase().contains(needle)))
+            || (!has_fw_title_key
+                && fw_title.is_some_and(|s| s.to_ascii_lowercase().contains(needle)));
+    }
+    true
+}
+
+fn slice_crosswalk_page(
+    payload: &Value,
+    offset: usize,
+    limit: usize,
+    filters: &UiPageFilters,
+) -> (usize, usize, usize, Vec<Value>) {
+    let mut total = 0usize;
+    let mut matched: Vec<(&Value, Option<&str>, Option<&str>)> = Vec::new();
+    if let Some(fws) = payload.get("frameworks").and_then(Value::as_array) {
+        for fw in fws {
+            let fw_id = fw
+                .get("id")
+                .or_else(|| fw.get("framework"))
+                .and_then(Value::as_str);
+            let fw_title = fw.get("title").and_then(Value::as_str);
+            if let Some(controls) = fw.get("controls").and_then(Value::as_array) {
+                total += controls.len();
+                for ctrl in controls {
+                    if crosswalk_control_matches(ctrl, fw_id, fw_title, filters) {
+                        matched.push((ctrl, fw_id, fw_title));
+                    }
+                }
+            }
+        }
+    } else if let Some(controls) = payload.get("controls").and_then(Value::as_array) {
+        total = controls.len();
+        for ctrl in controls {
+            if crosswalk_control_matches(ctrl, None, None, filters) {
+                matched.push((ctrl, None, None));
+            }
+        }
+    }
+    let filtered_total = matched.len();
+    let start = offset.min(filtered_total);
+    let end = start.saturating_add(limit).min(filtered_total);
+    let items = matched[start..end]
+        .iter()
+        .map(|&(ctrl, fw_id, fw_title)| materialize_crosswalk_control(ctrl, fw_id, fw_title))
+        .collect();
+    (total, filtered_total, start, items)
+}
+
+fn parse_ui_sort_spec(
+    sort_raw: Option<&str>,
+    dir_raw: Option<&str>,
+) -> Option<(&'static str, bool)> {
+    let raw = sort_raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let lc = raw.to_ascii_lowercase();
+    if matches!(lc.as_str(), "default" | "none") {
+        return None;
+    }
+    let (base, suffix_asc) = if let Some(b) = lc.strip_suffix("_asc") {
+        (b, Some(true))
+    } else if let Some(b) = lc.strip_suffix("_desc") {
+        (b, Some(false))
+    } else {
+        (lc.as_str(), None)
+    };
+    let canonical = match base {
+        "severity" => "severity",
+        "rule" => "rule",
+        "file" => "file",
+        "risk" => "risk",
+        "location" => "location",
+        "key" => "key",
+        "git" => "git",
+        "open" => "open",
+        "asvs" => "asvs",
+        "name" => "name",
+        "sla" => "sla",
+        "kev" => "kev",
+        _ => return None,
+    };
+    let explicit_asc = dir_raw.and_then(|d| match d.trim().to_ascii_lowercase().as_str() {
+        "asc" => Some(true),
+        "desc" => Some(false),
+        _ => None,
+    });
+    let default_asc = matches!(
+        canonical,
+        "rule" | "file" | "location" | "key" | "name" | "asvs"
+    );
+    let asc = suffix_asc.or(explicit_asc).unwrap_or(default_asc);
+    Some((canonical, asc))
+}
+
+fn item_f64_or(item: &Value, keys: &[&str], default: f64) -> f64 {
+    for k in keys {
+        if let Some(v) = item.get(*k).and_then(Value::as_f64)
+            && v.is_finite()
+        {
+            return v;
+        }
+    }
+    default
+}
+
+fn item_u64_or(item: &Value, keys: &[&str], default: u64) -> u64 {
+    for k in keys {
+        if let Some(v) = item.get(*k).and_then(Value::as_u64) {
+            return v;
+        }
+    }
+    default
+}
+
+fn item_str_lc(item: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = item.get(*k).and_then(Value::as_str) {
+            return s.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+fn finding_risk_score(item: &Value) -> f64 {
+    if let Some(score) = item.get("risk_score").and_then(Value::as_f64)
+        && score.is_finite()
+    {
+        return score;
+    }
+    let epss = item_f64_or(item, &["epss_score", "epss"], 0.0);
+    let sla_boost = if item.get("sla_breached").and_then(Value::as_bool) == Some(true) {
+        40.0
+    } else if item.get("sla_warning").and_then(Value::as_bool) == Some(true) {
+        20.0
+    } else {
+        0.0
+    };
+    let kev_boost = if item.get("kev").and_then(Value::as_bool) == Some(true) {
+        30.0
+    } else {
+        0.0
+    };
+    let sev = item
+        .get("severity")
+        .and_then(Value::as_str)
+        .map_or(0.0, |s| f64::from(severity_rank(s)) * 4.0);
+    sla_boost + kev_boost + epss * 20.0 + sev
+}
+
+fn compare_ui_items(a: &Value, b: &Value, field: &str) -> CmpOrdering {
+    match field {
+        "severity" => {
+            let sa = a
+                .get("severity")
+                .or_else(|| a.get("max_severity"))
+                .and_then(Value::as_str)
+                .map_or(0, severity_rank);
+            let sb = b
+                .get("severity")
+                .or_else(|| b.get("max_severity"))
+                .and_then(Value::as_str)
+                .map_or(0, severity_rank);
+            sa.cmp(&sb)
+                .then_with(|| finding_risk_score(a).total_cmp(&finding_risk_score(b)))
+        }
+        "rule" => item_str_lc(a, &["rule_id", "id"]).cmp(&item_str_lc(b, &["rule_id", "id"])),
+        "file" | "location" => item_str_lc(a, &["file", "path"])
+            .cmp(&item_str_lc(b, &["file", "path"]))
+            .then_with(|| {
+                item_u64_or(a, &["line", "start_line"], 0).cmp(&item_u64_or(
+                    b,
+                    &["line", "start_line"],
+                    0,
+                ))
+            }),
+        "risk" => finding_risk_score(a)
+            .total_cmp(&finding_risk_score(b))
+            .then_with(|| {
+                item_f64_or(a, &["epss_score", "epss"], 0.0).total_cmp(&item_f64_or(
+                    b,
+                    &["epss_score", "epss"],
+                    0.0,
+                ))
+            })
+            .then_with(|| {
+                (a.get("sla_breached").and_then(Value::as_bool) == Some(true))
+                    .cmp(&(b.get("sla_breached").and_then(Value::as_bool) == Some(true)))
+            }),
+        "key" => item_str_lc(a, &["key_name", "secret_label", "rule_id"])
+            .cmp(&item_str_lc(b, &["key_name", "secret_label", "rule_id"])),
+        "git" => (a.get("git_tracked").and_then(Value::as_bool) == Some(true))
+            .cmp(&(b.get("git_tracked").and_then(Value::as_bool) == Some(true))),
+        "open" => item_u64_or(a, &["open_findings", "findings_count"], 0).cmp(&item_u64_or(
+            b,
+            &["open_findings", "findings_count"],
+            0,
+        )),
+        "asvs" => item_f64_or(a, &["asvs_readiness_pct", "owasp_readiness_pct"], 0.0).total_cmp(
+            &item_f64_or(b, &["asvs_readiness_pct", "owasp_readiness_pct"], 0.0),
+        ),
+        "name" => item_str_lc(a, &["name", "project", "path"])
+            .cmp(&item_str_lc(b, &["name", "project", "path"])),
+        "sla" => item_u64_or(a, &["sla_breached_count"], 0).cmp(&item_u64_or(
+            b,
+            &["sla_breached_count"],
+            0,
+        )),
+        "kev" => {
+            item_u64_or(a, &["kev_open_count"], 0).cmp(&item_u64_or(b, &["kev_open_count"], 0))
+        }
+        _ => CmpOrdering::Equal,
+    }
+}
+
+fn slice_array_page(
+    source_slice: &[Value],
+    kind: &str,
+    offset: usize,
+    limit: usize,
+    filters: &UiPageFilters,
+    sort_spec: Option<(&str, bool)>,
+) -> (usize, usize, usize, Vec<Value>) {
+    let total = source_slice.len();
+    let mut matched: Vec<&Value> = source_slice
+        .iter()
+        .filter(|item| item_matches_non_crosswalk_filters(item, kind, filters))
+        .collect();
+    if let Some((field, asc)) = sort_spec {
+        // Stable sort preserves original server order on equal keys.
+        matched.sort_by(|&a, &b| {
+            let ord = compare_ui_items(a, b, field);
+            if asc { ord } else { ord.reverse() }
+        });
+    }
+    let filtered_total = matched.len();
+    let start = offset.min(filtered_total);
+    let end = start.saturating_add(limit).min(filtered_total);
+    let items = matched[start..end]
+        .iter()
+        .map(|&item| item.clone())
+        .collect();
+    (total, filtered_total, start, items)
 }
 
 fn handle_ui_findings_page(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
@@ -974,13 +2239,36 @@ fn handle_ui_findings_page(args: &Value, active_root: Option<&Path>) -> Result<V
         .and_then(Value::as_u64)
         .unwrap_or(50)
         .clamp(1, 200) as usize;
-    let search_lc = opt_str(args, "search").map(str::to_ascii_lowercase);
-    let min_sev = opt_str(args, "severity")
-        .filter(|s| !s.eq_ignore_ascii_case("all"))
-        .map(severity_rank);
+    let sort_spec = parse_ui_sort_spec(opt_str(args, "sort"), opt_str(args, "sort_dir"));
+    let requested_std = if kind == "crosswalk" {
+        opt_str(args, "standard")
+            .or_else(|| opt_str(args, "asvs_version"))
+            .map(normalize_asvs_standard)
+            .transpose()?
+    } else {
+        None
+    };
+    let filters = UiPageFilters {
+        search_lc: opt_str(args, "search").map(str::to_ascii_lowercase),
+        min_sev: opt_str(args, "severity")
+            .filter(|s| !s.eq_ignore_ascii_case("all"))
+            .map(severity_rank),
+        kev_only: opt_bool(args, "kev_only") == Some(true),
+        sla_breached: opt_bool(args, "sla_breached") == Some(true),
+        reintroduced: opt_bool(args, "reintroduced") == Some(true),
+        vex_only: opt_bool(args, "vex_only") == Some(true),
+        exclude_vex: opt_bool(args, "exclude_vex") == Some(true),
+        framework_filter: opt_str(args, "framework")
+            .filter(|s| !s.eq_ignore_ascii_case("all"))
+            .map(str::to_ascii_lowercase),
+        status_filter: opt_str(args, "status")
+            .filter(|s| !s.eq_ignore_ascii_case("all"))
+            .map(str::to_ascii_lowercase),
+    };
 
+    let explicit_project = opt_str(args, "project");
     let explicit_state = opt_str(args, "state_dir");
-    let proj_opt = match opt_str(args, "project") {
+    let proj_opt = match explicit_project {
         Some(p) => Some(engine::validate_project_dir(p)?),
         None if explicit_state.is_none() => active_root
             .filter(|r| !engine::is_plugin_dir(r) && r.is_dir())
@@ -994,86 +2282,1072 @@ fn handle_ui_findings_page(args: &Value, active_root: Option<&Path>) -> Result<V
         (None, None) => None,
     };
 
-    let entry = resolve_cached_entry_for_ui(resolved_state.as_deref(), proj_opt.as_deref(), kind);
-
-    let Some(entry) = entry else {
-        return Ok(json!({
-            "ok": true,
-            "kind": kind,
-            "cached": false,
-            "total": 0,
-            "filtered_total": 0,
-            "offset": offset,
-            "limit": limit,
-            "has_more": false,
-            "items": [],
-        }));
-    };
-
-    let source_items: Vec<Value> = match kind {
-        "secret_receipts" => entry
-            .scan_or_gate
-            .as_ref()
-            .and_then(|v| v.pointer("/secret_audit/receipts"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        "portfolio" => entry
-            .portfolio
-            .as_ref()
-            .and_then(|v| v.get("projects"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        _ => entry
-            .scan_or_gate
-            .as_ref()
-            .and_then(|v| v.get("findings"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-    };
-    let total = source_items.len();
-
-    let filtered: Vec<Value> = source_items
-        .into_iter()
-        .filter(|item| {
-            if let Some(min_rank) = min_sev {
-                let item_sev = item
-                    .get("severity")
-                    .or_else(|| item.get("max_severity"))
-                    .or_else(|| item.get("risk_level"))
-                    .and_then(Value::as_str);
-                if item_sev.is_some_and(|s| severity_rank(s) < min_rank)
-                    || (kind == "findings" && item_sev.is_none())
+    let allow_latest_fallback = explicit_project.is_none() && explicit_state.is_none();
+    let resp = with_cached_entry_for_ui(
+        resolved_state.as_deref(),
+        proj_opt.as_deref(),
+        kind,
+        requested_std,
+        allow_latest_fallback,
+        |entry_opt, avail_versions| {
+            let Some(entry) = entry_opt else {
+                let mut miss = json!({
+                    "ok": true,
+                    "kind": kind,
+                    "cached": false,
+                    "total": 0,
+                    "filtered_total": 0,
+                    "returned": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": false,
+                    "items": [],
+                });
+                if kind == "domain_audit"
+                    && let Some(obj) = miss.as_object_mut()
                 {
-                    return false;
+                    obj.insert("total_checks".to_string(), json!(0));
+                    obj.insert("returned_checks".to_string(), json!(0));
+                    obj.insert("total_findings".to_string(), json!(0));
+                    obj.insert("returned_findings".to_string(), json!(0));
+                }
+                if kind == "crosswalk"
+                    && let Some(obj) = miss.as_object_mut()
+                {
+                    if let Some(std_ver) = requested_std {
+                        obj.insert("standard_version".to_string(), json!(std_ver));
+                    }
+                    obj.insert("available_versions".to_string(), json!(avail_versions));
+                }
+                return miss;
+            };
+
+            let mut cached_at: Option<String> = None;
+            let mut source_tool: Option<String> = None;
+            let mut severity_counts: Option<Value> = None;
+            let mut receipts_count: Option<usize> = None;
+            let mut gate_summary: Option<Value> = None;
+            let mut crosswalk_meta: Option<CrosswalkPageMeta> = None;
+            let mut domain_audit_summary: Option<Value> = None;
+
+            let (total, filtered_total, start, items) = match kind {
+                "secret_receipts" => {
+                    cached_at = entry.scan_cached_at.clone();
+                    source_tool = entry.scan_source_tool.clone();
+                    let slice = entry
+                        .scan_or_gate
+                        .as_ref()
+                        .and_then(|v| v.pointer("/secret_audit/receipts"))
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
+                    slice_array_page(slice, kind, offset, limit, &filters, sort_spec)
+                }
+                "portfolio" => {
+                    cached_at = entry.portfolio_cached_at.clone();
+                    source_tool = Some("appsec_portfolio".to_string());
+                    let slice = entry
+                        .portfolio
+                        .as_ref()
+                        .and_then(|v| v.get("projects"))
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
+                    slice_array_page(slice, kind, offset, limit, &filters, sort_spec)
+                }
+                "domain_audit" => {
+                    cached_at = entry.domain_audit_cached_at.clone();
+                    source_tool = Some("appsec_domain_audit".to_string());
+                    domain_audit_summary = entry
+                        .domain_audit
+                        .as_ref()
+                        .and_then(|v| v.get("summary"))
+                        .filter(|v| !v.is_null())
+                        .cloned();
+                    let slice = entry.domain_audit.as_ref().map_or(&[][..], |v| {
+                        extract_array_slice(v, &["checks", "findings", "results"])
+                    });
+                    slice_array_page(slice, kind, offset, limit, &filters, sort_spec)
+                }
+                "redteam" => {
+                    cached_at = entry.redteam_cached_at.clone();
+                    source_tool = Some("appsec_redteam".to_string());
+                    let slice = entry.redteam.as_ref().map_or(&[][..], |v| {
+                        extract_array_slice(v, &["probes", "results", "findings"])
+                    });
+                    slice_array_page(slice, kind, offset, limit, &filters, sort_spec)
+                }
+                "crosswalk" => {
+                    let cw = requested_std
+                        .and_then(|v| entry.crosswalks.get(v))
+                        .or_else(|| {
+                            entry
+                                .latest_crosswalk_version
+                                .as_deref()
+                                .and_then(|v| entry.crosswalks.get(v))
+                        })
+                        .or_else(|| entry.crosswalks.values().next());
+                    if let Some(cw) = cw {
+                        cached_at = Some(cw.cached_at.clone());
+                        source_tool = Some("appsec_crosswalk".to_string());
+                        crosswalk_meta = Some(CrosswalkPageMeta {
+                            standard_version: cw.standard_version.clone(),
+                            available_versions: avail_versions.to_vec(),
+                            summary: cw.payload.get("summary").filter(|v| !v.is_null()).cloned(),
+                            frameworks: extract_crosswalk_frameworks_summary(&cw.payload),
+                            gap_summary: compact_gap_summary(&cw.payload),
+                        });
+                        slice_crosswalk_page(&cw.payload, offset, limit, &filters)
+                    } else {
+                        (0, 0, 0, Vec::new())
+                    }
+                }
+                _ => {
+                    cached_at = entry.scan_cached_at.clone();
+                    source_tool = entry.scan_source_tool.clone();
+                    receipts_count = Some(compute_receipts_count(entry.scan_or_gate.as_ref()));
+                    gate_summary = entry
+                        .gate
+                        .as_ref()
+                        .map(|g| build_compact_gate_summary(g, entry.gate_cached_at.as_deref()));
+                    let slice = entry
+                        .scan_or_gate
+                        .as_ref()
+                        .and_then(|v| v.get("findings"))
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
+                    severity_counts = Some(compute_severity_counts(slice));
+                    slice_array_page(slice, kind, offset, limit, &filters, sort_spec)
+                }
+            };
+
+            let returned = items.len();
+            let end = start.saturating_add(returned);
+            let mut filters_obj = serde_json::Map::new();
+            filters_obj.insert(
+                "severity".to_string(),
+                json!(opt_str(args, "severity").unwrap_or("all")),
+            );
+            if let Some(s) = opt_str(args, "search") {
+                filters_obj.insert("search".to_string(), json!(s));
+            }
+            if kind == "findings" {
+                filters_obj.insert("kev_only".to_string(), json!(filters.kev_only));
+                filters_obj.insert("sla_breached".to_string(), json!(filters.sla_breached));
+                filters_obj.insert("reintroduced".to_string(), json!(filters.reintroduced));
+                filters_obj.insert("vex_only".to_string(), json!(filters.vex_only));
+                filters_obj.insert("exclude_vex".to_string(), json!(filters.exclude_vex));
+            }
+            if let Some(fw) = opt_str(args, "framework") {
+                filters_obj.insert("framework".to_string(), json!(fw));
+            }
+            if let Some(st) = opt_str(args, "status") {
+                filters_obj.insert("status".to_string(), json!(st));
+            }
+            if let Some((field, asc)) = sort_spec {
+                filters_obj.insert("sort".to_string(), json!(field));
+                filters_obj.insert(
+                    "sort_dir".to_string(),
+                    json!(if asc { "asc" } else { "desc" }),
+                );
+            }
+
+            let mut resp = json!({
+                "ok": true,
+                "kind": kind,
+                "cached": true,
+                "state_dir": entry.state_dir,
+                "project": entry.project,
+                "total": total,
+                "filtered_total": filtered_total,
+                "returned": returned,
+                "offset": start,
+                "limit": limit,
+                "has_more": end < filtered_total,
+                "filters": Value::Object(filters_obj),
+                "items": items,
+            });
+            if let Some(obj) = resp.as_object_mut() {
+                if kind == "domain_audit" {
+                    obj.insert("total_checks".to_string(), json!(total));
+                    obj.insert("returned_checks".to_string(), json!(returned));
+                    obj.insert("total_findings".to_string(), json!(total));
+                    obj.insert("returned_findings".to_string(), json!(returned));
+                    obj.insert("ui_page_available".to_string(), json!(true));
+                    if let Some(s) = domain_audit_summary {
+                        obj.insert("summary".to_string(), s);
+                    }
+                }
+                if let Some(ts) = cached_at {
+                    obj.insert("cached_at".to_string(), json!(ts));
+                }
+                if let Some(tool) = source_tool {
+                    obj.insert("source_tool".to_string(), json!(tool));
+                }
+                if let Some(counts) = severity_counts {
+                    obj.insert("severity_counts".to_string(), counts);
+                }
+                if let Some(rc) = receipts_count {
+                    obj.insert("receipts_count".to_string(), json!(rc));
+                    obj.insert(
+                        "gate_summary".to_string(),
+                        gate_summary.unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(cw_meta) = crosswalk_meta {
+                    obj.insert(
+                        "standard_version".to_string(),
+                        json!(cw_meta.standard_version),
+                    );
+                    obj.insert(
+                        "available_versions".to_string(),
+                        json!(cw_meta.available_versions),
+                    );
+                    if let Some(s) = cw_meta.summary {
+                        obj.insert("summary".to_string(), s);
+                    }
+                    if let Some(fws) = cw_meta.frameworks {
+                        obj.insert("frameworks".to_string(), fws);
+                    }
+                    if let Some(gs) = cw_meta.gap_summary {
+                        obj.insert("gap_summary".to_string(), gs);
+                    }
                 }
             }
-            if let Some(ref needle) = search_lc {
-                return value_contains_icase(item, needle);
+            resp
+        },
+    );
+    let mut budgeted = enforce_payload_budget(resp);
+    if budgeted.get("cached").and_then(Value::as_bool) == Some(true)
+        && let Some(actual_returned) = budgeted
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+    {
+        let start_idx = budgeted.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let filtered_tot = budgeted
+            .get("filtered_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(actual_returned as u64) as usize;
+        if let Some(obj) = budgeted.as_object_mut() {
+            obj.insert("returned".to_string(), json!(actual_returned));
+            if kind == "domain_audit" {
+                obj.insert("returned_checks".to_string(), json!(actual_returned));
+                obj.insert("returned_findings".to_string(), json!(actual_returned));
             }
-            true
+            obj.insert(
+                "has_more".to_string(),
+                json!(start_idx.saturating_add(actual_returned) < filtered_tot),
+            );
+        }
+    }
+    Ok(budgeted)
+}
+
+fn read_regular_nofollow_limited(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed inspecting `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlinked file `{}`.", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("Path `{}` is not a regular file.", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "File `{}` exceeds {max_bytes} byte limit.",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let nofollow = crate::engine::state::unix_o_nofollow();
+        if nofollow != 0 {
+            opts.custom_flags(nofollow);
+        }
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Failed opening `{}`: {e}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting `{}`: {e}", path.display()))?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes {
+        return Err(format!(
+            "File `{}` is not a valid bounded regular file.",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity(opened_meta.len().min(max_bytes) as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading `{}`: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "File `{}` exceeds {max_bytes} byte limit.",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("File `{}` is not valid UTF-8: {e}", path.display()))
+}
+
+fn is_safe_existing_dir_nofollow(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && !is_sensitive_secret_dir(&dir.to_string_lossy())
+        && !path_inside_sensitive_dir(dir)
+        && !path_has_git_component(dir)
+}
+
+fn resolve_ui_state_target(
+    args: &Value,
+    active_root: Option<&Path>,
+    create_dir: bool,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+    let explicit_project = opt_str(args, "project");
+    let explicit_state = opt_str(args, "state_dir");
+    let project = match explicit_project {
+        Some(p) => Some(engine::validate_project_dir(p)?),
+        None if explicit_state.is_none() => active_root
+            .filter(|r| !engine::is_plugin_dir(r) && r.is_dir())
+            .map(Path::to_path_buf),
+        None => None,
+    };
+
+    let state_dir = match (&project, explicit_state) {
+        (Some(p), Some(sd)) => {
+            if create_dir {
+                Some(engine::resolve_state_dir(p, Some(sd))?)
+            } else {
+                let candidate = Path::new(sd.trim());
+                if candidate.is_absolute() && !candidate.is_dir() {
+                    None
+                } else {
+                    Some(engine::resolve_state_dir(p, Some(sd))?)
+                }
+            }
+        }
+        (Some(p), None) => {
+            if create_dir {
+                Some(engine::resolve_state_dir(p, None)?)
+            } else {
+                engine::peek_existing_state_dir(p)
+            }
+        }
+        (None, Some(sd)) => Some(engine::resolve_threat_intel_state_dir(None, Some(sd))?),
+        (None, None) => {
+            if create_dir {
+                Some(engine::resolve_threat_intel_state_dir(None, None)?)
+            } else {
+                None
+            }
+        }
+    };
+
+    Ok((project, state_dir))
+}
+
+fn read_ui_state_doc(state_dir: &Path) -> Result<Option<Map<String, Value>>, String> {
+    let path = state_dir.join(UI_STATE_FILENAME);
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    let raw = read_regular_nofollow_limited(&path, MAX_UI_STATE_BYTES as u64)?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt UI state `{}`: {e}", path.display()))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| format!("UI state `{}` must be a JSON object.", path.display()))?
+        .clone();
+    Ok(Some(obj))
+}
+
+fn handle_ui_state_get(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
+    let (project, state_dir) = resolve_ui_state_target(args, active_root, false)?;
+    let doc = match state_dir.as_deref() {
+        Some(sd) => read_ui_state_doc(sd)?,
+        None => None,
+    };
+    let exists = doc.is_some();
+    let map = doc.unwrap_or_default();
+    let saved_presets = map
+        .get("savedPresets")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let gate_policy = map
+        .get("gatePolicy")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let ui_prefs = map
+        .get("uiPrefs")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let updated_at = map
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let mut out = json!({
+        "ok": true,
+        "exists": exists,
+        "state_dir": state_dir.map(|p| p.display().to_string()),
+        "project": project.map(|p| p.display().to_string()),
+        "savedPresets": saved_presets,
+        "gatePolicy": gate_policy,
+        "uiPrefs": ui_prefs,
+    });
+    if let Some(ts) = updated_at
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("updated_at".to_string(), json!(ts));
+    }
+    Ok(out)
+}
+
+fn handle_ui_state_set(args: &Value, active_root: Option<&Path>) -> Result<Value, String> {
+    let (project, state_opt) = resolve_ui_state_target(args, active_root, true)?;
+    let state_dir = state_opt.ok_or_else(|| "Unable to resolve state directory.".to_string())?;
+    let mut doc = read_ui_state_doc(&state_dir)?.unwrap_or_default();
+
+    if let Some(presets) = args.get("savedPresets") {
+        doc.insert("savedPresets".to_string(), presets.clone());
+    }
+    if let Some(policy) = args.get("gatePolicy") {
+        doc.insert("gatePolicy".to_string(), policy.clone());
+    }
+    if let Some(prefs) = args.get("uiPrefs") {
+        doc.insert("uiPrefs".to_string(), prefs.clone());
+    }
+    doc.entry("savedPresets").or_insert_with(|| json!([]));
+    doc.entry("gatePolicy").or_insert(Value::Null);
+    doc.entry("uiPrefs").or_insert_with(|| json!({}));
+
+    let updated_at = current_utc_iso_timestamp();
+    doc.insert("updated_at".to_string(), json!(updated_at));
+    let serialized = serde_json::to_string(&Value::Object(doc.clone()))
+        .map_err(|e| format!("Failed encoding UI state: {e}"))?;
+    if serialized.len() > MAX_UI_STATE_BYTES {
+        return Err(format!(
+            "UI state payload exceeds {MAX_UI_STATE_BYTES} byte limit ({} bytes).",
+            serialized.len()
+        ));
+    }
+
+    let path = state_dir.join(UI_STATE_FILENAME);
+    engine::write_private_file(&path, &serialized)?;
+
+    Ok(json!({
+        "ok": true,
+        "saved": true,
+        "bytes": serialized.len(),
+        "state_dir": state_dir.display().to_string(),
+        "project": project.map(|p| p.display().to_string()),
+        "updated_at": updated_at,
+        "savedPresets": doc.get("savedPresets").cloned().unwrap_or_else(|| json!([])),
+        "gatePolicy": doc.get("gatePolicy").cloned().unwrap_or(Value::Null),
+        "uiPrefs": doc.get("uiPrefs").cloned().unwrap_or_else(|| json!({})),
+    }))
+}
+
+#[derive(Clone)]
+struct DiscoveredArtifact {
+    path: String,
+    kind: &'static str,
+    modified_secs: u64,
+    modified_at: String,
+    size_bytes: u64,
+}
+
+fn classify_history_artifact(file_name_lc: &str) -> Option<&'static str> {
+    if matches!(
+        file_name_lc,
+        "cockpit-ui-state.json" | "server.json" | "cockpit.pid"
+    ) {
+        return None;
+    }
+    if file_name_lc.ends_with(".openvex.json")
+        || file_name_lc.ends_with(".vex.json")
+        || (file_name_lc.contains("vex") && file_name_lc.ends_with(".json"))
+    {
+        return Some("vex");
+    }
+    if file_name_lc.ends_with(".sarif")
+        || file_name_lc.ends_with(".sarif.json")
+        || (file_name_lc.ends_with(".json")
+            && (file_name_lc.contains("baseline")
+                || file_name_lc.contains("scan")
+                || file_name_lc.contains("findings")
+                || file_name_lc.contains("sarif")))
+    {
+        return Some("baseline");
+    }
+    None
+}
+
+fn collect_history_artifacts_in_dir(
+    dir: &Path,
+    project: Option<&Path>,
+    out: &mut Vec<DiscoveredArtifact>,
+    max_entries: usize,
+) {
+    if !is_safe_existing_dir_nofollow(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let roots: Vec<PathBuf> = project.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+    for entry in entries.flatten().take(max_entries) {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let path_str = p.to_string_lossy();
+        if is_sensitive_secret_path_with_roots(&path_str, &roots, true)
+            || path_inside_sensitive_dir(&p)
+            || path_has_git_component(&p)
+        {
+            continue;
+        }
+        let Some(name_lc) = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            continue;
+        };
+        let Some(kind) = classify_history_artifact(&name_lc) else {
+            continue;
+        };
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        out.push(DiscoveredArtifact {
+            path: canon.display().to_string(),
+            kind,
+            modified_secs: mtime_secs,
+            modified_at: format_unix_secs_utc(mtime_secs),
+            size_bytes: meta.len(),
+        });
+    }
+}
+
+fn discover_git_refs(project: &Path, limit: usize, cancelled: Option<&AtomicBool>) -> Vec<String> {
+    if fs::symlink_metadata(project.join(".git")).is_err() {
+        return Vec::new();
+    }
+    let mut refs = Vec::new();
+    let mut head_cmd = Command::new("git");
+    head_cmd.args([
+        "-C",
+        &project.display().to_string(),
+        "rev-parse",
+        "--verify",
+        "HEAD",
+    ]);
+    if let Ok(out) = engine::run_command_with_control(
+        &mut head_cmd,
+        Duration::from_secs(2),
+        cancelled,
+        Some(4096),
+        "git",
+    ) && out.exit_code == 0
+    {
+        refs.push("HEAD".to_string());
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-C",
+        &project.display().to_string(),
+        "for-each-ref",
+        "--sort=-committerdate",
+        &format!("--count={limit}"),
+        "--format=%(refname:short)",
+        "refs/heads",
+        "refs/tags",
+    ]);
+    if let Ok(out) = engine::run_command_with_control(
+        &mut cmd,
+        Duration::from_secs(2),
+        cancelled,
+        Some(64 * 1024),
+        "git",
+    ) && out.exit_code == 0
+    {
+        for line in out.stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                continue;
+            }
+            if !refs.iter().any(|existing| existing == trimmed) {
+                refs.push(trimmed.to_string());
+                if refs.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn query_posture_snapshots_sqlite(
+    state_dir: &Path,
+    limit: usize,
+    cancelled: Option<&AtomicBool>,
+) -> Vec<Value> {
+    let db_path = state_dir.join("sessions.sqlite3");
+    let Ok(meta) = fs::symlink_metadata(&db_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Vec::new();
+    }
+    let sql = format!(
+        "SELECT id, project_id, captured_at, open_findings, critical_open, high_open, \
+         medium_open, low_open, kev_open_count, sla_breached_count, \
+         asvs_readiness_pct, posture_score \
+         FROM posture_snapshots ORDER BY captured_at DESC LIMIT {limit};"
+    );
+    let mut cmd = Command::new("sqlite3");
+    cmd.arg("-readonly").arg("-json").arg(&db_path).arg(&sql);
+    let Ok(out) = engine::run_command_with_control(
+        &mut cmd,
+        Duration::from_secs(2),
+        cancelled,
+        Some(256 * 1024),
+        "sqlite3",
+    ) else {
+        return Vec::new();
+    };
+    if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(out.stdout.trim()) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            let obj = row.as_object()?;
+            let captured_at = obj
+                .get("captured_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let critical = obj
+                .get("critical_open")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let high = obj.get("high_open").and_then(Value::as_u64).unwrap_or(0);
+            let asvs_pct = obj
+                .get("asvs_readiness_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let mut normalized = obj.clone();
+            normalized.insert("timestamp".to_string(), json!(captured_at));
+            normalized.insert("critical".to_string(), json!(critical));
+            normalized.insert("high".to_string(), json!(high));
+            normalized.insert("asvs_pct".to_string(), json!(asvs_pct));
+            Some(Value::Object(normalized))
+        })
+        .collect()
+}
+
+fn handle_ui_history(
+    args: &Value,
+    active_root: Option<&Path>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 100) as usize;
+    let (project, state_dir) = resolve_ui_state_target(args, active_root, false)?;
+
+    let mut discovered = Vec::new();
+    if let Some(ref sd) = state_dir {
+        for sub in [
+            sd.to_path_buf(),
+            sd.join("artifacts"),
+            sd.join("baselines"),
+            sd.join("vex"),
+        ] {
+            collect_history_artifacts_in_dir(&sub, project.as_deref(), &mut discovered, 128);
+        }
+    }
+    if let Some(ref proj) = project {
+        for sub in [proj.join(".appsec"), proj.join(".appsec/artifacts")] {
+            collect_history_artifacts_in_dir(&sub, Some(proj), &mut discovered, 128);
+        }
+    }
+
+    discovered.sort_by(|a, b| {
+        b.modified_secs
+            .cmp(&a.modified_secs)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut seen_paths = std::collections::HashSet::new();
+    discovered.retain(|item| seen_paths.insert(item.path.clone()));
+
+    let mut baselines = Vec::new();
+    let mut vex_docs = Vec::new();
+    for item in &discovered {
+        match item.kind {
+            "baseline" if baselines.len() < limit => baselines.push(json!(item.path)),
+            "vex" if vex_docs.len() < limit => vex_docs.push(json!(item.path)),
+            _ => {}
+        }
+    }
+    let artifacts: Vec<Value> = discovered
+        .into_iter()
+        .take(limit)
+        .map(|item| {
+            json!({
+                "path": item.path,
+                "kind": item.kind,
+                "modified_at": item.modified_at,
+                "size_bytes": item.size_bytes,
+            })
         })
         .collect();
 
-    let filtered_total = filtered.len();
-    let start = offset.min(filtered_total);
-    let end = start.saturating_add(limit).min(filtered_total);
-    let items: Vec<Value> = filtered[start..end].to_vec();
+    let git_refs = project
+        .as_deref()
+        .map(|p| discover_git_refs(p, limit, cancelled))
+        .unwrap_or_default();
+    let snapshots = state_dir
+        .as_deref()
+        .map(|sd| query_posture_snapshots_sqlite(sd, limit, cancelled))
+        .unwrap_or_default();
 
     Ok(enforce_payload_budget(json!({
         "ok": true,
-        "kind": kind,
-        "cached": true,
-        "state_dir": entry.state_dir,
-        "project": entry.project,
-        "total": total,
-        "filtered_total": filtered_total,
-        "offset": start,
-        "limit": limit,
-        "has_more": end < filtered_total,
-        "items": items,
+        "state_dir": state_dir.map(|p| p.display().to_string()),
+        "project": project.map(|p| p.display().to_string()),
+        "baselines": baselines,
+        "vex_docs": vex_docs,
+        "git_refs": git_refs,
+        "artifacts": artifacts,
+        "snapshots": snapshots,
+    })))
+}
+
+fn classify_stride_category(item: &Value) -> &'static str {
+    let mut hay = String::new();
+    for key in ["cwe", "rule_id", "owasp", "owasp_api", "llm_top10", "title"] {
+        if let Some(s) = item.get(key).and_then(Value::as_str) {
+            hay.push(' ');
+            hay.push_str(&s.to_ascii_lowercase());
+        }
+    }
+    if hay.contains("cwe-287")
+        || hay.contains("cwe-290")
+        || hay.contains("cwe-306")
+        || hay.contains("cwe-798")
+        || hay.contains("auth")
+        || hay.contains("secret")
+        || hay.contains("credential")
+        || hay.contains("token")
+        || hay.contains("llm02")
+    {
+        "Spoofing"
+    } else if hay.contains("cwe-200")
+        || hay.contains("cwe-312")
+        || hay.contains("cwe-532")
+        || hay.contains("cwe-918")
+        || hay.contains("ssrf")
+        || hay.contains("disclosure")
+        || hay.contains("plaintext")
+        || hay.contains("leak")
+        || hay.contains("llm06")
+    {
+        "Information Disclosure"
+    } else if hay.contains("cwe-117") || hay.contains("cwe-778") || hay.contains("audit") {
+        "Repudiation"
+    } else if hay.contains("cwe-400")
+        || hay.contains("cwe-770")
+        || hay.contains("dos")
+        || hay.contains("llm04")
+    {
+        "Denial of Service"
+    } else if hay.contains("cwe-269")
+        || hay.contains("cwe-284")
+        || hay.contains("cwe-285")
+        || hay.contains("cwe-639")
+        || hay.contains("cwe-862")
+        || hay.contains("cwe-863")
+        || hay.contains("idor")
+        || hay.contains("rbac")
+        || hay.contains("priv")
+        || hay.contains("sandbox")
+        || hay.contains("a01")
+        || hay.contains("llm07")
+        || hay.contains("llm08")
+    {
+        "Elevation of Privilege"
+    } else {
+        "Tampering"
+    }
+}
+
+fn collect_threat_model_files(
+    dir: &Path,
+    project: &Path,
+    files_out: &mut Vec<Value>,
+    models_out: &mut Vec<Value>,
+) {
+    if !is_safe_existing_dir_nofollow(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let roots = vec![project.to_path_buf()];
+    for entry in entries.flatten().take(64) {
+        if files_out.len() >= 16 {
+            break;
+        }
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let path_str = p.to_string_lossy();
+        if is_sensitive_secret_path_with_roots(&path_str, &roots, true)
+            || path_inside_sensitive_dir(&p)
+            || path_has_git_component(&p)
+        {
+            continue;
+        }
+        let Some(name_lc) = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            continue;
+        };
+        if !name_lc.starts_with("threat-model") {
+            continue;
+        }
+        let is_json = name_lc.ends_with(".json");
+        let is_md = name_lc.ends_with(".md");
+        if !is_json && !is_md {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        files_out.push(json!({
+            "path": canon.display().to_string(),
+            "format": if is_json { "json" } else { "md" },
+            "modified_at": format_unix_secs_utc(mtime),
+            "size_bytes": meta.len(),
+        }));
+        if is_json
+            && models_out.len() < 4
+            && let Ok(raw) = read_regular_nofollow_limited(&p, MAX_THREAT_MODEL_FILE_BYTES)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        {
+            let title = parsed
+                .pointer("/summary/title")
+                .or_else(|| parsed.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("Threat Model");
+            let diagrams = parsed
+                .pointer("/detail/diagrams")
+                .or_else(|| parsed.get("diagrams"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            models_out.push(json!({
+                "path": canon.display().to_string(),
+                "title": title,
+                "diagrams_count": diagrams,
+                "model": parsed,
+            }));
+        }
+    }
+}
+
+fn handle_threat_model(
+    args: &Value,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
+) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
+    let project = engine::validate_project_dir(
+        opt_str(args, "project").ok_or_else(|| "Missing `project`.".to_string())?,
+    )?;
+    let state_dir = engine::resolve_state_dir(&project, opt_str(args, "state_dir"))?;
+    let scope = opt_str(args, "scope")
+        .map(|s| reject_flag_injection("scope", s))
+        .transpose()?;
+    let refresh = opt_bool(args, "refresh") == Some(true);
+
+    let (cached_scan, cached_da) = with_cached_entry_for_ui(
+        Some(&state_dir),
+        Some(&project),
+        "findings",
+        None,
+        false,
+        |entry, _| match entry {
+            Some(e) => (e.scan_or_gate.clone(), e.domain_audit.clone()),
+            None => (None, None),
+        },
+    );
+
+    let scan_payload = if !refresh
+        && let Some(cached) = cached_scan.filter(|v| {
+            v.get("attack_surface_summary")
+                .is_some_and(Value::is_object)
+        }) {
+        cached
+    } else {
+        let mut cli = CliArgs::new("scan");
+        cli.push_path("--project", &project);
+        cli.push_path("--state-dir", &state_dir);
+        let engine = engine::ensure_engine(true)?;
+        let (code, mut val, warnings) =
+            run_appsec_json_with_progress(&engine, &cli.0, false, timeout, cancelled, on_progress)?;
+        attach_stderr_warnings(&mut val, &warnings);
+        let enriched = attach_state_metadata(val, &state_dir, Some(&project), Some(code));
+        cache_tool_payload(&state_dir, Some(&project), CacheKind::Scan, &enriched);
+        enriched
+    };
+
+    let mut threat_model_files = Vec::new();
+    let mut threat_models = Vec::new();
+    for dir in [project.join(".appsec"), state_dir.join("artifacts")] {
+        collect_threat_model_files(&dir, &project, &mut threat_model_files, &mut threat_models);
+    }
+
+    let attack_surface_summary = scan_payload
+        .get("attack_surface_summary")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| {
+            json!({
+                "entrypoints": 0,
+                "routes": 0,
+                "unguarded_routes": 0,
+                "guards": 0,
+                "sinks": 0,
+                "sanitizers": 0,
+                "reached_unguarded": 0,
+                "reached_guarded": 0,
+                "missing_authz_paths": 0,
+                "taint_paths": 0,
+                "trust_zone_edges": 0,
+                "reachable_cves": 0,
+                "vulnerable_packages": 0,
+            })
+        });
+
+    let mut stride_counts = Map::new();
+    for cat in [
+        "Spoofing",
+        "Tampering",
+        "Repudiation",
+        "Information Disclosure",
+        "Denial of Service",
+        "Elevation of Privilege",
+    ] {
+        stride_counts.insert(cat.to_string(), json!(0));
+    }
+
+    let scope_lc = scope.as_deref().map(str::to_ascii_lowercase);
+    let mut combined_items: Vec<&Value> = Vec::new();
+    if let Some(arr) = scan_payload.get("findings").and_then(Value::as_array) {
+        combined_items.extend(arr.iter());
+    }
+    if let Some(ref da) = cached_da {
+        combined_items.extend(extract_array_slice(da, &["checks", "findings", "results"]).iter());
+    }
+
+    let mut threat_candidates: Vec<(&Value, &'static str)> = Vec::new();
+    for item in combined_items {
+        if let Some(ref s_lc) = scope_lc
+            && !value_contains_icase(item, s_lc)
+        {
+            continue;
+        }
+        let cat = classify_stride_category(item);
+        let prev = stride_counts.get(cat).and_then(Value::as_u64).unwrap_or(0);
+        stride_counts.insert(cat.to_string(), json!(prev + 1));
+        threat_candidates.push((item, cat));
+    }
+
+    threat_candidates.sort_by(|(a, _), (b, _)| {
+        let sa = a
+            .get("severity")
+            .and_then(Value::as_str)
+            .map_or(0, severity_rank);
+        let sb = b
+            .get("severity")
+            .and_then(Value::as_str)
+            .map_or(0, severity_rank);
+        sb.cmp(&sa)
+            .then_with(|| finding_risk_score(b).total_cmp(&finding_risk_score(a)))
+    });
+
+    let top_threats: Vec<Value> = threat_candidates
+        .into_iter()
+        .take(15)
+        .map(|(item, stride)| {
+            json!({
+                "id": item.get("id").cloned().unwrap_or(Value::Null),
+                "stride": stride,
+                "severity": item.get("severity").cloned().unwrap_or_else(|| json!("medium")),
+                "rule_id": item.get("rule_id").cloned().unwrap_or(Value::Null),
+                "cwe": item.get("cwe").cloned().unwrap_or(Value::Null),
+                "owasp": item.get("owasp").cloned().unwrap_or(Value::Null),
+                "llm_top10": item.get("llm_top10").cloned().unwrap_or(Value::Null),
+                "file": item.get("file").or_else(|| item.get("path")).cloned().unwrap_or(Value::Null),
+                "line": item.get("line").or_else(|| item.get("start_line")).cloned().unwrap_or(Value::Null),
+                "title": item.get("title").or_else(|| item.get("claim")).cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+
+    let domain_audit_surfaces = cached_da.as_ref().map(|da| {
+        json!({
+            "ai_mcp_configs": da.pointer("/summary/ai_mcp_configs").cloned().unwrap_or_else(|| json!([])),
+            "iac_cicd_files": da.pointer("/summary/iac_cicd_files").cloned().unwrap_or_else(|| json!([])),
+            "skipped_or_unreadable": da.pointer("/summary/skipped_or_unreadable").cloned().unwrap_or_else(|| json!(0)),
+        })
+    });
+
+    Ok(enforce_payload_budget(json!({
+        "ok": true,
+        "project": project.display().to_string(),
+        "state_dir": state_dir.display().to_string(),
+        "scope": scope,
+        "attack_surface_summary": attack_surface_summary,
+        "stride_counts": Value::Object(stride_counts),
+        "threat_model_files": threat_model_files,
+        "threat_models": threat_models,
+        "domain_audit_surfaces": domain_audit_surfaces,
+        "top_threats": top_threats,
     })))
 }
 
@@ -1103,12 +3377,13 @@ fn apply_active_root_default(spec: &Value, arguments: &Value, active_root: Optio
     }
 }
 
-pub fn call_tool_for_transport(
+pub fn call_tool_for_transport_with_progress(
     raw_name: &str,
     arguments: &Value,
     active_root: Option<&Path>,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<ToolExecution, String> {
     let name = canonical_tool_name(raw_name);
     let specs = tools_list();
@@ -1132,25 +3407,53 @@ pub fn call_tool_for_transport(
             active_root,
             timeout,
             cancelled,
+            on_progress,
         )),
-        "appsec_scan" => handle_scan(&effective_args, timeout, cancelled),
-        "appsec_domain_audit" => wrap(handle_domain_audit(&effective_args, timeout, cancelled)),
-        "appsec_redteam" => wrap(handle_redteam(&effective_args, timeout, cancelled)),
-        "appsec_crosswalk" => wrap(handle_crosswalk(&effective_args, timeout, cancelled)),
-        "appsec_sarif" => handle_sarif(&effective_args, timeout, cancelled),
-        "appsec_verify_fix" => wrap(handle_verify_fix(&effective_args, timeout, cancelled)),
-        "appsec_remediate" => wrap(handle_remediate(&effective_args, timeout, cancelled)),
-        "appsec_gate" => handle_gate(&effective_args, timeout, cancelled),
+        "appsec_scan" => handle_scan(&effective_args, timeout, cancelled, on_progress),
+        "appsec_domain_audit" => wrap(handle_domain_audit(
+            &effective_args,
+            timeout,
+            cancelled,
+            on_progress,
+        )),
+        "appsec_redteam" => wrap(handle_redteam(
+            &effective_args,
+            timeout,
+            cancelled,
+            on_progress,
+        )),
+        "appsec_crosswalk" => wrap(handle_crosswalk(
+            &effective_args,
+            timeout,
+            cancelled,
+            on_progress,
+        )),
+        "appsec_sarif" => handle_sarif(&effective_args, timeout, cancelled, on_progress),
+        "appsec_verify_fix" => wrap(handle_verify_fix(
+            &effective_args,
+            timeout,
+            cancelled,
+            on_progress,
+        )),
+        "appsec_remediate" => wrap(handle_remediate(
+            &effective_args,
+            timeout,
+            cancelled,
+            on_progress,
+        )),
+        "appsec_gate" => handle_gate(&effective_args, timeout, cancelled, on_progress),
         "appsec_portfolio" => wrap(handle_portfolio(
             &effective_args,
             active_root,
             timeout,
             cancelled,
+            on_progress,
         )),
         "appsec_sync_threat_intel" => wrap(handle_sync_threat_intel(
             &effective_args,
             timeout,
             cancelled,
+            on_progress,
         )),
         "appsec_ci_init" => wrap(handle_ci_init(
             &effective_args,
@@ -1161,11 +3464,43 @@ pub fn call_tool_for_transport(
         "appsec_cockpit_url" => wrap(handle_cockpit_url(&effective_args, cancelled)),
         "appsec_cockpit_stop" => wrap(handle_cockpit_stop(&effective_args, active_root)),
         "appsec_ensure_engine" => wrap(handle_ensure_engine(&effective_args, cancelled)),
+        "appsec_threat_model" => wrap(handle_threat_model(
+            &effective_args,
+            timeout,
+            cancelled,
+            on_progress,
+        )),
         _ if name == UI_PAGE_TOOL_NAME => {
             wrap(handle_ui_findings_page(&effective_args, active_root))
         }
+        _ if name == UI_STATE_GET_TOOL_NAME => {
+            wrap(handle_ui_state_get(&effective_args, active_root))
+        }
+        _ if name == UI_STATE_SET_TOOL_NAME => {
+            wrap(handle_ui_state_set(&effective_args, active_root))
+        }
+        _ if name == UI_HISTORY_TOOL_NAME => {
+            wrap(handle_ui_history(&effective_args, active_root, cancelled))
+        }
         _ => Err(format!("Unknown MCP tool `{raw_name}`.")),
     }
+}
+
+pub fn call_tool_for_transport(
+    raw_name: &str,
+    arguments: &Value,
+    active_root: Option<&Path>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ToolExecution, String> {
+    call_tool_for_transport_with_progress(
+        raw_name,
+        arguments,
+        active_root,
+        timeout,
+        cancelled,
+        None,
+    )
 }
 
 pub fn call_tool_with_control(
@@ -1299,10 +3634,12 @@ mod tests {
         assert!(serde_json::to_vec(&capped).unwrap().len() <= MAX_STRUCTURED_BYTES);
 
         let tmp = TempDir::new().unwrap();
-        let proj = tmp.path().join("cached-repo");
-        let sd = tmp.path().join("cached-state");
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&sd).unwrap();
+        let proj_raw = tmp.path().join("cached-repo");
+        let sd_raw = tmp.path().join("cached-state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&sd_raw).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+        let sd = fs::canonicalize(&sd_raw).unwrap();
         let scan_payload = json!({
             "ok": true,
             "project": proj,
@@ -1378,5 +3715,1298 @@ mod tests {
         assert!(gl.contains("mktemp -d"));
         assert!(!gl.contains("--state-dir /tmp/appsec-state"));
         let _ = cap_sarif_budget(json!({"version": "2.1.0", "runs": []}));
+    }
+
+    #[test]
+    fn ui_page_and_crosswalk_finalize_preserve_severity_counts_and_nested_controls() {
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("repo");
+        let sd_raw = tmp.path().join("state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&sd_raw).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+        let sd = fs::canonicalize(&sd_raw).unwrap();
+
+        cache_payload(
+            &sd,
+            Some(&proj),
+            false,
+            &json!({
+                "ok": true,
+                "project": proj,
+                "state_dir": sd,
+                "findings": [
+                    { "id": "f1", "rule_id": "r1", "severity": "critical", "file": "a.rs" },
+                    { "id": "f2", "rule_id": "r2", "severity": "high", "file": "b.rs" },
+                    { "id": "f3", "rule_id": "r3", "severity": "medium", "file": "c.rs" },
+                    { "id": "f4", "rule_id": "r4", "severity": "low", "file": "d.rs" },
+                    { "id": "f5", "rule_id": "r5", "severity": "info", "file": "e.rs" }
+                ]
+            }),
+        );
+
+        let page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({
+                "state_dir": sd,
+                "kind": "findings",
+                "severity": "high",
+                "offset": 0,
+                "limit": 1
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(page["total"], 5);
+        assert_eq!(page["filtered_total"], 2);
+        assert_eq!(page["has_more"], true);
+        assert_eq!(
+            page["severity_counts"],
+            json!({ "critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1 })
+        );
+
+        let raw_crosswalk = json!({
+            "kind": "compliance-crosswalk",
+            "standard_version": "asvs_v5",
+            "frameworks": [
+                {
+                    "id": "nist_ssdf",
+                    "title": "NIST SSDF SP 800-218",
+                    "controls": [
+                        { "control_id": "PO.1.1", "status": "satisfied" },
+                        { "control_id": "PW.4.1", "status": "gap" }
+                    ]
+                },
+                {
+                    "id": "iso_27001",
+                    "title": "ISO/IEC 27001",
+                    "controls": [
+                        { "control_id": "A.8.28", "status": "partial" }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        let cw_paged = finalize_crosswalk_payload(
+            &raw_crosswalk,
+            &sd,
+            &proj,
+            0,
+            &json!({ "limit": 1, "offset": 1 }),
+        );
+        assert_eq!(cw_paged["total_controls"], 3);
+        assert_eq!(cw_paged["returned_controls"], 1);
+        assert_eq!(cw_paged["truncated"], true);
+        assert_eq!(
+            cw_paged["frameworks"][0]["controls"],
+            json!([{ "control_id": "PW.4.1", "status": "gap" }])
+        );
+        assert_eq!(cw_paged["frameworks"][1]["controls"], json!([]));
+
+        let cw_summary = finalize_crosswalk_payload(
+            &raw_crosswalk,
+            &sd,
+            &proj,
+            0,
+            &json!({ "summary_only": true }),
+        );
+        assert_eq!(cw_summary["total_controls"], 3);
+        assert_eq!(cw_summary["returned_controls"], 0);
+        assert_eq!(cw_summary["summary_only"], true);
+        assert_eq!(cw_summary["frameworks"][0]["controls"], json!([]));
+        assert_eq!(cw_summary["frameworks"][1]["controls"], json!([]));
+    }
+
+    #[test]
+    fn ui_page_project_scoping_triage_filters_enriched_metadata_and_crosswalk_cache() {
+        let tmp = TempDir::new().unwrap();
+        let proj_a_raw = tmp.path().join("proj-a");
+        let proj_b_raw = tmp.path().join("proj-b");
+        let sd_a_raw = tmp.path().join("state-a");
+        let sd_b_raw = tmp.path().join("state-b");
+        fs::create_dir_all(&proj_a_raw).unwrap();
+        fs::create_dir_all(&proj_b_raw).unwrap();
+        fs::create_dir_all(&sd_a_raw).unwrap();
+        fs::create_dir_all(&sd_b_raw).unwrap();
+        let proj_a = fs::canonicalize(&proj_a_raw).unwrap();
+        let proj_b = fs::canonicalize(&proj_b_raw).unwrap();
+        let sd_a = fs::canonicalize(&sd_a_raw).unwrap();
+        let sd_b = fs::canonicalize(&sd_b_raw).unwrap();
+
+        // Cache rich scan for `proj_a` in `sd_a`.
+        cache_tool_payload(
+            &sd_a,
+            Some(&proj_a),
+            CacheKind::Scan,
+            &json!({
+                "ok": true,
+                "project": proj_a,
+                "state_dir": sd_a,
+                "secret_audit": {
+                    "receipts": [
+                        { "path": ".env", "line": 1, "key_name": "API_KEY" },
+                        { "path": "cfg.yml", "line": 4, "key_name": "TOKEN" }
+                    ]
+                },
+                "findings": [
+                    {
+                        "id": "f-kev",
+                        "rule_id": "cve.kev",
+                        "severity": "critical",
+                        "file": "Cargo.lock",
+                        "kev": true,
+                        "sla_breached": false,
+                        "reintroduced": false
+                    },
+                    {
+                        "id": "f-sla-reintro",
+                        "rule_id": "sql.inj",
+                        "severity": "high",
+                        "file": "src/db.rs",
+                        "kev": false,
+                        "sla_breached": true,
+                        "reintroduced": true
+                    },
+                    {
+                        "id": "f-plain",
+                        "rule_id": "lint.warn",
+                        "severity": "medium",
+                        "file": "src/main.rs",
+                        "kev": false,
+                        "sla_breached": false,
+                        "reintroduced": false
+                    }
+                ]
+            }),
+        );
+
+        // Cache ONLY portfolio for `proj_b` in `sd_b`.
+        cache_tool_payload(
+            &sd_b,
+            Some(&proj_b),
+            CacheKind::Portfolio,
+            &json!({
+                "ok": true,
+                "project": proj_b,
+                "state_dir": sd_b,
+                "projects_total": 1,
+                "projects": [{ "path": proj_b, "open_findings": 0 }]
+            }),
+        );
+
+        // 1. Explicit `project: proj_b` for `kind: "findings"` must return `cached: false` (no proj_a fallback!).
+        let miss_b = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_b, "kind": "findings" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(miss_b["cached"], false);
+        assert_eq!(miss_b["total"], 0);
+        assert_eq!(miss_b["items"], json!([]));
+
+        // Explicit `project: proj_b` for `kind: "portfolio"` hits `sd_b`.
+        let port_b = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_b, "kind": "portfolio" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(port_b["cached"], true);
+        assert_eq!(port_b["source_tool"], "appsec_portfolio");
+        assert!(port_b["cached_at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(port_b["total"], 1);
+
+        // Fallback when neither `project` nor `state_dir` is given returns a cached scan.
+        let fallback_page = call_tool(UI_PAGE_TOOL_NAME, &json!({}), None).unwrap();
+        assert_eq!(fallback_page["cached"], true);
+
+        // 2. Enriched metadata before gate runs (`gate_summary: null`, `source_tool: "appsec_scan"`, `receipts_count: 2`).
+        let page_before_gate = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "findings" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(page_before_gate["cached"], true);
+        assert_eq!(page_before_gate["state_dir"], sd_a.display().to_string());
+        assert_eq!(page_before_gate["source_tool"], "appsec_scan");
+        assert!(
+            page_before_gate["cached_at"]
+                .as_str()
+                .unwrap()
+                .ends_with('Z')
+        );
+        assert_eq!(page_before_gate["receipts_count"], 2);
+        assert!(page_before_gate["gate_summary"].is_null());
+
+        // Cache `appsec_gate` for `sd_a` and verify `gate_summary` enriches `kind: "findings"`.
+        cache_tool_payload(
+            &sd_a,
+            Some(&proj_a),
+            CacheKind::Gate,
+            &json!({
+                "ok": false,
+                "exit_code": 2,
+                "gate_passed": false,
+                "blocked": true,
+                "decision": "blocked",
+                "violations": [{ "rule": "fail_on_kev", "severity": "critical" }],
+                "counts": { "critical": 1, "high": 1 }
+            }),
+        );
+        let page_with_gate = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "findings" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(page_with_gate["gate_summary"]["blocked"], true);
+        assert_eq!(page_with_gate["gate_summary"]["gate_passed"], false);
+        assert_eq!(page_with_gate["gate_summary"]["exit_code"], 2);
+        assert_eq!(page_with_gate["gate_summary"]["decision"], "blocked");
+        assert_eq!(page_with_gate["gate_summary"]["violations_count"], 1);
+        assert!(
+            page_with_gate["gate_summary"]["cached_at"]
+                .as_str()
+                .unwrap()
+                .ends_with('Z')
+        );
+
+        // 3. Triage filters (`kev_only`, `sla_breached`, `reintroduced`) preserve full `severity_counts`.
+        let kev_page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "findings", "kev_only": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(kev_page["total"], 3);
+        assert_eq!(kev_page["filtered_total"], 1);
+        assert_eq!(kev_page["items"][0]["id"], "f-kev");
+        assert_eq!(
+            kev_page["severity_counts"],
+            json!({ "critical": 1, "high": 1, "medium": 1, "low": 0, "info": 0 })
+        );
+
+        let sla_page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "findings", "sla_breached": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sla_page["filtered_total"], 1);
+        assert_eq!(sla_page["items"][0]["id"], "f-sla-reintro");
+
+        let reintro_page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "findings", "reintroduced": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(reintro_page["filtered_total"], 1);
+        assert_eq!(reintro_page["items"][0]["id"], "f-sla-reintro");
+
+        let combo_empty = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "findings", "kev_only": true, "sla_breached": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(combo_empty["filtered_total"], 0);
+        assert_eq!(combo_empty["items"], json!([]));
+
+        // 4. Crosswalk caching by `(state_dir, standard_version)` + `kind: "crosswalk"` query/paging.
+        let cw_v4_raw = json!({
+            "kind": "compliance-crosswalk",
+            "standard_version": "asvs_v4",
+            "summary": { "total_controls": 2, "readiness_pct": 50.0 },
+            "frameworks": [
+                {
+                    "id": "nist_ssdf",
+                    "title": "NIST SSDF",
+                    "readiness_pct": 50.0,
+                    "controls": [
+                        { "control_id": "PO.1.1", "status": "satisfied", "title": "Security policy" },
+                        { "control_id": "PW.4.1", "status": "gap", "title": "Input validation" }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let cw_v5_raw = json!({
+            "kind": "compliance-crosswalk",
+            "standard_version": "asvs_v5",
+            "summary": { "total_controls": 3, "readiness_pct": 66.7 },
+            "frameworks": [
+                {
+                    "id": "nist_ssdf",
+                    "title": "NIST SSDF",
+                    "readiness_pct": 100.0,
+                    "controls": [
+                        { "control_id": "PO.1.1", "status": "satisfied", "title": "Security policy" }
+                    ]
+                },
+                {
+                    "id": "soc2",
+                    "title": "SOC 2",
+                    "readiness_pct": 50.0,
+                    "controls": [
+                        { "control_id": "CC6.1", "status": "gap", "title": "Access controls" },
+                        { "control_id": "CC6.2", "status": "partial", "title": "MFA policy" }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        let _ = finalize_crosswalk_payload(
+            &cw_v4_raw,
+            &sd_a,
+            &proj_a,
+            0,
+            &json!({ "standard": "asvs_v4", "summary_only": true }),
+        );
+        let cw_v5_miss = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "crosswalk", "standard": "asvs_v5" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cw_v5_miss["cached"], false);
+        assert_eq!(cw_v5_miss["standard_version"], "asvs_v5");
+        assert_eq!(cw_v5_miss["available_versions"], json!(["asvs_v4"]));
+
+        let _ = finalize_crosswalk_payload(
+            &cw_v5_raw,
+            &sd_a,
+            &proj_a,
+            0,
+            &json!({ "standard": "asvs_v5", "limit": 1 }),
+        );
+
+        let query_v4 = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj_a, "kind": "crosswalk", "asvs_version": "4.0" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(query_v4["cached"], true);
+        assert_eq!(query_v4["standard_version"], "asvs_v4");
+        assert_eq!(
+            query_v4["available_versions"],
+            json!(["asvs_v4", "asvs_v5"])
+        );
+        assert_eq!(query_v4["total"], 2);
+        assert_eq!(query_v4["summary"]["readiness_pct"], 50.0);
+        assert!(query_v4["frameworks"][0].get("controls").is_none());
+
+        let query_v5 = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({
+                "project": proj_a,
+                "kind": "crosswalk",
+                "standard": "asvs_v5",
+                "framework": "soc2",
+                "status": "gap",
+                "search": "access",
+                "offset": 0,
+                "limit": 10
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(query_v5["cached"], true);
+        assert_eq!(query_v5["standard_version"], "asvs_v5");
+        assert_eq!(query_v5["source_tool"], "appsec_crosswalk");
+        assert_eq!(query_v5["total"], 3);
+        assert_eq!(query_v5["filtered_total"], 1);
+        assert_eq!(query_v5["items"][0]["control_id"], "CC6.1");
+        assert_eq!(query_v5["items"][0]["framework"], "soc2");
+    }
+
+    #[test]
+    fn ui_page_reintroduced_variants_vex_filters_and_receipts_paging() {
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("wave4-triage-repo");
+        let sd = tmp.path().join("wave4-triage-state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+
+        cache_tool_payload(
+            &sd,
+            Some(&proj),
+            CacheKind::Scan,
+            &json!({
+                "ok": true,
+                "project": proj,
+                "state_dir": sd,
+                "secret_audit": {
+                    "receipts": [
+                        { "path": ".env", "line": 1, "key_name": "DB_PASS" },
+                        { "path": "cfg/a.yml", "line": 2, "key_name": "TOKEN_A" },
+                        { "path": "cfg/b.yml", "line": 3, "key_name": "TOKEN_B" }
+                    ]
+                },
+                "findings": [
+                    { "id": "f-reintro-bool", "severity": "high", "reintroduced": true },
+                    { "id": "f-regressed-status", "severity": "high", "status": "Regressed" },
+                    { "id": "f-reintro-status", "severity": "medium", "status": "REINTRODUCED" },
+                    { "id": "f-new-bool", "severity": "medium", "new": true, "status": "open" },
+                    { "id": "f-new-status", "severity": "low", "status": "new" },
+                    { "id": "f-vex-top", "severity": "high", "vex_state": "not_affected", "status": "open" },
+                    { "id": "f-vex-props", "severity": "medium", "properties": { "vex_state": "under_investigation" } },
+                    { "id": "f-vex-status", "severity": "low", "status": "not_affected" },
+                    { "id": "f-plain-open", "severity": "high", "status": "open", "reintroduced": false, "new": false }
+                ]
+            }),
+        );
+
+        let reintro = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "findings", "reintroduced": true }),
+            None,
+        )
+        .unwrap();
+        let reintro_ids: Vec<&str> = reintro["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reintro_ids,
+            vec![
+                "f-reintro-bool",
+                "f-regressed-status",
+                "f-reintro-status",
+                "f-new-bool",
+                "f-new-status"
+            ]
+        );
+
+        let vex_only = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "findings", "vex_only": true }),
+            None,
+        )
+        .unwrap();
+        let vex_ids: Vec<&str> = vex_only["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(vex_ids, vec!["f-vex-top", "f-vex-props", "f-vex-status"]);
+
+        let excl_vex = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "findings", "exclude_vex": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(excl_vex["total"], 9);
+        assert_eq!(excl_vex["filtered_total"], 6);
+        let excl_ids: Vec<&str> = excl_vex["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert!(excl_ids.contains(&"f-plain-open"));
+        assert!(!excl_ids.contains(&"f-vex-top"));
+        assert!(!excl_ids.contains(&"f-vex-props"));
+        assert!(!excl_ids.contains(&"f-vex-status"));
+
+        let both_vex = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "findings", "vex_only": true, "exclude_vex": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(both_vex["filtered_total"], 0);
+        assert_eq!(both_vex["items"], json!([]));
+
+        let receipts_page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({
+                "project": proj,
+                "kind": "secret_receipts",
+                "search": "TOKEN",
+                "offset": 1,
+                "limit": 1
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(receipts_page["total"], 3);
+        assert_eq!(receipts_page["filtered_total"], 2);
+        assert_eq!(receipts_page["has_more"], false);
+        assert_eq!(receipts_page["items"][0]["key_name"], "TOKEN_B");
+
+        // Crosswalk search over parent framework title + offset/limit page slicing.
+        cache_tool_payload(
+            &sd,
+            Some(&proj),
+            CacheKind::Crosswalk("asvs_v5"),
+            &json!({
+                "ok": true,
+                "standard_version": "asvs_v5",
+                "frameworks": [
+                    {
+                        "id": "soc2",
+                        "title": "SOC 2",
+                        "controls": [
+                            { "control_id": "CC6.1", "status": "gap" },
+                            { "control_id": "CC6.2", "status": "partial" }
+                        ]
+                    }
+                ]
+            }),
+        );
+        let cw_page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({
+                "project": proj,
+                "kind": "crosswalk",
+                "standard": "asvs_v5",
+                "search": "SOC 2",
+                "offset": 1,
+                "limit": 1
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cw_page["total"], 2);
+        assert_eq!(cw_page["filtered_total"], 2);
+        assert_eq!(cw_page["offset"], 1);
+        assert_eq!(cw_page["has_more"], false);
+        assert_eq!(cw_page["items"][0]["control_id"], "CC6.2");
+        assert_eq!(cw_page["items"][0]["framework"], "soc2");
+        assert_eq!(cw_page["items"][0]["framework_title"], "SOC 2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_caches_embedded_portfolio_and_reports_cockpit_source_available() {
+        use crate::engine::env::mock::MockEnv;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("status-repo");
+        let home = tmp.path().join("home");
+        let xdg_state = tmp.path().join("xdg-state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg_state).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+
+        let mock_eng = tmp.path().join("mock-infra-engine");
+        let mut temp_eng = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+        temp_eng
+            .write_all(
+                br#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "Commands: memory, appsec, serve"
+  exit 0
+fi
+if [ "$1" = "appsec" ] && [ "$2" = "portfolio" ]; then
+  echo '{"ok":true,"projects_total":1,"projects":[{"path":"'"$4"'","open_findings":2,"gate_decision":"blocked"}]}'
+  exit 0
+fi
+exit 0
+"#,
+            )
+            .unwrap();
+        temp_eng.flush().unwrap();
+        fs::set_permissions(temp_eng.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        temp_eng.persist(&mock_eng).unwrap();
+
+        let valid_src = tmp.path().join("ai-infra-src");
+        fs::create_dir_all(valid_src.join("harness/web")).unwrap();
+        fs::create_dir_all(valid_src.join("Infrastructure-Creator")).unwrap();
+        fs::create_dir_all(valid_src.join("runtime-rust/target/wasm-ui")).unwrap();
+        fs::write(valid_src.join("harness/web/index.html"), "<html></html>").unwrap();
+        fs::write(
+            valid_src.join("Infrastructure-Creator/AGENTS.md"),
+            "# agents",
+        )
+        .unwrap();
+        fs::write(
+            valid_src.join("runtime-rust/target/wasm-ui/abi-manifest.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let mut env_with_src = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
+        env_with_src.set("HOME", &home);
+        env_with_src.set("XDG_STATE_HOME", &xdg_state);
+        env_with_src.set("APPSEC_INFRA_ENGINE", &mock_eng);
+        env_with_src.set("APPSEC_INFRA_SOURCE", &valid_src);
+
+        let st = handle_status_with_env(
+            &json!({ "project": proj }),
+            None,
+            Duration::from_secs(10),
+            None,
+            &env_with_src,
+        )
+        .unwrap();
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["cockpit_source_available"], true);
+        assert_eq!(st["portfolio"]["projects_total"], 1);
+
+        let sd_str = st["state_dir"].as_str().unwrap();
+        let port_page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "state_dir": sd_str, "kind": "portfolio" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(port_page["cached"], true);
+        assert_eq!(port_page["source_tool"], "appsec_portfolio");
+        assert_eq!(port_page["total"], 1);
+        assert_eq!(port_page["items"][0]["open_findings"], 2);
+
+        let mut env_without_src = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
+        env_without_src.set("HOME", &home);
+        env_without_src.set("XDG_STATE_HOME", &xdg_state);
+        env_without_src.set("APPSEC_INFRA_ENGINE", &mock_eng);
+
+        let st_no_src = handle_status_with_env(
+            &json!({ "project": proj }),
+            None,
+            Duration::from_secs(10),
+            None,
+            &env_without_src,
+        )
+        .unwrap();
+        assert_eq!(st_no_src["cockpit_source_available"], false);
+    }
+
+    #[test]
+    fn vex_predicate_parity_verify_fix_file_hardening_and_audit_paging() {
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("wave6-repo");
+        let sd = tmp.path().join("wave6-state");
+        fs::create_dir_all(proj_raw.join("src")).unwrap();
+        fs::write(proj_raw.join("src/app.rs"), "fn main() {}\n").unwrap();
+        fs::write(proj_raw.join(".env"), "SECRET=1\n").unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+
+        // 1. VEX predicate parity with JS `findingHasVexState` across all shapes.
+        cache_tool_payload(
+            &sd,
+            Some(&proj),
+            CacheKind::Scan,
+            &json!({
+                "ok": true,
+                "project": proj,
+                "state_dir": sd,
+                "findings": [
+                    { "id": "v-str", "severity": "high", "vex": "not_affected" },
+                    { "id": "v-obj-state", "severity": "high", "vex": { "state": "under_investigation" } },
+                    { "id": "v-obj-status", "severity": "medium", "vex": { "status": "in_triage" } },
+                    { "id": "v-props-obj-state", "severity": "medium", "properties": { "vex": { "state": "false_positive" } } },
+                    { "id": "v-props-obj-status", "severity": "low", "properties": { "vex": { "status": "resolved_with_pedigree" } } },
+                    { "id": "v-status-spaces", "severity": "low", "status": "not  affected" },
+                    { "id": "v-none-fallback", "severity": "high", "vex_state": "none", "status": "vex-suppressed" },
+                    { "id": "v-unset-plain", "severity": "high", "vex": "unset", "status": "open" }
+                ]
+            }),
+        );
+
+        let vex_only = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "findings", "vex_only": true, "limit": 50 }),
+            None,
+        )
+        .unwrap();
+        let vex_ids: Vec<&str> = vex_only["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            vex_ids,
+            vec![
+                "v-str",
+                "v-obj-state",
+                "v-obj-status",
+                "v-props-obj-state",
+                "v-props-obj-status",
+                "v-status-spaces",
+                "v-none-fallback"
+            ]
+        );
+        assert_eq!(vex_only["total"], 8);
+        assert_eq!(vex_only["filtered_total"], 7);
+        assert_eq!(vex_only["returned"], 7);
+        assert_eq!(vex_only["filters"]["vex_only"], true);
+
+        let excl_vex = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "findings", "exclude_vex": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(excl_vex["filtered_total"], 1);
+        assert_eq!(excl_vex["returned"], 1);
+        assert_eq!(excl_vex["items"][0]["id"], "v-unset-plain");
+
+        // 2. `validate_external_out_path` blocks sensitive secret files/dirs.
+        for bad_out in [
+            tmp.path().join(".env"),
+            tmp.path().join(".npmrc"),
+            tmp.path().join(".ssh/id_rsa"),
+            tmp.path().join(".ssh/authorized_keys"),
+            tmp.path().join(".aws/credentials"),
+        ] {
+            let err =
+                validate_external_out_path(bad_out.to_str().unwrap(), Some(&proj)).unwrap_err();
+            assert!(
+                err.contains("sensitive"),
+                "expected sensitive path rejection for {}: {err}",
+                bad_out.display()
+            );
+        }
+
+        // 3. `validate_verify_fix_file` blocks secret targets and traversal while keeping valid paths working.
+        assert_eq!(
+            validate_verify_fix_file("./src/../src/app.rs", &proj).unwrap(),
+            "src/app.rs"
+        );
+        assert_eq!(
+            validate_verify_fix_file(proj.join("src/app.rs").to_str().unwrap(), &proj).unwrap(),
+            "src/app.rs"
+        );
+        assert_eq!(
+            validate_verify_fix_file("src/deleted_fix.rs", &proj).unwrap(),
+            "src/deleted_fix.rs"
+        );
+        for bad_vf in [
+            ".env",
+            "config/.env.production",
+            "~/.ssh/id_rsa",
+            "../../etc/passwd",
+            "src/../../etc/shadow",
+            "src",
+            "--help",
+        ] {
+            assert!(
+                validate_verify_fix_file(bad_vf, &proj).is_err(),
+                "expected verify-fix file rejection for `{bad_vf}`"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-secret.txt");
+            fs::write(&outside, "secret").unwrap();
+            let link_in_repo = proj.join("src/escape.rs");
+            std::os::unix::fs::symlink(&outside, &link_in_repo).unwrap();
+            assert!(validate_verify_fix_file("src/escape.rs", &proj).is_err());
+        }
+
+        // 4. `finalize_audit_payload` caches and paginates `domain_audit` & `redteam` cleanly.
+        let da_paged = finalize_audit_payload(
+            json!({
+                "ok": true,
+                "checks": [
+                    { "id": "da-1", "status": "fail", "severity": "high" },
+                    { "id": "da-2", "status": "pass", "severity": "low" },
+                    { "id": "da-3", "status": "warn", "severity": "medium" }
+                ]
+            }),
+            &sd,
+            &proj,
+            CacheKind::DomainAudit,
+            &["checks", "findings", "results"],
+            "checks",
+            &json!({ "min_severity": "medium", "limit": 1, "offset": 1 }),
+        );
+        assert_eq!(da_paged["total_checks"], 3);
+        assert_eq!(da_paged["returned_checks"], 1);
+        assert_eq!(da_paged["truncated"], true);
+        assert_eq!(da_paged["ui_page_available"], true);
+        assert_eq!(da_paged["checks"][0]["id"], "da-3");
+
+        let da_ui = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "domain_audit", "status": "warn" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(da_ui["cached"], true);
+        assert_eq!(da_ui["total"], 3);
+        assert_eq!(da_ui["filtered_total"], 1);
+        assert_eq!(da_ui["items"][0]["id"], "da-3");
+
+        let rt_paged = finalize_audit_payload(
+            json!({
+                "ok": true,
+                "probes": [
+                    { "probe_id": "rt-1", "verdict": "vulnerable", "severity": "critical" },
+                    { "probe_id": "rt-2", "verdict": "blocked", "severity": "info" }
+                ]
+            }),
+            &sd,
+            &proj,
+            CacheKind::Redteam,
+            &["probes", "results", "findings"],
+            "probes",
+            &json!({ "summary_only": true }),
+        );
+        assert_eq!(rt_paged["total_probes"], 2);
+        assert_eq!(rt_paged["returned_probes"], 0);
+        assert_eq!(rt_paged["truncated"], true);
+        assert_eq!(rt_paged["ui_page_available"], true);
+
+        let rt_ui = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "kind": "redteam", "severity": "high" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rt_ui["cached"], true);
+        assert_eq!(rt_ui["total"], 2);
+        assert_eq!(rt_ui["filtered_total"], 1);
+        assert_eq!(rt_ui["items"][0]["probe_id"], "rt-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_sets_ui_page_available_when_embedded_portfolio_truncates() {
+        use crate::engine::env::mock::MockEnv;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("huge-status-repo");
+        let home = tmp.path().join("home");
+        let xdg_state = tmp.path().join("xdg-state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg_state).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+
+        // Mock engine returning >768 KiB of portfolio projects so `enforce_payload_budget` truncates `/portfolio/projects`.
+        let mock_eng = tmp.path().join("mock-huge-portfolio-engine");
+        let mut temp_eng = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+        temp_eng
+            .write_all(
+                br#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "Commands: memory, appsec, serve"
+  exit 0
+fi
+if [ "$1" = "appsec" ] && [ "$2" = "portfolio" ]; then
+  awk 'BEGIN{
+    pad=sprintf("%0700d",0); gsub(/0/,"x",pad);
+    printf "{\"ok\":true,\"projects_total\":1500,\"projects\":[";
+    for(i=0;i<1500;i++){
+      if(i>0) printf ",";
+      printf "{\"path\":\"/repos/r-%d\",\"note\":\"%s\"}", i, pad;
+    }
+    printf "]}\n";
+  }'
+  exit 0
+fi
+exit 0
+"#,
+            )
+            .unwrap();
+        temp_eng.flush().unwrap();
+        fs::set_permissions(temp_eng.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        temp_eng.persist(&mock_eng).unwrap();
+
+        let mut env = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
+        env.set("HOME", &home);
+        env.set("XDG_STATE_HOME", &xdg_state);
+        env.set("APPSEC_INFRA_ENGINE", &mock_eng);
+
+        let st = handle_status_with_env(
+            &json!({ "project": proj }),
+            None,
+            Duration::from_secs(10),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert!(serde_json::to_vec(&st).unwrap().len() <= MAX_STRUCTURED_BYTES);
+        assert_eq!(st["truncated"], true);
+        assert_eq!(st["ui_page_available"], true);
+        assert_eq!(st["total_projects"], 1500);
+        assert_eq!(st["portfolio"]["truncated"], true);
+        assert_eq!(st["portfolio"]["ui_page_available"], true);
+        assert_eq!(st["portfolio"]["total_projects"], 1500);
+        let kept = st["portfolio"]["projects"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 1500);
+        assert_eq!(st["returned_projects"], kept);
+        assert_eq!(st["portfolio"]["returned_projects"], kept);
+
+        let sd_str = st["state_dir"].as_str().unwrap();
+        let paged = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "state_dir": sd_str, "kind": "portfolio", "offset": 1400, "limit": 50 }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paged["cached"], true);
+        assert_eq!(paged["total"], 1500);
+        assert_eq!(paged["returned"], 50);
+    }
+
+    #[test]
+    fn wave7_domain_audit_findings_parity_and_ui_page_sorting() {
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("w7-da-repo");
+        let sd = tmp.path().join("w7-da-state");
+        fs::create_dir_all(&proj_raw).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+
+        // Real `infra-engine domain-audit` uses `"findings"`, `"findings_count"`, `"summary"`, `"markdown_report"`.
+        let da_payload = json!({
+            "ok": true,
+            "mode": "all",
+            "findings_count": 3,
+            "summary": {
+                "total": 3,
+                "ai_mcp_configs": [".mcp.json"],
+                "iac_cicd_files": [".github/workflows/ci.yml"],
+                "skipped_or_unreadable": 0
+            },
+            "markdown_report": "# Audit\n",
+            "findings": [
+                { "id": "da-low", "rule_id": "R-LOW", "severity": "low", "status": "pass", "file": "b.yml" },
+                { "id": "da-crit", "rule_id": "R-CRIT", "severity": "critical", "status": "fail", "file": ".mcp.json" },
+                { "id": "da-med", "rule_id": "R-MED", "severity": "medium", "status": "warn", "file": "a.yml" }
+            ]
+        });
+
+        let paged = finalize_audit_payload(
+            da_payload,
+            &sd,
+            &proj,
+            CacheKind::DomainAudit,
+            &["checks", "findings", "results"],
+            "checks",
+            &json!({ "limit": 1, "offset": 0 }),
+        );
+        assert_eq!(paged["total_checks"], 3);
+        assert_eq!(paged["returned_checks"], 1);
+        assert_eq!(paged["total_findings"], 3);
+        assert_eq!(paged["returned_findings"], 1);
+        assert_eq!(paged["truncated"], true);
+        assert_eq!(paged["ui_page_available"], true);
+        assert_eq!(paged["findings"][0]["id"], "da-low");
+
+        let da_page = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({
+                "project": proj,
+                "state_dir": sd,
+                "kind": "domain_audit",
+                "sort": "severity",
+                "sort_dir": "desc",
+                "limit": 2,
+                "offset": 0
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(da_page["cached"], true);
+        assert_eq!(da_page["total_checks"], 3);
+        assert_eq!(da_page["returned_checks"], 2);
+        assert_eq!(da_page["total_findings"], 3);
+        assert_eq!(da_page["returned_findings"], 2);
+        assert_eq!(da_page["ui_page_available"], true);
+        assert_eq!(da_page["summary"]["ai_mcp_configs"], json!([".mcp.json"]));
+        assert_eq!(da_page["items"][0]["id"], "da-crit");
+        assert_eq!(da_page["items"][1]["id"], "da-med");
+
+        // Findings server-side sorting sorts across full cached dataset before pagination.
+        cache_payload(
+            &sd,
+            Some(&proj),
+            false,
+            &json!({
+                "ok": true,
+                "project": proj,
+                "state_dir": sd,
+                "findings": [
+                    { "id": "f1", "rule_id": "z.rule", "severity": "low", "risk_score": 10.0, "file": "src/z.rs", "line": 20 },
+                    { "id": "f2", "rule_id": "a.rule", "severity": "high", "risk_score": 95.0, "file": "src/a.rs", "line": 5 },
+                    { "id": "f3", "rule_id": "m.rule", "severity": "medium", "risk_score": 60.0, "file": "src/a.rs", "line": 2 }
+                ]
+            }),
+        );
+        let sorted_risk = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "state_dir": sd, "kind": "findings", "sort": "risk_desc", "limit": 1, "offset": 0 }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sorted_risk["items"][0]["id"], "f2");
+        assert_eq!(sorted_risk["filters"]["sort"], "risk");
+        assert_eq!(sorted_risk["filters"]["sort_dir"], "desc");
+
+        let sorted_file = call_tool(
+            UI_PAGE_TOOL_NAME,
+            &json!({ "project": proj, "state_dir": sd, "kind": "findings", "sort": "file", "sort_dir": "asc", "limit": 2, "offset": 0 }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sorted_file["items"][0]["id"], "f3");
+        assert_eq!(sorted_file["items"][1]["id"], "f2");
+    }
+
+    #[test]
+    fn wave7_validate_input_file_path_hardening_and_stderr_warnings() {
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("hardening-repo");
+        fs::create_dir_all(proj_raw.join("artifacts")).unwrap();
+        fs::create_dir_all(proj_raw.join(".git/hooks")).unwrap();
+        fs::create_dir_all(proj_raw.join(".ssh")).unwrap();
+        fs::write(proj_raw.join("artifacts/baseline.sarif"), "{}").unwrap();
+        fs::write(proj_raw.join(".env"), "SECRET=1").unwrap();
+        fs::write(proj_raw.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(proj_raw.join(".ssh/config"), "Host *").unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+
+        // Valid regular workspace artifact succeeds.
+        let valid =
+            validate_input_file_path("artifacts/baseline.sarif", "baseline", Some(&proj)).unwrap();
+        assert_eq!(valid, proj.join("artifacts/baseline.sarif"));
+
+        // Sensitive files, sensitive dirs, and `.git` components are blocked.
+        for bad in [
+            ".env",
+            ".ssh/config",
+            ".git/HEAD",
+            "~/.ssh/id_rsa",
+            "--flag",
+        ] {
+            assert!(
+                validate_input_file_path(bad, "baseline", Some(&proj)).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+
+        // Oversized input file (> MAX_INPUT_FILE_BYTES) is rejected.
+        let huge_path = proj.join("artifacts/huge.json");
+        let f = fs::File::create(&huge_path).unwrap();
+        f.set_len(MAX_INPUT_FILE_BYTES + 1).unwrap();
+        let err_big =
+            validate_input_file_path("artifacts/huge.json", "bundle", Some(&proj)).unwrap_err();
+        assert!(err_big.contains("exceeds maximum"));
+
+        #[cfg(unix)]
+        {
+            let outside_valid = tmp.path().join("outside.json");
+            fs::write(&outside_valid, "{}").unwrap();
+
+            // Direct symlinked file is rejected.
+            let sym_file = proj.join("artifacts/link.json");
+            std::os::unix::fs::symlink(&outside_valid, &sym_file).unwrap();
+            assert!(
+                validate_input_file_path("artifacts/link.json", "vex", Some(&proj))
+                    .unwrap_err()
+                    .contains("symlink")
+            );
+
+            // Symlinked parent directory escaping project is rejected.
+            let outside_dir = tmp.path().join("outside-dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("base.json"), "{}").unwrap();
+            let link_dir = proj.join("artifacts/escape-dir");
+            std::os::unix::fs::symlink(&outside_dir, &link_dir).unwrap();
+            assert!(
+                validate_input_file_path("artifacts/escape-dir/base.json", "baseline", Some(&proj))
+                    .unwrap_err()
+                    .contains("symlink")
+            );
+
+            // `run_appsec_json_with_control` captures ANSI/control-sanitized stderr warnings on exit 0 and 2.
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+            let mock_eng = tmp.path().join("warn-engine");
+            let mut tf = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+            tf.write_all(
+                br#"#!/bin/sh
+printf '\033[33mwarn: offline cache stale\033[0m\nwarn: line\007two\n' >&2
+echo '{"ok":false,"blocked":true}'
+exit 2
+"#,
+            )
+            .unwrap();
+            tf.flush().unwrap();
+            fs::set_permissions(tf.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            tf.persist(&mock_eng).unwrap();
+            let eng = ResolvedEngine {
+                path: mock_eng,
+                source: engine::EngineSource::EnvOverride,
+            };
+            let (code, val) = run_appsec_json_with_control(
+                &eng,
+                &["gate".to_string()],
+                true,
+                Duration::from_secs(5),
+                None,
+            )
+            .unwrap();
+            assert_eq!(code, 2);
+            let warns = val["warnings"].as_array().unwrap();
+            assert_eq!(warns.len(), 2);
+            assert_eq!(warns[0], "warn: offline cache stale");
+            assert_eq!(warns[1], "warn: linetwo");
+        }
+    }
+
+    #[test]
+    fn wave7_ui_state_persistence_and_history_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let proj_raw = tmp.path().join("w7-state-repo");
+        let sd = tmp.path().join("w7-state-dir");
+        fs::create_dir_all(proj_raw.join(".appsec")).unwrap();
+        fs::create_dir_all(sd.join("artifacts")).unwrap();
+        let proj = fs::canonicalize(&proj_raw).unwrap();
+
+        // 1. Initial get returns `exists: false` cleanly.
+        let init_get = call_tool(
+            UI_STATE_GET_TOOL_NAME,
+            &json!({ "project": proj, "state_dir": sd }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(init_get["ok"], true);
+        assert_eq!(init_get["exists"], false);
+        assert_eq!(init_get["savedPresets"], json!([]));
+
+        // 2. Partial set merges cleanly across calls.
+        let s1 = call_tool(
+            UI_STATE_SET_TOOL_NAME,
+            &json!({
+                "project": proj,
+                "state_dir": sd,
+                "savedPresets": [{ "id": "p1", "name": "CritOnly" }]
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(s1["saved"], true);
+        let s2 = call_tool(
+            UI_STATE_SET_TOOL_NAME,
+            &json!({
+                "project": proj,
+                "state_dir": sd,
+                "gatePolicy": { "fail_on": "critical", "fail_on_kev": true }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(s2["savedPresets"][0]["id"], "p1");
+        assert_eq!(s2["gatePolicy"]["fail_on"], "critical");
+
+        let loaded = call_tool(
+            UI_STATE_GET_TOOL_NAME,
+            &json!({ "project": proj, "state_dir": sd }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded["exists"], true);
+        assert_eq!(loaded["savedPresets"][0]["name"], "CritOnly");
+        assert_eq!(loaded["gatePolicy"]["fail_on_kev"], true);
+
+        // 3. >64 KiB payload is rejected cleanly without corrupting stored file.
+        let err_big = call_tool(
+            UI_STATE_SET_TOOL_NAME,
+            &json!({
+                "project": proj,
+                "state_dir": sd,
+                "uiPrefs": { "blob": "x".repeat(MAX_UI_STATE_BYTES + 128) }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(err_big.contains("exceeds"));
+
+        // 4. Symlinked UI state file is refused.
+        #[cfg(unix)]
+        {
+            let state_file = sd.join(UI_STATE_FILENAME);
+            fs::remove_file(&state_file).unwrap();
+            let victim = tmp.path().join("victim.json");
+            fs::write(&victim, "{}").unwrap();
+            std::os::unix::fs::symlink(&victim, &state_file).unwrap();
+            assert!(
+                call_tool(
+                    UI_STATE_GET_TOOL_NAME,
+                    &json!({ "project": proj, "state_dir": sd }),
+                    None
+                )
+                .unwrap_err()
+                .contains("symlink")
+            );
+            fs::remove_file(&state_file).unwrap();
+        }
+
+        // 5. History discovers baselines/vex_docs safely and returns empty `snapshots` when no sqlite db exists.
+        fs::write(proj.join(".appsec/baseline-prev.sarif"), "{}").unwrap();
+        fs::write(sd.join("artifacts/my-app.openvex.json"), "{}").unwrap();
+        fs::write(proj.join(".appsec/.env"), "BAD=1").unwrap();
+        let hist = call_tool(
+            UI_HISTORY_TOOL_NAME,
+            &json!({ "project": proj, "state_dir": sd, "limit": 10 }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(hist["ok"], true);
+        assert_eq!(hist["snapshots"], json!([]));
+        let baselines = hist["baselines"].as_array().unwrap();
+        assert!(
+            baselines
+                .iter()
+                .any(|v| v.as_str().unwrap().ends_with("baseline-prev.sarif"))
+        );
+        assert!(
+            !baselines
+                .iter()
+                .any(|v| v.as_str().unwrap().ends_with(".env"))
+        );
+        let vex_docs = hist["vex_docs"].as_array().unwrap();
+        assert!(
+            vex_docs
+                .iter()
+                .any(|v| v.as_str().unwrap().ends_with("my-app.openvex.json"))
+        );
+
+        // 6. If `sqlite3` CLI is available, verify `posture_snapshots` discovery from `sessions.sqlite3`.
+        let db = sd.join("sessions.sqlite3");
+        if Command::new("sqlite3")
+            .arg(&db)
+            .arg("CREATE TABLE posture_snapshots(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, captured_at TEXT NOT NULL, open_findings INTEGER NOT NULL DEFAULT 0, critical_open INTEGER NOT NULL DEFAULT 0, high_open INTEGER NOT NULL DEFAULT 0, medium_open INTEGER NOT NULL DEFAULT 0, low_open INTEGER NOT NULL DEFAULT 0, kev_open_count INTEGER NOT NULL DEFAULT 0, sla_breached_count INTEGER NOT NULL DEFAULT 0, asvs_readiness_pct REAL NOT NULL DEFAULT 0.0, posture_score REAL NOT NULL DEFAULT 0.0); INSERT INTO posture_snapshots VALUES('s1','p1','2026-12-01T10:00:00Z',5,1,2,2,0,1,0,75.0,82.5);")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let hist2 = call_tool(
+                UI_HISTORY_TOOL_NAME,
+                &json!({ "project": proj, "state_dir": sd }),
+                None,
+            )
+            .unwrap();
+            let snaps = hist2["snapshots"].as_array().unwrap();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!(snaps[0]["id"], "s1");
+            assert_eq!(snaps[0]["open_findings"], 5);
+            assert_eq!(snaps[0]["critical"], 1);
+            assert_eq!(snaps[0]["high"], 2);
+            assert_eq!(snaps[0]["asvs_pct"], 75.0);
+            assert_eq!(snaps[0]["posture_score"], 82.5);
+        }
     }
 }

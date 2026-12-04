@@ -65,6 +65,14 @@ jobs:
       - name: Run Cargo tests
         run: cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked
 
+      - name: Run headless Chromium JS unit tests (ubuntu-latest)
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 plugins/appsec-cockpit/tests/cockpit_js_tests.py --require-browser
+
+      - name: Run headless Chromium JS unit tests (best-effort on other OSes)
+        if: matrix.os != 'ubuntu-latest'
+        run: python3 plugins/appsec-cockpit/tests/cockpit_js_tests.py
+
       - name: Smoke-test launcher fail-closed PreToolUse & Antigravity packaging
         shell: bash
         run: |

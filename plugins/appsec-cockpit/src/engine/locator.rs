@@ -10,7 +10,10 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -222,9 +225,42 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+pub type ChildProgressCallback<'a> = &'a (dyn Fn(u64, Option<&str>) + Send + Sync);
+
+fn sanitize_stage_hint_line(raw: &str) -> Option<String> {
+    let mut last_line: Option<String> = None;
+    for line in raw.lines() {
+        let mut clean = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if !c.is_control() {
+                clean.push(c);
+            }
+        }
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            let truncated: String = trimmed.chars().take(160).collect();
+            last_line = Some(truncated);
+        }
+    }
+    last_line
+}
+
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_keep: Option<usize>,
+    live_hint: Option<Arc<Mutex<Option<String>>>>,
 ) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -237,14 +273,25 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
-                Ok(n) => match max_keep {
-                    Some(limit) if out.len() < limit => {
-                        let take = n.min(limit - out.len());
-                        out.extend_from_slice(&buf[..take]);
+                Ok(n) => {
+                    if let Some(ref hint_slot) = live_hint {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        if let Some(clean) = sanitize_stage_hint_line(&text) {
+                            let mut guard = hint_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *guard = Some(clean);
+                        }
                     }
-                    Some(_) => {}
-                    None => out.extend_from_slice(&buf[..n]),
-                },
+                    match max_keep {
+                        Some(limit) if out.len() < limit => {
+                            let take = n.min(limit - out.len());
+                            out.extend_from_slice(&buf[..take]);
+                        }
+                        Some(_) => {}
+                        None => out.extend_from_slice(&buf[..n]),
+                    }
+                }
             }
         }
         out
@@ -276,19 +323,25 @@ fn spawn_retrying_busy(
     unreachable!()
 }
 
-fn run_child_with_control(
+fn run_child_with_control_and_progress(
     cmd: &mut Command,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
     max_keep: Option<usize>,
     label: &str,
+    on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<CommandOutput, String> {
     let mut child = spawn_retrying_busy(cmd, cancelled, label)?;
 
-    let out_handle = spawn_pipe_reader(child.stdout.take(), max_keep);
-    let err_handle = spawn_pipe_reader(child.stderr.take(), max_keep);
+    let live_err_hint = on_progress.map(|_| Arc::new(Mutex::new(None)));
+    let out_handle = spawn_pipe_reader(child.stdout.take(), max_keep, None);
+    let err_handle = spawn_pipe_reader(child.stderr.take(), max_keep, live_err_hint.clone());
 
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut last_emit = start;
+    let mut emitted_any = false;
+    let mut last_hint: Option<String> = None;
     let status = loop {
         if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let _ = child.kill();
@@ -306,6 +359,29 @@ fn run_child_with_control(
                     let _ = out_handle.join();
                     let _ = err_handle.join();
                     return Err(format!("{label} timed out after {}s.", timeout.as_secs()));
+                }
+                if let Some(cb) = on_progress {
+                    let elapsed = start.elapsed();
+                    let cur_hint = live_err_hint.as_ref().and_then(|slot| {
+                        slot.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                    });
+                    let hint_changed = cur_hint.is_some() && cur_hint != last_hint;
+                    let first_due = !emitted_any && elapsed >= Duration::from_millis(450);
+                    let periodic_due =
+                        emitted_any && last_emit.elapsed() >= Duration::from_millis(1500);
+                    let hint_due = hint_changed
+                        && elapsed >= Duration::from_millis(150)
+                        && last_emit.elapsed() >= Duration::from_millis(250);
+                    if (first_due || periodic_due || hint_due)
+                        && !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        cb(elapsed.as_millis() as u64, cur_hint.as_deref());
+                        emitted_any = true;
+                        last_emit = Instant::now();
+                        last_hint = cur_hint;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -327,6 +403,26 @@ fn run_child_with_control(
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
     })
+}
+
+pub fn run_command_with_control(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    max_keep: Option<usize>,
+    label: &str,
+) -> Result<CommandOutput, String> {
+    run_child_with_control_and_progress(cmd, timeout, cancelled, max_keep, label, None)
+}
+
+fn run_child_with_control(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    max_keep: Option<usize>,
+    label: &str,
+) -> Result<CommandOutput, String> {
+    run_child_with_control_and_progress(cmd, timeout, cancelled, max_keep, label, None)
 }
 
 /// Probe `<bin> --help` with pipe draining and timeout to confirm `appsec` subcommand support.
@@ -1033,6 +1129,28 @@ pub fn default_tool_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Execute `infra-engine appsec <args...>` cleanly without shell expansion, honoring timeout,
+/// cancellation, and optional periodic stage/heartbeat callbacks.
+pub fn run_infra_appsec_with_progress(
+    engine: &ResolvedEngine,
+    subcommand_args: &[String],
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<ChildProgressCallback<'_>>,
+) -> Result<(i32, String, String), String> {
+    let mut cmd = Command::new(&engine.path);
+    cmd.arg("appsec").args(subcommand_args);
+    let out = run_child_with_control_and_progress(
+        &mut cmd,
+        timeout,
+        cancelled,
+        None,
+        &format!("`{}`", engine.path.display()),
+        on_progress,
+    )?;
+    Ok((out.exit_code, out.stdout, out.stderr))
+}
+
 /// Execute `infra-engine appsec <args...>` cleanly without shell expansion, honoring timeout & cancellation.
 pub fn run_infra_appsec_with_control(
     engine: &ResolvedEngine,
@@ -1040,16 +1158,7 @@ pub fn run_infra_appsec_with_control(
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
 ) -> Result<(i32, String, String), String> {
-    let mut cmd = Command::new(&engine.path);
-    cmd.arg("appsec").args(subcommand_args);
-    let out = run_child_with_control(
-        &mut cmd,
-        timeout,
-        cancelled,
-        None,
-        &format!("`{}`", engine.path.display()),
-    )?;
-    Ok((out.exit_code, out.stdout, out.stderr))
+    run_infra_appsec_with_progress(engine, subcommand_args, timeout, cancelled, None)
 }
 
 /// Execute `infra-engine appsec <args...>` cleanly without shell expansion.
@@ -1306,5 +1415,66 @@ mod tests {
 
         let d = default_tool_timeout();
         assert!((1..=3600).contains(&d.as_secs()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_progress_emits_stage_hints_and_respects_cancellation() {
+        let tmp = TempDir::new().unwrap();
+        let slow_bin = tmp.path().join("stage-engine");
+        write_exec(
+            &slow_bin,
+            "#!/bin/sh\necho 'phase=ast_scan' >&2\nsleep 0.65\necho '{\"ok\":true}'\n",
+        );
+        let eng = ResolvedEngine {
+            path: slow_bin,
+            source: EngineSource::EnvOverride,
+        };
+        let events: Mutex<Vec<(u64, Option<String>)>> = Mutex::new(Vec::new());
+        let cb = |ms: u64, hint: Option<&str>| {
+            events.lock().unwrap().push((ms, hint.map(str::to_string)));
+        };
+        let (code, stdout, stderr) = run_infra_appsec_with_progress(
+            &eng,
+            &["scan".to_string()],
+            Duration::from_secs(5),
+            None,
+            Some(&cb),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(stdout.contains("\"ok\":true"));
+        assert!(stderr.contains("phase=ast_scan"));
+        let captured = events.lock().unwrap();
+        assert!(
+            !captured.is_empty(),
+            "expected at least one intermediate progress callback"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|(_, h)| h.as_deref() == Some("phase=ast_scan")),
+            "expected sanitized stderr stage hint in progress callbacks: {captured:?}"
+        );
+
+        let hang_bin = tmp.path().join("hang-engine");
+        write_exec(&hang_bin, "#!/bin/sh\nexec sleep 10\n");
+        let cancel = AtomicBool::new(false);
+        let mut hang_cmd = Command::new(&hang_bin);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let err = run_command_with_control(
+                &mut hang_cmd,
+                Duration::from_secs(10),
+                Some(&cancel),
+                None,
+                "hang-engine",
+            )
+            .unwrap_err();
+            assert!(err.contains("Cancelled"));
+        });
     }
 }
