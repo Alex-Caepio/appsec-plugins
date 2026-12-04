@@ -67,8 +67,8 @@ HARNESS_STUB_DOM = """
       <span id="status-pill" class="pill" role="status" aria-live="polite">Ready</span>
     </div>
     <div class="header-meta">
-      <span id="pinned-ctx-slot" class="hidden"></span>
-      <span id="ai-threads-slot" class="hidden"></span>
+      <div id="pinned-ctx-slot" class="hidden"></div>
+      <div id="ai-threads-slot" class="hidden"></div>
       <div id="meta-line" class="header-meta"></div>
       <div class="header-kbd-actions">
         <button type="button" id="cmd-palette-btn" class="kbd-trigger">Commands</button>
@@ -89,8 +89,15 @@ HARNESS_STUB_DOM = """
     <details id="more-tools-menu" class="menu-dropdown">
       <summary class="menu-trigger" aria-haspopup="menu" aria-expanded="false">Tools</summary>
       <div class="menu-popover" role="menu">
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_gate">Gate</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_domain_audit">Domain Audit</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_redteam">Red-Team</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_crosswalk" data-asvs="asvs_v5">ASVS Crosswalk</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_portfolio">Portfolio</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_status">Status</button>
         <button type="button" role="menuitem" id="tool-ensure-engine-btn" class="busy-lock" data-tool="appsec_ensure_engine">Ensure Engine</button>
         <button type="button" role="menuitem" id="tool-diff-scan-btn" class="busy-lock">Diff Scan…</button>
+        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_sarif">Export SARIF</button>
         <button type="button" role="menuitem" id="tool-export-report-btn">Export Report…</button>
       </div>
     </details>
@@ -133,7 +140,7 @@ HARNESS_STUB_DOM = """
       <span id="cmd-palette-title">Command Palette</span>
       <button type="button" id="cmd-palette-close-btn" aria-label="Close command palette">×</button>
     </div>
-    <input id="cmd-palette-input" type="text" autocomplete="off" />
+    <input id="cmd-palette-input" type="text" role="combobox" aria-autocomplete="list" aria-controls="cmd-palette-list" aria-expanded="false" autocomplete="off" />
     <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
   </div>
 </div>
@@ -1000,17 +1007,31 @@ JS_TEST_SUITE = r"""
     clearStaleTargets(["overview"]);
     assertTrue(!state.staleTabs.overview && state.staleTabs.findings === "verify_fix", "clearStaleTargets is targeted");
 
+    const progEl = document.getElementById("loading-progress-note");
     window.dispatchEvent(new MessageEvent("message", {
-      data: { jsonrpc: "2.0", method: "notifications/progress", params: { message: "Scanning AST", progress: 2, total: 5 } },
+      data: { jsonrpc: "2.0", method: "notifications/progress", params: { message: "Idle spoof", progress: 1, total: 2, progressToken: "tok-idle" } },
       source: window
     }));
-    const progEl = document.getElementById("loading-progress-note");
-    assertTrue(!progEl.classList.contains("hidden") && progEl.textContent.includes("Scanning AST") && progEl.textContent.includes("40%"), "progress note updated");
+    assertTrue(progEl.classList.contains("hidden") && progEl.textContent === "", "idle notifications/progress ignored");
+
+    beginHostToolRun({ requestId: "req-prog", toolName: "appsec_scan", progressToken: "tok-active" });
+    window.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", method: "notifications/progress", params: { message: "Wrong token", progress: 1, total: 2, progressToken: "tok-other" } },
+      source: window
+    }));
+    assertTrue(progEl.classList.contains("hidden") && progEl.textContent === "", "mismatched progressToken ignored");
+
+    window.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", method: "notifications/progress", params: { message: "Scanning AST", progress: 2, total: 5, progressToken: "tok-active" } },
+      source: window
+    }));
+    assertTrue(!progEl.classList.contains("hidden") && progEl.textContent.includes("Scanning AST") && progEl.textContent.includes("40%"), "progress note updated for matching active token");
     window.dispatchEvent(new MessageEvent("message", {
       data: { jsonrpc: "2.0", method: "notifications/progress", params: null },
       source: window
     }));
     assertTrue(progEl.classList.contains("hidden"), "progress note hidden on clear");
+    endHostToolRun({ requestId: "req-prog" });
 
     window.__resetPostedRpc();
     document.getElementById("fullscreen-btn").click();
@@ -1774,22 +1795,26 @@ JS_TEST_SUITE = r"""
     selectTab("crosswalk", { skipRender: true });
     renderCrosswalk();
 
+    const tableBefore = document.querySelector("#cw-results table.crosswalk-table");
     const tbodyBefore = document.querySelector("#cw-results tbody");
     const rowsBefore = Array.from(document.querySelectorAll("#cw-results tbody tr.cw-ctrl-row"));
     assertEq(rowsBefore.length, 600, "all 600 crosswalk rows rendered");
     const row250 = rowsBefore[250];
-    const t0 = performance.now();
     row250.click();
-    const dt = performance.now() - t0;
-    assertTrue(dt < 250, "in-place toggleRow across 600 controls completes without full rebuild (measured " + dt.toFixed(2) + "ms)");
 
+    const tableAfter = document.querySelector("#cw-results table.crosswalk-table");
     const tbodyAfter = document.querySelector("#cw-results tbody");
     const rowsAfter = document.querySelectorAll("#cw-results tbody tr.cw-ctrl-row");
     assertEq(rowsAfter.length, 600, "row count preserved");
-    assertTrue(tbodyAfter === tbodyBefore, "table tbody DOM node preserved in-place");
+    assertTrue(tableAfter === tableBefore && tbodyAfter === tbodyBefore, "table and tbody DOM nodes preserved in-place");
     assertTrue(rowsBefore.every((r, idx) => rowsAfter[idx] === r), "all 600 row DOM nodes preserved in-place");
     assertEq(row250.getAttribute("aria-expanded"), "true", "row aria-expanded toggled to true");
     assertTrue(!row250.querySelector(".cw-expand-slot").classList.contains("hidden"), ".cw-expand-slot revealed in-place");
+
+    row250.click();
+    assertEq(row250.getAttribute("aria-expanded"), "false", "row aria-expanded toggled back to false");
+    assertTrue(row250.querySelector(".cw-expand-slot").classList.contains("hidden"), ".cw-expand-slot collapsed in-place");
+    assertTrue(rowsBefore.every((r, idx) => document.querySelectorAll("#cw-results tbody tr.cw-ctrl-row")[idx] === r), "all 600 row DOM nodes preserved on collapse");
   });
 
   await test("Audits loadAuditKindPage (domain_audit/redteam), static target_servers, closed verify_fix Gate links, and markdown_report toggle", async () => {
@@ -1975,6 +2000,221 @@ JS_TEST_SUITE = r"""
     assertTrue(document.getElementById("banner").textContent.includes("Partial sandbox note"), "engine warnings surfaced in banner");
   });
 
+  await test("#controls exposes all 9 shell.html data-tool buttons and toggles busy-lock state", () => {
+    resetHarnessState();
+    const btns = Array.from(document.querySelectorAll("#controls button[data-tool]"));
+    const tools = btns.map((b) => b.getAttribute("data-tool"));
+    assertEq(
+      tools,
+      [
+        "appsec_scan",
+        "appsec_gate",
+        "appsec_domain_audit",
+        "appsec_redteam",
+        "appsec_crosswalk",
+        "appsec_portfolio",
+        "appsec_status",
+        "appsec_ensure_engine",
+        "appsec_sarif"
+      ],
+      "#controls exposes all 9 data-tool buttons from shell.html"
+    );
+    assertTrue(Boolean(document.getElementById("tool-diff-scan-btn") && document.getElementById("tool-export-report-btn")), "#controls exposes Diff Scan and Export Report buttons");
+    assertTrue(btns.every((b) => b.classList.contains("busy-lock")), "all #controls tool buttons carry .busy-lock");
+    setBusy(1);
+    assertTrue(btns.every((b) => b.disabled), "setBusy(1) disables all #controls tool buttons");
+    setBusy(-1);
+    assertTrue(btns.every((b) => !b.disabled), "setBusy(-1) re-enables all #controls tool buttons");
+  });
+
+  await test("DOM XSS payloads are escaped across findings.js (including pagerHtml), audits.js, and remediation.js", () => {
+    resetHarnessState();
+    window.__xssTriggered = false;
+    const xssImg = "<img src=x onerror=\"window.__xssTriggered=true\">";
+    const xssSvg = "<svg onload=\"window.__xssTriggered=true\">";
+    const xssCloseTa = "</textarea><scr" + "ipt>window.__xssTriggered=true</scr" + "ipt>";
+
+    const assertNoUnsafeDom = (container, label) => {
+      assertTrue(window.__xssTriggered === false, label + ": no XSS execution");
+      const bad = container.querySelectorAll("img, script, iframe, object, embed, [onerror], [onload]");
+      assertEq(bad.length, 0, label + ": no injected unsafe elements or event attributes");
+    };
+
+    // 1. findings.js: findings table, detail drawer, and tampered pagerHtml counters
+    state.projectPath = "/workspace/xss-repo";
+    state.tabData.scan = {
+      project: "/workspace/xss-repo",
+      total_findings: xssImg,
+      findings_count: 1,
+      truncated: true,
+      ui_page_available: true,
+      findings: []
+    };
+    state.findingsView.pageResult = {
+      cached: true,
+      kind: "findings",
+      offset: 0,
+      limit: 50,
+      total: xssImg,
+      filtered_total: xssSvg,
+      has_more: false,
+      items: [
+        {
+          id: "XSS-1",
+          rule_id: "xss." + xssImg,
+          severity: "high",
+          title: "Title " + xssSvg,
+          message: "Msg " + xssCloseTa,
+          claim: "Claim " + xssImg,
+          file: "src/" + xssImg + ".js",
+          line: 12,
+          source_tool: "tool" + xssSvg,
+          status: "open" + xssImg,
+          evidence: "Ev " + xssSvg,
+          remediation_draft: "Rem " + xssImg,
+          tags: ["CWE-79-" + xssSvg],
+          vex: { state: "under_investigation-" + xssImg }
+        }
+      ]
+    };
+    state.findingsView.selectedId = "XSS-1";
+    state.findingsView.search = xssImg;
+    state.findingsView._vexDraft = {
+      open: true,
+      scope: "drawer",
+      format: "openvex",
+      justification: "vulnerable_code_not_in_execute_path",
+      items: []
+    };
+    selectTab("findings", { skipRender: true });
+    renderFindings();
+
+    const findEl = document.getElementById("tab-findings");
+    assertNoUnsafeDom(findEl, "findings table + drawer + pagerHtml");
+    const pagerTxt = findEl.querySelector(".pager").textContent;
+    assertTrue(pagerTxt.includes("onerror") && pagerTxt.includes("onload"), "pagerHtml renders tampered counters as escaped text");
+    assertTrue(findEl.querySelector("aside.detail-drawer").textContent.includes("Claim <img"), "finding drawer escapes claim HTML");
+
+    // 1b. findings.js secret_receipts table + drawer
+    state.findingsView.kind = "secret_receipts";
+    state.findingsView.pageResult = null;
+    state.findingsView.selectedId = null;
+    state.tabData.scan = {
+      project: "/workspace/xss-repo",
+      findings_count: 0,
+      total_findings: 0,
+      findings: [],
+      secret_audit: {
+        receipts_count: 1,
+        receipts: [
+          {
+            id: "SR-XSS",
+            path: ".env." + xssImg,
+            line: 7,
+            key_name: "KEY_" + xssSvg,
+            detector: "det_" + xssImg,
+            sha256_prefix_8: "abc" + xssCloseTa,
+            redacted_match: "match_" + xssSvg,
+            title: "Secret " + xssImg,
+            git_tracked: true
+          }
+        ]
+      }
+    };
+    renderFindings();
+    const secRow = findEl.querySelector("tbody tr[data-fid]");
+    state.findingsView.selectedId = secRow.getAttribute("data-fid");
+    renderFindings();
+    assertNoUnsafeDom(findEl, "secret_receipts table + drawer");
+    assertTrue(findEl.querySelector("aside.detail-drawer").textContent.includes("KEY_<svg"), "secret drawer escapes key_name");
+
+    // 2. audits.js: verifyFix, domainAudit (table + expanded + markdown_report), redteam (table + expanded + probe panel)
+    state.tabData.verifyFix = {
+      project: "/workspace/xss-repo",
+      closed: false,
+      rule_id: "rule_" + xssImg,
+      file: "src/" + xssSvg + ".rs",
+      finding_id: "VF-" + xssImg,
+      verdict: "open-" + xssSvg,
+      target: "pr:" + xssImg,
+      message: "Verify msg " + xssCloseTa,
+      checks: [{ kind: "taint-" + xssImg, target: "t-" + xssSvg, reason: "Reason " + xssImg, passed: false }]
+    };
+    state.tabData.domainAudit = {
+      project: "/workspace/xss-repo",
+      mode: "all-" + xssImg,
+      markdown_report: "# Heading " + xssImg + "\n\n- Bullet " + xssSvg,
+      summary: { ai_mcp_configs: ["mcp-" + xssImg + ".json"], iac_cicd_files: ["ci-" + xssSvg + ".yml"] },
+      checks: [
+        {
+          id: "DA-XSS",
+          rule_id: "da." + xssImg,
+          domain: "ai_mcp-" + xssSvg,
+          status: "fail",
+          title: "DA Title " + xssSvg,
+          file: "cfg/" + xssImg,
+          evidence: "DA Ev " + xssCloseTa,
+          remediation_draft: "DA Rem " + xssImg,
+          cwe: "CWE-" + xssSvg
+        }
+      ]
+    };
+    state.tabData.redteam = {
+      project: "/workspace/xss-repo",
+      sandbox_mode: "static-" + xssImg,
+      sandbox_note: "Note " + xssSvg,
+      servers: [{ name: "srv-" + xssImg, transport: "stdio-" + xssSvg }],
+      probes: [
+        {
+          probe_id: "RT-" + xssImg,
+          verdict: "vulnerable-" + xssSvg,
+          target_name: "srv-" + xssImg,
+          family: "fam-" + xssSvg,
+          detail: "RT Detail " + xssImg,
+          redacted_payload: "Payload " + xssCloseTa,
+          redacted_response: "Resp " + xssSvg
+        }
+      ]
+    };
+    state.auditFilter.expanded = new Set(["da:0", "rt:0"]);
+    state.auditFilter.probeOpen = true;
+    selectTab("audits", { skipRender: true });
+    renderAudits();
+    const auEl = document.getElementById("tab-audits");
+    assertNoUnsafeDom(auEl, "audits table + expanded + probe panel");
+    const daMdBtn = document.getElementById("au-da-md-toggle-btn");
+    if (daMdBtn) daMdBtn.click();
+    assertNoUnsafeDom(auEl, "audits markdown_report viewer");
+
+    // 3. remediation.js: diff, regression checks, verification_plan, rationale/rollback, DSSE + inspect banner
+    state.tabData.remediation = {
+      finding_id: "REM-" + xssImg,
+      target_file: "src/" + xssSvg + ".ts",
+      patch_id: "P-" + xssImg,
+      rule_id: "R-" + xssSvg,
+      status: "ok-" + xssImg,
+      sandbox_verified: true,
+      out: "/tmp/" + xssImg + ".json",
+      patch_diff: "--- a/src/" + xssImg + ".ts\n+++ b/src/" + xssImg + ".ts\n@@ -1,1 +1,1 @@\n-" + xssImg + "\n+" + xssSvg + "\n",
+      regression_checks: [{ name: "chk-" + xssImg, kind: "unit-" + xssSvg, detail: "det-" + xssCloseTa, passed: true }],
+      verification_plan: ["Step " + xssImg, { step: "ObjStep " + xssSvg }],
+      rationale: "Why " + xssImg,
+      rollback_hint: "Undo " + xssSvg,
+      closure_attestation: {
+        verification: "failed-" + xssImg,
+        payloadType: "type-" + xssSvg,
+        signatures: [{ keyid: "key-" + xssImg, sig: "sig" }]
+      }
+    };
+    selectTab("remediation", { skipRender: true });
+    renderRemediation();
+    const remEl = document.getElementById("tab-remediation");
+    assertNoUnsafeDom(remEl, "remediation tab + diff + DSSE");
+    const verDsseBtn = document.getElementById("rem-verify-dsse-btn");
+    if (verDsseBtn) verDsseBtn.click();
+    assertNoUnsafeDom(remEl, "remediation DSSE check banner");
+  });
+
   } catch (fatalErr) {
     recordFail("Test runner fatal", fatalErr);
   } finally {
@@ -1986,13 +2226,14 @@ JS_TEST_SUITE = r"""
 
 
 class ResultsExtractor(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, target_id: str = "js-test-results") -> None:
         super().__init__()
+        self._target_id = target_id
         self._in_results = False
         self.chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "pre" and dict(attrs).get("id") == "js-test-results":
+        if tag == "pre" and dict(attrs).get("id") == self._target_id:
             self._in_results = True
 
     def handle_endtag(self, tag: str) -> None:
@@ -2051,6 +2292,22 @@ def load_cockpit_assets(cockpit_dir: pathlib.Path) -> tuple[str, str, list[tuple
     if missing_ids:
         raise AssertionError(
             f"HARNESS_STUB_DOM missing shell.html IDs: {missing_ids}"
+        )
+
+    shell_tools = set(re.findall(r"""data-tool=["']([^"']+)["']""", shell_src))
+    stub_tools = set(re.findall(r"""data-tool=["']([^"']+)["']""", HARNESS_STUB_DOM))
+    missing_tools = sorted(shell_tools - stub_tools)
+    if missing_tools:
+        raise AssertionError(
+            f"HARNESS_STUB_DOM missing shell.html data-tool buttons: {missing_tools}"
+        )
+
+    shell_tabs = set(re.findall(r"""data-tab=["']([^"']+)["']""", shell_src))
+    stub_tabs = set(re.findall(r"""data-tab=["']([^"']+)["']""", HARNESS_STUB_DOM))
+    missing_tabs = sorted(shell_tabs - stub_tabs)
+    if missing_tabs:
+        raise AssertionError(
+            f"HARNESS_STUB_DOM missing shell.html data-tab buttons: {missing_tabs}"
         )
 
     css_src = (cockpit_dir / "styles.css").read_text(encoding="utf-8")
@@ -2189,39 +2446,244 @@ def run_chromium_harness(browser: str, html_doc: str) -> dict:
         return json.loads(raw_json)
 
 
-def run_assembled_shell_smoke(browser: str, shell_src: str, css_src: str, js_modules: list[tuple[str, str]]) -> None:
+def run_assembled_iframe_host_harness(
+    browser: str,
+    shell_src: str,
+    css_src: str,
+    js_modules: list[tuple[str, str]],
+) -> dict:
+    """Mount the unmodified assembled cockpit inside an `<iframe srcdoc>` host harness.
+
+    Exercises real cross-frame `window.parent.postMessage`, rogue `MessageEvent` source
+    rejection (`ev.source !== window.parent`), `ui/initialize` handshake, and full
+    `ui/notifications/tool-input*` / `notifications/progress` / `tool-cancelled` /
+    `tool-result` / `ping` / `#controls` RPC flows.
+    """
     joined_js = "\n\n".join(src for _, src in js_modules)
-    probe = (
-        "<script>\n"
-        "window.__shellFatal = null;\n"
-        "window.addEventListener('error', function(e) { window.__shellFatal = (e && e.message) || 'err'; });\n"
-        "</script>\n"
-        "</head>"
-    )
-    assert "</head>" in shell_src and "</body>" in shell_src
-    smoke_template = (
+    assembled_cockpit = (
         shell_src
-        .replace("</head>", probe, 1)
-        .replace(
-            "</body>",
-            "<pre id=\"shell-smoke\"></pre>\n"
-            "<script>document.getElementById('shell-smoke').textContent = JSON.stringify({fatal: window.__shellFatal, tabs: document.querySelectorAll('#tabs .tab').length, lists: document.querySelectorAll('datalist').length});</script>\n"
-            "</body>",
-            1,
-        )
-    )
-    smoke_doc = (
-        smoke_template
         .replace("/* __COCKPIT_CSS__ */", css_src)
         .replace("/* __COCKPIT_JS__ */", joined_js)
         .replace("__APPSEC_VERSION__", "0.1.1-test")
     )
-    with tempfile.TemporaryDirectory(prefix="cockpit-shell-smoke-") as tmpdir:
+    cockpit_json = json.dumps(assembled_cockpit).replace("</", "<\\/")
+    rogue_srcdoc = (
+        "<!DOCTYPE html><html><body><script>"
+        "window.addEventListener('message', function(ev) {"
+        "  var target = window.parent.document.getElementById('cockpit-frame');"
+        "  if (target && target.contentWindow) {"
+        "    target.contentWindow.postMessage(ev.data, '*');"
+        "  }"
+        "});"
+        "</script></body></html>"
+    )
+    rogue_json = json.dumps(rogue_srcdoc).replace("</", "<\\/")
+
+    host_html = (
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head><meta charset=\"utf-8\" /><title>AppSec Cockpit Host Iframe Harness</title></head>\n"
+        "<body>\n"
+        "<iframe id=\"cockpit-frame\" style=\"width:1200px;height:800px;\"></iframe>\n"
+        "<iframe id=\"rogue-frame\"></iframe>\n"
+        "<pre id=\"iframe-host-results\"></pre>\n"
+        "<script>\n"
+        "(function() {\n"
+        "  const results = { ok: false, passed: 0, failed: 0, cases: [], errors: [] };\n"
+        "  const outEl = document.getElementById('iframe-host-results');\n"
+        "  const recordPass = (name) => { results.passed += 1; results.cases.push({ name, ok: true }); };\n"
+        "  const recordFail = (name, err) => {\n"
+        "    const msg = err && err.message ? err.message : String(err);\n"
+        "    results.failed += 1;\n"
+        "    results.cases.push({ name, ok: false, error: msg });\n"
+        "    results.errors.push(name + ': ' + msg);\n"
+        "  };\n"
+        "  const assertTrue = (cond, label) => { if (!cond) throw new Error(label || 'assertion failed'); };\n"
+        "  const assertEq = (a, b, label) => {\n"
+        "    if (JSON.stringify(a) !== JSON.stringify(b)) {\n"
+        "      throw new Error((label ? label + ': ' : '') + 'expected ' + JSON.stringify(b) + ', got ' + JSON.stringify(a));\n"
+        "    }\n"
+        "  };\n"
+        "  const waitFor = (pred, label, tries) => new Promise((resolve, reject) => {\n"
+        "    let left = tries || 40;\n"
+        "    const tick = () => {\n"
+        "      try {\n"
+        "        const val = pred();\n"
+        "        if (val) return resolve(val);\n"
+        "      } catch (e) { return reject(e); }\n"
+        "      if (--left <= 0) return reject(new Error('timeout waiting for ' + label));\n"
+        "      setTimeout(tick, 10);\n"
+        "    };\n"
+        "    tick();\n"
+        "  });\n"
+        "  const cockpit = document.getElementById('cockpit-frame');\n"
+        "  const rogue = document.getElementById('rogue-frame');\n"
+        "  const hostMessages = [];\n"
+        "  const otherMessages = [];\n"
+        "  const autoRespondMethods = new Set(['tools/call']);\n"
+        "  let cockpitLoaded = false;\n"
+        "  let rogueLoaded = false;\n"
+        "  cockpit.addEventListener('load', () => { cockpitLoaded = true; });\n"
+        "  rogue.addEventListener('load', () => { rogueLoaded = true; });\n"
+        "  window.addEventListener('message', (ev) => {\n"
+        "    if (ev.source === cockpit.contentWindow) {\n"
+        "      hostMessages.push(ev.data);\n"
+        "      const m = ev.data;\n"
+        "      if (m && m.jsonrpc === '2.0' && m.id !== undefined && m.method === 'ui/initialize') {\n"
+        "        cockpit.contentWindow.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          id: m.id,\n"
+        "          result: {\n"
+        "            hostCapabilities: { serverTools: true, message: true, updateModelContext: true },\n"
+        "            hostContext: { theme: 'dark', displayMode: 'inline', availableDisplayModes: ['inline', 'fullscreen'] }\n"
+        "          }\n"
+        "        }, '*');\n"
+        "      } else if (m && m.jsonrpc === '2.0' && m.id !== undefined && autoRespondMethods.has(m.method)) {\n"
+        "        const tname = m.params && m.params.name;\n"
+        "        let sc = { ok: true };\n"
+        "        if (tname === 'appsec_ui_state_get') sc = { ok: true, exists: false };\n"
+        "        else if (tname === 'appsec_ui_history') sc = { ok: true, baselines: [], vex_docs: [], git_refs: [], snapshots: [] };\n"
+        "        cockpit.contentWindow.postMessage({ jsonrpc: '2.0', id: m.id, result: { structuredContent: sc } }, '*');\n"
+        "      }\n"
+        "    } else {\n"
+        "      otherMessages.push(ev.data);\n"
+        "    }\n"
+        "  });\n"
+        f"  cockpit.srcdoc = {cockpit_json};\n"
+        f"  rogue.srcdoc = {rogue_json};\n"
+        "  (async function runIframeSuites() {\n"
+        "    try {\n"
+        "      const runCase = async (name, fn) => {\n"
+        "        try { await fn(); recordPass(name); } catch (e) { recordFail(name, e); }\n"
+        "      };\n"
+        "      await waitFor(() => cockpitLoaded && rogueLoaded && cockpit.contentDocument && cockpit.contentDocument.getElementById('tabs'), 'iframe load');\n"
+        "      const cDoc = cockpit.contentDocument;\n"
+        "      const cWin = cockpit.contentWindow;\n"
+        "      await runCase('iframe: assembled cockpit boots inside <iframe srcdoc> with real frame boundary', async () => {\n"
+        "        assertTrue(cWin !== cWin.parent && cWin.parent === window, 'cross-frame window.parent boundary established');\n"
+        "        assertEq(cDoc.querySelectorAll('#tabs .tab').length, 6, '6 tabs mounted');\n"
+        "        assertEq(cDoc.querySelectorAll('datalist').length, 3, '3 datalists mounted');\n"
+        "        assertEq(cDoc.querySelectorAll('#controls button[data-tool]').length, 9, 'all 9 data-tool buttons present in #controls');\n"
+        "      });\n"
+        "      await runCase('iframe: real ui/initialize -> ui/notifications/initialized & hostContext sync', async () => {\n"
+        "        const initReq = await waitFor(() => hostMessages.find((m) => m && m.method === 'ui/initialize'), 'ui/initialize');\n"
+        "        assertEq(initReq.params.appInfo.name, 'appsec-cockpit', 'appInfo.name');\n"
+        "        assertEq(initReq.params.protocolVersion, '2026-01-26', 'protocolVersion');\n"
+        "        await waitFor(() => hostMessages.find((m) => m && m.method === 'ui/notifications/initialized'), 'ui/notifications/initialized');\n"
+        "        assertEq(cDoc.documentElement.getAttribute('data-theme'), 'dark', 'hostContext theme applied');\n"
+        "        assertTrue(!cDoc.getElementById('controls').classList.contains('hidden'), '#controls revealed after serverTools capability');\n"
+        "      });\n"
+        "      await runCase('iframe: rejects rogue MessageEvent sources (ev.source !== window.parent)', async () => {\n"
+        "        const countBefore = hostMessages.length;\n"
+        "        rogue.contentWindow.postMessage({ jsonrpc: '2.0', id: 'rogue-ping-1', method: 'ping' }, '*');\n"
+        "        rogue.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'light', displayMode: 'fullscreen' } }, '*');\n"
+        "        rogue.contentWindow.postMessage({ jsonrpc: '2.0', method: 'notifications/progress', params: { message: 'ROGUE_PROG', progress: 50, total: 100 } }, '*');\n"
+        "        rogue.contentWindow.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'ui/notifications/tool-result',\n"
+        "          params: {\n"
+        "            toolName: 'appsec_scan',\n"
+        "            structuredContent: { project: '/rogue/repo', findings_count: 1, findings: [{ id: 'ROGUE-1', rule_id: 'rogue.rule', severity: 'critical', file: 'evil.js' }] }\n"
+        "          }\n"
+        "        }, '*');\n"
+        "        await new Promise((r) => setTimeout(r, 40));\n"
+        "        const roguePingReply = hostMessages.slice(countBefore).find((m) => m && m.id === 'rogue-ping-1');\n"
+        "        assertTrue(!roguePingReply, 'rogue ping from non-parent frame must be ignored');\n"
+        "        assertEq(cDoc.documentElement.getAttribute('data-theme'), 'dark', 'rogue host-context-changed rejected');\n"
+        "        assertTrue(cDoc.getElementById('loading-progress-note').classList.contains('hidden'), 'rogue progress ignored');\n"
+        "        assertTrue(cDoc.getElementById('tab-count-findings').classList.contains('hidden'), 'rogue tool-result did not populate findings');\n"
+        "        assertTrue(!cDoc.body.textContent.includes('ROGUE_PROG') && !cDoc.body.textContent.includes('rogue.rule'), 'no rogue payload rendered');\n"
+        "      });\n"
+        "      await runCase('iframe: real parent ping and tool-input-partial -> tool-input -> progress -> tool-cancelled flow', async () => {\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', id: 'host-ping-1', method: 'ping' }, '*');\n"
+        "        const pingReply = await waitFor(() => hostMessages.find((m) => m && m.id === 'host-ping-1'), 'host ping reply');\n"
+        "        assertEq(pingReply.result, {}, 'parent ping answered');\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'ui/notifications/tool-input-partial',\n"
+        "          params: { requestId: 'hr-1', toolName: 'appsec_scan', arguments: { project: '/workspace/partial-stream' } }\n"
+        "        }, '*');\n"
+        "        await waitFor(() => cDoc.getElementById('status-pill').textContent === 'Preparing...', 'Preparing status');\n"
+        "        assertTrue(!cDoc.getElementById('loading-bar').classList.contains('hidden'), 'loading bar visible on tool-input-partial');\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'ui/notifications/tool-input',\n"
+        "          params: { requestId: 'hr-1', toolName: 'appsec_scan', _meta: { progressToken: 'pt-host-1' }, arguments: { project: '/workspace/iframe-repo' } }\n"
+        "        }, '*');\n"
+        "        await waitFor(() => cDoc.getElementById('status-pill').textContent === 'Running...', 'Running status');\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'notifications/progress',\n"
+        "          params: { progressToken: 'pt-wrong', message: 'WRONG_TOK', progress: 1, total: 4 }\n"
+        "        }, '*');\n"
+        "        await new Promise((r) => setTimeout(r, 20));\n"
+        "        assertTrue(cDoc.getElementById('loading-progress-note').classList.contains('hidden'), 'mismatched host progressToken ignored');\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'notifications/progress',\n"
+        "          params: { progressToken: 'pt-host-1', message: 'Analyzing AST', progress: 3, total: 4 }\n"
+        "        }, '*');\n"
+        "        const progNote = cDoc.getElementById('loading-progress-note');\n"
+        "        await waitFor(() => !progNote.classList.contains('hidden') && progNote.textContent.includes('75%'), 'matching progress note');\n"
+        "        assertTrue(progNote.textContent.includes('Analyzing AST'), 'progress message rendered');\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'ui/notifications/tool-cancelled',\n"
+        "          params: { requestId: 'hr-1', toolName: 'appsec_scan', reason: 'Host cancelled scan' }\n"
+        "        }, '*');\n"
+        "        await waitFor(() => cDoc.getElementById('status-pill').textContent === 'Cancelled', 'Cancelled status');\n"
+        "        assertTrue(cDoc.getElementById('loading-bar').classList.contains('hidden'), 'loading bar hidden after tool-cancelled');\n"
+        "        assertTrue(progNote.classList.contains('hidden'), 'progress note hidden after tool-cancelled');\n"
+        "        assertTrue(cDoc.getElementById('banner').textContent.includes('Host cancelled scan'), 'cancel reason shown in banner');\n"
+        "      });\n"
+        "      await runCase('iframe: real tool-input -> tool-result renders findings & #controls emits cross-frame tools/call', async () => {\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'ui/notifications/tool-input',\n"
+        "          params: { requestId: 'hr-2', toolName: 'appsec_scan', arguments: { project: '/workspace/iframe-repo' } }\n"
+        "        }, '*');\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'ui/notifications/tool-result',\n"
+        "          params: {\n"
+        "            requestId: 'hr-2',\n"
+        "            toolName: 'appsec_scan',\n"
+        "            structuredContent: {\n"
+        "              project: '/workspace/iframe-repo',\n"
+        "              findings_count: 1,\n"
+        "              total_findings: 1,\n"
+        "              findings: [{ id: 'IFR-1', rule_id: 'iframe.sqli', severity: 'critical', file: 'src/app.py', message: 'Real cross-frame finding' }]\n"
+        "            }\n"
+        "          }\n"
+        "        }, '*');\n"
+        "        await waitFor(() => cDoc.getElementById('tab-count-findings').textContent === '1', 'findings badge updated to 1');\n"
+        "        cDoc.getElementById('tab-btn-findings').click();\n"
+        "        await waitFor(() => cDoc.getElementById('tab-findings').textContent.includes('iframe.sqli'), 'findings rendered from host tool-result');\n"
+        "        assertTrue(cDoc.getElementById('tab-findings').textContent.includes('Real cross-frame finding'), 'finding message rendered');\n"
+        "        const beforeTools = hostMessages.length;\n"
+        "        cDoc.querySelector(\"#controls button[data-tool='appsec_gate']\").click();\n"
+        "        const gateCall = await waitFor(() => hostMessages.slice(beforeTools).find((m) => m && m.method === 'tools/call' && m.params && m.params.name === 'appsec_gate'), 'appsec_gate tools/call');\n"
+        "        assertEq(gateCall.params.arguments.project, '/workspace/iframe-repo', '#controls button sent project over window.parent.postMessage');\n"
+        "      });\n"
+        "    } catch (fatalErr) {\n"
+        "      recordFail('Iframe host harness fatal', fatalErr);\n"
+        "    } finally {\n"
+        "      results.ok = results.failed === 0 && results.passed > 0;\n"
+        "      outEl.textContent = JSON.stringify(results);\n"
+        "    }\n"
+        "  })();\n"
+        "})();\n"
+        "</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="cockpit-iframe-host-") as tmpdir:
         tmp_path = pathlib.Path(tmpdir)
-        html_path = tmp_path / "shell-smoke.html"
+        html_path = tmp_path / "host-harness.html"
         profile_dir = tmp_path / "chrome-profile"
         profile_dir.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(smoke_doc, encoding="utf-8")
+        html_path.write_text(host_html, encoding="utf-8")
         base_flags = [
             "--disable-gpu",
             "--no-sandbox",
@@ -2229,7 +2691,7 @@ def run_assembled_shell_smoke(browser: str, shell_src: str, css_src: str, js_mod
             "--no-default-browser-check",
             "--disable-extensions",
             f"--user-data-dir={profile_dir}",
-            "--virtual-time-budget=250",
+            "--virtual-time-budget=2000",
             "--dump-dom",
             html_path.as_uri(),
         ]
@@ -2240,7 +2702,7 @@ def run_assembled_shell_smoke(browser: str, shell_src: str, css_src: str, js_mod
             timeout=30,
             check=False,
         )
-        if proc.returncode != 0 and "shell-smoke" not in proc.stdout:
+        if proc.returncode != 0 and "iframe-host-results" not in proc.stdout:
             proc = subprocess.run(
                 [browser, "--headless", *base_flags],
                 capture_output=True,
@@ -2249,13 +2711,17 @@ def run_assembled_shell_smoke(browser: str, shell_src: str, css_src: str, js_mod
                 check=False,
             )
         if proc.returncode != 0:
-            raise RuntimeError(f"shell.html smoke exited {proc.returncode}: {proc.stderr.strip()}")
-        m = re.search(r'<pre id="shell-smoke">(.*?)</pre>', proc.stdout, re.DOTALL)
-        if not m:
-            raise AssertionError("Assembled shell.html smoke did not render #shell-smoke")
-        info = json.loads(m.group(1))
-        if info.get("fatal") is not None or info.get("tabs") != 6 or info.get("lists") != 3:
-            raise AssertionError(f"Assembled shell.html boot smoke failed: {info}")
+            raise RuntimeError(
+                f"Iframe host harness exited {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        parser = ResultsExtractor("iframe-host-results")
+        parser.feed(proc.stdout)
+        raw_json = "".join(parser.chunks).strip()
+        if not raw_json:
+            raise RuntimeError(
+                f"Iframe host harness did not populate #iframe-host-results. stderr={proc.stderr.strip()}"
+            )
+        return json.loads(raw_json)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2287,28 +2753,34 @@ def main(argv: list[str] | None = None) -> int:
     cockpit_dir = plugin_root / "src" / "mcp" / "cockpit"
     shell_src, css_src, js_modules = load_cockpit_assets(cockpit_dir)
 
-    run_assembled_shell_smoke(browser, shell_src, css_src, js_modules)
+    iframe_report = run_assembled_iframe_host_harness(browser, shell_src, css_src, js_modules)
 
     html_doc = build_harness_html(css_src, js_modules)
-    report = run_chromium_harness(browser, html_doc)
+    unit_report = run_chromium_harness(browser, html_doc)
 
-    if args.verbose or not report.get("ok"):
-        for case in report.get("cases", []):
+    all_cases = list(iframe_report.get("cases", [])) + list(unit_report.get("cases", []))
+    all_errors = list(iframe_report.get("errors", [])) + list(unit_report.get("errors", []))
+    total_passed = int(iframe_report.get("passed", 0)) + int(unit_report.get("passed", 0))
+    total_failed = int(iframe_report.get("failed", 0)) + int(unit_report.get("failed", 0))
+    ok = bool(iframe_report.get("ok")) and bool(unit_report.get("ok")) and total_failed == 0
+
+    if args.verbose or not ok:
+        for case in all_cases:
             status = "PASS" if case.get("ok") else "FAIL"
             detail = f" - {case['error']}" if case.get("error") else ""
             print(f"[{status}] {case.get('name')}{detail}")
 
-    if not report.get("ok") or report.get("failed", 1) != 0:
-        for err in report.get("errors", []):
+    if not ok:
+        for err in all_errors:
             print(f"ERROR: {err}", file=sys.stderr)
         print(
-            f"cockpit_js_tests: FAILED ({report.get('passed', 0)} passed, {report.get('failed', 0)} failed)",
+            f"cockpit_js_tests: FAILED ({total_passed} passed, {total_failed} failed)",
             file=sys.stderr,
         )
         return 1
 
     print(
-        f"cockpit_js_tests: OK ({report['passed']} suites passed across {len(js_modules)} modules via {os.path.basename(browser)})"
+        f"cockpit_js_tests: OK ({total_passed} suites passed across {len(js_modules)} modules + iframe host harness via {os.path.basename(browser)})"
     )
     return 0
 
