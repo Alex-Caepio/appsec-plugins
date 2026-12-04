@@ -81,8 +81,12 @@ jobs:
 
           CLAUDE_DENY="$(APPSEC_COCKPIT_BIN=/nonexistent-appsec ./plugins/appsec-cockpit/scripts/run-appsec-cockpit hook claude pre-bash <<< '{"tool_name":"Bash","tool_input":{"command":"cat .env"}}')"
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"]=="deny", d' "${CLAUDE_DENY}"
+          CODEX_DENY="$(APPSEC_COCKPIT_BIN=/nonexistent-appsec ./plugins/appsec-cockpit/scripts/run-appsec-cockpit hook codex pre-bash <<< '{"tool_name":"exec_command","tool_input":{"cmd":"cat .env"}}')"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"]=="deny", d' "${CODEX_DENY}"
           AGY_DENY="$(APPSEC_COCKPIT_BIN=/nonexistent-appsec ./antigravity/appsec-cockpit/scripts/run-appsec-cockpit hook antigravity pre-bash <<< '{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"cat .env"}}}')"
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["decision"]=="deny", d' "${AGY_DENY}"
+          DIR_DENY="$(APPSEC_COCKPIT_BIN=/tmp ./plugins/appsec-cockpit/scripts/run-appsec-cockpit hook claude pre-bash <<< '{"tool_name":"Bash","tool_input":{"command":"cat .env"}}')"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"]=="deny", d' "${DIR_DENY}"
 
           TMP_AGY="$(mktemp -d)"
           trap 'rm -rf "${TMP_AGY}"' EXIT
@@ -102,8 +106,28 @@ jobs:
           "${TMP_AGY}/plugins/appsec-cockpit/scripts/run-appsec-cockpit" --version >/dev/null
           ls "${TMP_AGY}/dist/"appsec-cockpit-antigravity-*.zip >/dev/null
 
+  msrv-check:
+    name: MSRV Check (Rust 1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust 1.89 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.89"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: plugins/appsec-cockpit
+
+      - name: Verify MSRV 1.89 compatibility
+        run: cargo check --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked
+
   windows-compile-check:
-    name: Compile & Clippy (windows-latest)
+    name: Compile, Clippy & Test (windows-latest)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -122,3 +146,6 @@ jobs:
 
       - name: Run Clippy on Windows targets
         run: cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run Cargo tests on Windows
+        run: cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked
