@@ -2222,24 +2222,32 @@ def run_assembled_shell_smoke(browser: str, shell_src: str, css_src: str, js_mod
         profile_dir = tmp_path / "chrome-profile"
         profile_dir.mkdir(parents=True, exist_ok=True)
         html_path.write_text(smoke_doc, encoding="utf-8")
+        base_flags = [
+            "--disable-gpu",
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            f"--user-data-dir={profile_dir}",
+            "--virtual-time-budget=250",
+            "--dump-dom",
+            html_path.as_uri(),
+        ]
         proc = subprocess.run(
-            [
-                browser,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                f"--user-data-dir={profile_dir}",
-                "--dump-dom",
-                html_path.as_uri(),
-            ],
+            [browser, "--headless=new", *base_flags],
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
         )
+        if proc.returncode != 0 and "shell-smoke" not in proc.stdout:
+            proc = subprocess.run(
+                [browser, "--headless", *base_flags],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
         if proc.returncode != 0:
             raise RuntimeError(f"shell.html smoke exited {proc.returncode}: {proc.stderr.strip()}")
         m = re.search(r'<pre id="shell-smoke">(.*?)</pre>', proc.stdout, re.DOTALL)
