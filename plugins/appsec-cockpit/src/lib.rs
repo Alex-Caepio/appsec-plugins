@@ -5,7 +5,7 @@ pub mod mcp;
 use serde_json::json;
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
 };
 
@@ -20,7 +20,6 @@ fn usage() -> &'static str {
         "  appsec-cockpit ensure-engine [--check-only] [--json]\n",
         "  appsec-cockpit status [--project PATH] [--state-dir PATH] [--json]\n",
         "  appsec-cockpit appsec <subcommand> [ARGS...]\n",
-        "  appsec-cockpit serve [start|serve|status|stop|update|relaunch] [OPTIONS]\n",
         "  appsec-cockpit --help | --version\n"
     )
 }
@@ -170,12 +169,6 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
         if let Some(sd) = val.get("state_dir").and_then(serde_json::Value::as_str) {
             println!("state_dir: {sd}");
         }
-        if let Some(url) = val
-            .pointer("/cockpit/url")
-            .and_then(serde_json::Value::as_str)
-        {
-            println!("cockpit_url: {url}");
-        }
     }
     Ok(0)
 }
@@ -267,39 +260,6 @@ fn validate_cli_project_and_state_args(args: &[String], help_only: bool) -> Resu
     Ok(())
 }
 
-fn first_positional_subcommand(args: &[String]) -> Option<&str> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--" {
-            return args.get(i + 1).map(String::as_str);
-        }
-        if matches!(
-            arg,
-            "--project"
-                | "--root"
-                | "--state-dir"
-                | "--source"
-                | "--host"
-                | "--port"
-                | "-p"
-                | "--bind"
-                | "--timeout"
-                | "--pid-file"
-                | "--log-file"
-        ) {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return Some(arg);
-    }
-    None
-}
-
 fn passthrough_appsec(args: &[String]) -> Result<i32, String> {
     let help_only = args
         .iter()
@@ -309,39 +269,6 @@ fn passthrough_appsec(args: &[String]) -> Result<i32, String> {
     let status = Command::new(&engine.path)
         .arg("appsec")
         .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| format!("Failed executing `{}`: {e}", engine.path.display()))?;
-    Ok(status.code().unwrap_or(1))
-}
-
-fn passthrough_serve(args: &[String]) -> Result<i32, String> {
-    let help_only = args
-        .iter()
-        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"));
-    validate_cli_project_and_state_args(args, help_only)?;
-    let engine = engine::ensure_engine(true)?;
-    let has_source = args
-        .iter()
-        .any(|a| a == "--source" || a.starts_with("--source="));
-    let control_only = first_positional_subcommand(args)
-        .is_some_and(|c| matches!(c, "status" | "stop" | "update"));
-
-    let mut forwarded = args.to_vec();
-    if !has_source
-        && !help_only
-        && !control_only
-        && let Some(source) = engine::resolve_cockpit_source(&engine.path, None::<&Path>)
-    {
-        forwarded.push("--source".to_string());
-        forwarded.push(source.display().to_string());
-    }
-
-    let status = Command::new(&engine.path)
-        .arg("serve")
-        .args(&forwarded)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -370,7 +297,6 @@ pub fn dispatch(args: &[String]) -> Result<i32, String> {
         "ensure-engine" => cmd_ensure_engine(rest),
         "status" => cmd_status(rest),
         "appsec" => passthrough_appsec(rest),
-        "serve" => passthrough_serve(rest),
         other => Err(format!(
             "Unknown subcommand `{other}`. Run `appsec-cockpit --help`."
         )),
@@ -424,24 +350,6 @@ mod tests {
             .unwrap(),
             vec!["/tmp/a".to_string(), "/tmp/b".to_string()]
         );
-    }
-
-    #[test]
-    fn first_positional_subcommand_skips_short_and_long_value_flags() {
-        let args = s(&[
-            "-p",
-            "8080",
-            "--bind",
-            "127.0.0.1",
-            "--timeout",
-            "30",
-            "--json",
-            "status",
-        ]);
-        assert_eq!(first_positional_subcommand(&args), Some("status"));
-
-        let dd = s(&["--project", "/tmp/x", "--", "stop"]);
-        assert_eq!(first_positional_subcommand(&dd), Some("stop"));
     }
 
     #[test]

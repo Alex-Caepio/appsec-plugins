@@ -1,6 +1,6 @@
 # Baseline Promotion, OpenVEX / CycloneDX VEX & Cross-Scanner Triage
 
-Use this workflow when establishing clean security baselines, authoring justified VEX statements for unreachable vulnerabilities, handling false positives without the standalone Web UI, or triaging large cross-scanner finding sets.
+Use this workflow when establishing clean security baselines, authoring justified VEX statements for unreachable vulnerabilities, performing file-based exception triage, or reviewing large cross-scanner finding sets.
 
 ## 1. Resolving External State & CI Persistence (`reintroduced`)
 
@@ -8,7 +8,7 @@ Use this workflow when establishing clean security baselines, authoring justifie
 2. Store all baseline and VEX working files under `<state_dir>/artifacts/` during review (unless the developer explicitly asks to commit a repo VEX/baseline artifact).
 3. **How `reintroduced` works across `state_dir`s**: `reintroduced` regression detection compares current scan results against persisted history in `state_dir` and/or a passed `baseline` SARIF/JSON file (`new_only: true`). Ephemeral CI runners (e.g., `$RUNNER_TEMP` or fresh `/tmp` state dirs) have no prior `state_dir` history unless you either cache/restore `<state_dir>` across CI runs **or** pass a committed/cached `baseline.sarif` (`baseline` + `new_only: true`).
 
-## 2. Promoting a Clean Baseline Snapshot & Non-Web-UI Triage
+## 2. Promoting a Clean Baseline Snapshot & File-Based Triage
 
 1. Run `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos) and `appsec_domain_audit` (`project: "<repo-root>"`) to confirm current posture.
 2. Triage all `Critical`, `High`, KEV-listed, and `reintroduced` findings first—never sweep unresolved blockers into a baseline silently.
@@ -18,7 +18,7 @@ Use this workflow when establishing clean security baselines, authoring justifie
 4. Subsequent differential PR reviews and policy gates pass:
    - `baseline: "<state_dir>/artifacts/baseline.sarif"` and `new_only: true`
    - Any finding matching the baseline disappears from net-new blockers, while any **newly introduced** or **`reintroduced`** finding fails `appsec_gate`.
-5. **Headless / non-Web-UI per-finding triage** (when `APPSEC_INFRA_SOURCE` is unset):
+5. **Headless / file-based per-finding triage**:
    - **CVEs / SCA findings**: Author an OpenVEX or CycloneDX VEX `not_affected` document (below) and pass `vex` + `ignore_vex_not_affected: true` to `appsec_scan`, `appsec_sarif`, or `appsec_gate`.
    - **SAST / IaC / Secret false positives or reviewed exceptions**: Record each human-verified decision (finding ID, `file:line`, justification, reviewer) in `<state_dir>/artifacts/triage-decisions.md`, promote the clean snapshot to `baseline.sarif` (`--baseline` + `--new-only`), and combine with `min_severity` / `fail_on` rather than mutating SQLite or auto-approving `suppression`/`accepted_risk`.
 
@@ -76,7 +76,7 @@ Pass `vex: "<state_dir>/artifacts/triage.openvex.json"` (or `.cdx-vex.json`) and
 
 **UI & Server VEX Parity**: Both Rust `appsec_ui_findings_page` (`vex_only` / `exclude_vex` via `finding_has_vex_state`) and Cockpit UI `Findings` (`findingHasVexState` / `getFindingVexState`) recognize `vex_state`, nested `vex.state`/`vex.status`, string `vex`, `/properties/vex/*`, and normalized VEX status tokens consistently; the UI also generates reviewable OpenVEX v0.2.0 / CycloneDX 1.5 (`components[]`) JSON drafts for selected rows with live gate-blocker impact preview (`.vex-impact-preview`), drawer stepping (`n`/`p`), and `<datalist>` baseline/VEX path discovery via `appsec_ui_history` without mutating target files.
 
-**Four-Eyes Governance**: Never auto-approve `suppression`, `accepted_risk`, or VEX waivers autonomously; present the draft and evidence for explicit human security-reviewer sign-off (or via Cockpit Web UI `appsec_cockpit_url` when `APPSEC_INFRA_SOURCE` is set).
+**Human-in-the-Loop Governance**: Never auto-approve `suppression`, `accepted_risk`, or VEX waivers autonomously; present the draft and evidence for explicit human security-reviewer sign-off.
 
 ## 4. Bulk Cross-Scanner Deduplication & Prioritization
 

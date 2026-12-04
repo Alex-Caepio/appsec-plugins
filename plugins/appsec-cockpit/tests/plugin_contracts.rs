@@ -13,8 +13,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{BufRead, BufReader, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -71,33 +70,6 @@ fn real_infra_engine_tarball() -> Option<PathBuf> {
     }
     let p = repo_root().join("dist/infra-engine-v0.1.1-linux-x86_64.tar.gz");
     p.is_file().then_some(p)
-}
-
-fn cockpit_source_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("APPSEC_INFRA_SOURCE") {
-        let pb = PathBuf::from(p);
-        if pb.join("harness/web/index.html").is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(p) = std::env::var("ACCELERATOR_HOME") {
-        let pb = PathBuf::from(p);
-        if pb.join("harness/web/index.html").is_file() {
-            return Some(pb);
-        }
-    }
-    // Check sibling desktop checkout if present on developer machine.
-    if let Some(home) = std::env::var_os("HOME") {
-        let candidate = PathBuf::from(home).join("Desktop/AI-Infrastructure");
-        if candidate.join("harness/web/index.html").is_file()
-            && candidate
-                .join("runtime-rust/target/wasm-ui/abi-manifest.json")
-                .is_file()
-        {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn write_executable(path: &Path, content: &str) {
@@ -744,9 +716,9 @@ fn read_rpc_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
 }
 
 #[test]
-fn mcp_tools_list_has_exact_20_tools_and_protocol_handshake() {
+fn mcp_tools_list_has_exact_18_tools_and_protocol_handshake() {
     let list = tools_list();
-    assert_eq!(list.len(), 20);
+    assert_eq!(list.len(), 18);
     let names: Vec<&str> = list.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -763,8 +735,6 @@ fn mcp_tools_list_has_exact_20_tools_and_protocol_handshake() {
             "appsec_portfolio",
             "appsec_sync_threat_intel",
             "appsec_ci_init",
-            "appsec_cockpit_url",
-            "appsec_cockpit_stop",
             "appsec_ensure_engine",
             "appsec_threat_model",
             UI_PAGE_TOOL_NAME,
@@ -860,7 +830,7 @@ fn mcp_tools_list_has_exact_20_tools_and_protocol_handshake() {
     );
     let list_resp = read_rpc_line(&mut reader);
     assert_eq!(list_resp["id"], 3);
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 18);
 
     // Calling `appsec_status` without explicit `project` inherits `negotiated_root`.
     send_rpc_line(
@@ -941,7 +911,7 @@ fn mcp_tools_list_has_exact_20_tools_and_protocol_handshake() {
 }
 
 #[test]
-fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
+fn end_to_end_mcp_with_real_infra_engine() {
     let Some(tarball) = real_infra_engine_tarball() else {
         eprintln!("Skipping live infra-engine E2E: dist tarball missing");
         return;
@@ -1202,108 +1172,8 @@ fn end_to_end_mcp_and_cockpit_server_with_real_infra_engine() {
     assert!(tm["result"]["structuredContent"]["attack_surface_summary"].is_object());
     assert!(tm["result"]["structuredContent"]["stride_counts"].is_object());
 
-    // 8. appsec_cockpit_url -> start=false returns stopped cleanly; if source tree exists, start live server!
-    let url_check = rpc(
-        16,
-        "tools/call",
-        json!({
-            "name": "appsec_cockpit_url",
-            "arguments": { "project": repo, "start": false }
-        }),
-    );
-    assert_eq!(url_check["result"]["isError"], false);
-    assert_eq!(url_check["result"]["structuredContent"]["running"], false);
-    assert!(url_check["result"]["structuredContent"]["port"].is_null());
-
     drop(stdin);
     let _ = mcp.wait().unwrap();
-
-    // If AI-Infrastructure UI assets exist on this machine, verify live cockpit start + HTTP /api/health + clean stop!
-    if let Some(source) = cockpit_source_dir() {
-        let mut mcp2 = Command::new(bin_path())
-            .arg("mcp")
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", &xdg_data)
-            .env("XDG_STATE_HOME", &xdg_state)
-            .env("APPSEC_INFRA_ENGINE", &cached_engine)
-            .env("APPSEC_INFRA_SOURCE", &source)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut s2 = mcp2.stdin.take().unwrap();
-        let mut r2 = BufReader::new(mcp2.stdout.take().unwrap());
-
-        writeln!(
-            s2,
-            "{}",
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2024-11-05" }
-            })
-        )
-        .unwrap();
-        let mut line = String::new();
-        r2.read_line(&mut line).unwrap();
-        line.clear();
-
-        writeln!(
-            s2,
-            "{}",
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "appsec_cockpit_url",
-                    "arguments": { "project": repo, "port": 0, "start": true }
-                }
-            })
-        )
-        .unwrap();
-        s2.flush().unwrap();
-        r2.read_line(&mut line).unwrap();
-        let start_resp: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(
-            start_resp["result"]["isError"], false,
-            "cockpit start err: {start_resp}"
-        );
-        let sc = &start_resp["result"]["structuredContent"];
-        assert_eq!(sc["running"], true);
-        let cockpit_port = sc["port"].as_u64().unwrap() as u16;
-        let state_path = PathBuf::from(sc["state_dir"].as_str().unwrap());
-        assert!(state_path.join("cockpit.pid").is_file());
-        assert!(state_path.join("server.log").is_file());
-
-        // Verify live HTTP GET / returns 200 OK.
-        let addr: SocketAddr = format!("127.0.0.1:{cockpit_port}").parse().unwrap();
-        let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-        write!(
-            conn,
-            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{cockpit_port}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut http_buf = String::new();
-        conn.take(4096).read_to_string(&mut http_buf).unwrap();
-        assert!(
-            http_buf.starts_with("HTTP/1.1 200"),
-            "unexpected HTTP: {http_buf}"
-        );
-
-        // Cleanly stop cockpit server via `appsec-cockpit serve stop` so no daemon leaks after test.
-        let stop_out = Command::new(bin_path())
-            .args(["serve", "stop", "--state-dir", state_path.to_str().unwrap()])
-            .env("APPSEC_INFRA_ENGINE", &cached_engine)
-            .output()
-            .unwrap();
-        assert!(stop_out.status.success(), "serve stop failed: {stop_out:?}");
-
-        drop(s2);
-        let _ = mcp2.wait().unwrap();
-    }
 }
 
 #[test]
@@ -1872,7 +1742,7 @@ fn negative_path_engine_and_mcp_validation_contracts() {
         .contains("flag injection")
     );
 
-    // 4. `appsec_ci_init` custody + offline built-in fallback + `appsec_cockpit_stop` + symlink `out`.
+    // 4. `appsec_ci_init` custody + offline built-in fallback + symlink `out`.
     let ci_bad = call_tool(
         "appsec_ci_init",
         &json!({
@@ -1930,16 +1800,6 @@ fn negative_path_engine_and_mcp_validation_contracts() {
         assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
     }
 
-    let ext_state = tmp.path().join("stop-state");
-    let stop_res = call_tool(
-        "appsec_cockpit_stop",
-        &json!({ "project": third_party, "state_dir": ext_state }),
-        None,
-    )
-    .unwrap();
-    assert_eq!(stop_res["ok"], true);
-    assert_eq!(stop_res["running"], false);
-
     // 5. Antigravity launcher copy stays byte-identical and verifies SHA-256.
     let claude_launcher = repo_root().join("plugins/appsec-cockpit/scripts/run-appsec-cockpit");
     let agy_launcher = repo_root().join("antigravity/appsec-cockpit/scripts/run-appsec-cockpit");
@@ -1978,14 +1838,6 @@ fn negative_path_engine_and_mcp_validation_contracts() {
     );
     assert_eq!(
         get_spec("appsec_ci_init")["annotations"]["destructiveHint"],
-        true
-    );
-    assert_eq!(
-        get_spec("appsec_cockpit_stop")["annotations"]["destructiveHint"],
-        true
-    );
-    assert_eq!(
-        get_spec("appsec_cockpit_stop")["annotations"]["idempotentHint"],
         true
     );
     for ui_tool in [
@@ -2169,14 +2021,6 @@ exit 0
         ui["result"]["contents"][0]["mimeType"],
         "text/html;profile=mcp-app"
     );
-
-    let stop = rpc(
-        6,
-        "tools/call",
-        json!({ "name": "appsec_cockpit_stop", "arguments": { "project": repo } }),
-    );
-    assert_eq!(stop["result"]["isError"], false);
-    assert_eq!(stop["result"]["structuredContent"]["running"], false);
 
     drop(stdin);
     let st = mcp.wait().unwrap();
@@ -2584,7 +2428,7 @@ fn hook_bypass_and_false_positive_regression_contracts() {
 }
 
 #[test]
-fn cockpit_health_probe_and_default_state_dir_contracts() {
+fn default_state_dir_and_legacy_fallback_contracts() {
     assert!(!is_pid_alive(999_999));
     assert!(is_pid_alive(std::process::id()));
 
@@ -2597,75 +2441,38 @@ fn cockpit_health_probe_and_default_state_dir_contracts() {
     let proj_hash = &sha256_hex(canon_repo.to_string_lossy().as_bytes())[..16];
 
     // 1. Default external state lives at `$HOME/.local/state/appsec-cockpit/projects/<hash16>`,
-    // and live PID + `GET /api/health` advertises `Cockpit URL:`.
+    // and standalone `server.json` files are never advertised on `session-start`.
     let default_state_dir = home
         .join(".local/state/appsec-cockpit/projects")
         .join(proj_hash);
     fs::create_dir_all(&default_state_dir).unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let live_port = listener.local_addr().unwrap().port();
-    let health_srv = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let mut req_buf = Vec::new();
-        let mut chunk = [0u8; 512];
-        while req_buf.len() < 4096 {
-            let n = stream.read(&mut chunk).unwrap();
-            if n == 0 {
-                break;
-            }
-            req_buf.extend_from_slice(&chunk[..n]);
-            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let req_str = String::from_utf8_lossy(&req_buf);
-        assert!(
-            req_str.starts_with("GET /api/health HTTP/1.1"),
-            "unexpected health probe request: {req_str}"
-        );
-        let body = json!({"ok": true, "instance": "inst-live-1"}).to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream.write_all(resp.as_bytes()).unwrap();
-    });
-
     let live_pid = std::process::id();
     fs::write(
         default_state_dir.join("server.json"),
-        json!({"port": live_port, "instance": "inst-live-1", "pid": live_pid}).to_string(),
+        json!({"port": 18766, "instance": "inst-legacy", "pid": live_pid}).to_string(),
     )
     .unwrap();
     fs::write(default_state_dir.join("cockpit.pid"), live_pid.to_string()).unwrap();
 
-    let run_claude_session_start = |home_dir: &Path, cwd: &Path| -> std::process::Output {
-        let body = json!({"cwd": cwd}).to_string();
-        let mut child = Command::new(bin_path())
-            .args(["hook", "claude", "session-start"])
-            .env("HOME", home_dir)
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("APPSEC_STATE_DIR")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(body.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
-    };
-
-    let out_live = run_claude_session_start(&home, &repo);
+    let body = json!({"cwd": repo}).to_string();
+    let mut child = Command::new(bin_path())
+        .args(["hook", "claude", "session-start"])
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("APPSEC_STATE_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    let out_live = child.wait_with_output().unwrap();
     assert!(out_live.status.success());
     let live_json: Value = serde_json::from_slice(&out_live.stdout).unwrap();
     let live_ctx = live_json["hookSpecificOutput"]["additionalContext"]
@@ -2676,35 +2483,11 @@ fn cockpit_health_probe_and_default_state_dir_contracts() {
         "expected XDG default state path in context: {live_ctx}"
     );
     assert!(
-        live_ctx.contains(&format!("Cockpit URL: http://127.0.0.1:{live_port}/.")),
-        "expected Cockpit URL in context: {live_ctx}"
-    );
-    health_srv.join().unwrap();
-
-    // 2. Dead PID skips TCP probe completely without connecting.
-    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_port = dead_listener.local_addr().unwrap().port();
-    dead_listener.set_nonblocking(true).unwrap();
-    fs::write(
-        default_state_dir.join("server.json"),
-        json!({"port": dead_port, "instance": "inst-dead", "pid": 999_999}).to_string(),
-    )
-    .unwrap();
-    fs::write(default_state_dir.join("cockpit.pid"), "999999").unwrap();
-
-    let out_dead = run_claude_session_start(&home, &repo);
-    assert!(out_dead.status.success());
-    let dead_stdout = String::from_utf8_lossy(&out_dead.stdout);
-    assert!(
-        !dead_stdout.contains("Cockpit URL:"),
-        "dead PID must not advertise Cockpit URL: {dead_stdout}"
-    );
-    assert!(
-        matches!(dead_listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
-        "dead PID must fast-skip before attempting TCP connect"
+        !live_ctx.contains("Cockpit URL:"),
+        "built-in UI mode must never advertise external Cockpit URL: {live_ctx}"
     );
 
-    // 3. Legacy `~/.local/share/appsec-cockpit/state` fallback vs fresh `~/.local/state/appsec-cockpit/projects`.
+    // 2. Legacy `~/.local/share/appsec-cockpit/state` fallback vs fresh `~/.local/state/appsec-cockpit/projects`.
     let home2 = tmp.path().join("home-legacy");
     let repo2 = tmp.path().join("repo-legacy");
     fs::create_dir_all(&home2).unwrap();

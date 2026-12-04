@@ -8,10 +8,7 @@ use super::budget::{
     filter_findings_payload, filter_named_array_payload, format_unix_secs_utc,
     lookup_rule_and_file_from_cache, severity_rank, value_contains_icase, with_cached_entry_for_ui,
 };
-use super::cockpit::{
-    cockpit_source_available, handle_ci_init, handle_cockpit_stop, handle_cockpit_url,
-    handle_ensure_engine, probe_cockpit_health, reap_finished_children,
-};
+use super::cockpit::{handle_ci_init, handle_ensure_engine};
 use super::schema::{
     UI_HISTORY_TOOL_NAME, UI_PAGE_TOOL_NAME, UI_STATE_GET_TOOL_NAME, UI_STATE_SET_TOOL_NAME,
     canonical_tool_name, reject_flag_injection, tools_list, validate_args,
@@ -605,7 +602,6 @@ fn handle_status_with_env_and_progress(
     on_progress: Option<ChildProgressCallback<'_>>,
 ) -> Result<Value, String> {
     check_cancelled(cancelled)?;
-    reap_finished_children();
     let explicit_project = opt_str(args, "project");
     let explicit_state = opt_str(args, "state_dir");
     let project = match explicit_project {
@@ -629,12 +625,6 @@ fn handle_status_with_env_and_progress(
         Ok(res) => (res, None),
         Err(err) => (None, Some(err)),
     };
-    let cockpit = state_dir.as_deref().and_then(probe_cockpit_health);
-    let source_available = cockpit_source_available(
-        engine_res.as_ref().map(|e| e.path.as_path()),
-        project.as_deref(),
-        env,
-    );
 
     let mut portfolio_cached = false;
     let portfolio = match (&engine_res, &project, &state_dir) {
@@ -672,8 +662,6 @@ fn handle_status_with_env_and_progress(
         "project": project,
         "active_root": active_root,
         "state_dir": state_dir,
-        "cockpit_source_available": source_available,
-        "cockpit": cockpit.unwrap_or_else(|| json!({"running": false, "url": Value::Null, "port": Value::Null})),
         "portfolio": portfolio,
     }));
     if portfolio_cached {
@@ -3461,8 +3449,6 @@ pub fn call_tool_for_transport_with_progress(
             timeout,
             cancelled,
         )),
-        "appsec_cockpit_url" => wrap(handle_cockpit_url(&effective_args, cancelled)),
-        "appsec_cockpit_stop" => wrap(handle_cockpit_stop(&effective_args, active_root)),
         "appsec_ensure_engine" => wrap(handle_ensure_engine(&effective_args, cancelled)),
         "appsec_threat_model" => wrap(handle_threat_model(
             &effective_args,
@@ -3580,34 +3566,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(flag_err.contains("flag injection"));
-    }
-
-    #[test]
-    fn cockpit_stop_is_idempotent_when_stopped_and_respects_standalone_state_dir() {
-        let tmp = TempDir::new().unwrap();
-        let proj = tmp.path().join("repo");
-        let other = tmp.path().join("other-repo");
-        let ext = tmp.path().join("state");
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&other).unwrap();
-        let res = call_tool(
-            "appsec_cockpit_stop",
-            &json!({ "project": proj, "state_dir": ext }),
-            None,
-        )
-        .unwrap();
-        assert_eq!(res["ok"], true);
-        assert_eq!(res["running"], false);
-        assert_eq!(res["status"], "already_stopped");
-
-        // Passing explicit state_dir without project must not attribute active_root as project.
-        let res2 = call_tool(
-            "appsec_cockpit_stop",
-            &json!({ "state_dir": ext }),
-            Some(&other),
-        )
-        .unwrap();
-        assert!(res2["project"].is_null());
     }
 
     #[test]
@@ -4289,7 +4247,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn status_caches_embedded_portfolio_and_reports_cockpit_source_available() {
+    fn status_caches_embedded_portfolio() {
         use crate::engine::env::mock::MockEnv;
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
@@ -4309,7 +4267,7 @@ mod tests {
             .write_all(
                 br#"#!/bin/sh
 if [ "$1" = "--help" ]; then
-  echo "Commands: memory, appsec, serve"
+  echo "Commands: memory, appsec"
   exit 0
 fi
 if [ "$1" = "appsec" ] && [ "$2" = "portfolio" ]; then
@@ -4324,38 +4282,22 @@ exit 0
         fs::set_permissions(temp_eng.path(), fs::Permissions::from_mode(0o755)).unwrap();
         temp_eng.persist(&mock_eng).unwrap();
 
-        let valid_src = tmp.path().join("ai-infra-src");
-        fs::create_dir_all(valid_src.join("harness/web")).unwrap();
-        fs::create_dir_all(valid_src.join("Infrastructure-Creator")).unwrap();
-        fs::create_dir_all(valid_src.join("runtime-rust/target/wasm-ui")).unwrap();
-        fs::write(valid_src.join("harness/web/index.html"), "<html></html>").unwrap();
-        fs::write(
-            valid_src.join("Infrastructure-Creator/AGENTS.md"),
-            "# agents",
-        )
-        .unwrap();
-        fs::write(
-            valid_src.join("runtime-rust/target/wasm-ui/abi-manifest.json"),
-            "{}",
-        )
-        .unwrap();
-
-        let mut env_with_src = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
-        env_with_src.set("HOME", &home);
-        env_with_src.set("XDG_STATE_HOME", &xdg_state);
-        env_with_src.set("APPSEC_INFRA_ENGINE", &mock_eng);
-        env_with_src.set("APPSEC_INFRA_SOURCE", &valid_src);
+        let mut env = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
+        env.set("HOME", &home);
+        env.set("XDG_STATE_HOME", &xdg_state);
+        env.set("APPSEC_INFRA_ENGINE", &mock_eng);
 
         let st = handle_status_with_env(
             &json!({ "project": proj }),
             None,
             Duration::from_secs(10),
             None,
-            &env_with_src,
+            &env,
         )
         .unwrap();
         assert_eq!(st["ok"], true);
-        assert_eq!(st["cockpit_source_available"], true);
+        assert!(st.get("cockpit").is_none());
+        assert!(st.get("cockpit_source_available").is_none());
         assert_eq!(st["portfolio"]["projects_total"], 1);
 
         let sd_str = st["state_dir"].as_str().unwrap();
@@ -4369,21 +4311,6 @@ exit 0
         assert_eq!(port_page["source_tool"], "appsec_portfolio");
         assert_eq!(port_page["total"], 1);
         assert_eq!(port_page["items"][0]["open_findings"], 2);
-
-        let mut env_without_src = MockEnv::new(&proj, &tmp.path().join("bin/appsec-cockpit"));
-        env_without_src.set("HOME", &home);
-        env_without_src.set("XDG_STATE_HOME", &xdg_state);
-        env_without_src.set("APPSEC_INFRA_ENGINE", &mock_eng);
-
-        let st_no_src = handle_status_with_env(
-            &json!({ "project": proj }),
-            None,
-            Duration::from_secs(10),
-            None,
-            &env_without_src,
-        )
-        .unwrap();
-        assert_eq!(st_no_src["cockpit_source_available"], false);
     }
 
     #[test]

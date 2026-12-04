@@ -398,7 +398,6 @@
     if (t === "appsec_sync_threat_intel") return "threatIntel";
     if (t === "appsec_ci_init") return "ciInit";
     if (t === "appsec_threat_model") return "threatModel";
-    if (t === "appsec_cockpit_url" || t === "appsec_cockpit_stop") return "cockpitWeb";
     if (t === "appsec_ensure_engine") return "ensureEngine";
     return t || "default";
   }

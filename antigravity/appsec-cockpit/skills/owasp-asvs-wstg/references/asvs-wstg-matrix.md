@@ -59,7 +59,7 @@ Detailed chapter-by-chapter reference and JSON report schema for `owasp-asvs-wst
 - **Verdict strictness**:
   - Score ASVS controls strictly as `pass`, `fail`, `partial`, `not_applicable`, or `not_tested` (`pass` requires concrete verified `file:line` or `auto_proof_link` evidence; stale `auto_proof_link` entries reset automatically on regression/`reintroduced` findings).
   - Score crosswalk controls strictly as `satisfied`, `partial`, `gap`, or `not_tested`.
-  - Never auto-approve `suppression` or `accepted_risk` entries; flag them for human four-eyes RBAC review in Cockpit Web UI (`appsec_cockpit_url`).
+  - Never auto-approve `suppression` or `accepted_risk` entries; flag them for explicit human four-eyes review.
 
 ## 5. JSON Artifact Schema (`<state_dir>/artifacts/owasp-asvs-wstg-<scope>.json`)
 
