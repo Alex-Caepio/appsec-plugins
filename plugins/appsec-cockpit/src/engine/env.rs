@@ -13,6 +13,25 @@ pub trait Env {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
+
+    /// Return a non-empty `OsString` value, preserving non-UTF-8 OS strings while
+    /// treating empty or whitespace-only UTF-8 strings as unset.
+    fn non_empty_os(&self, key: &str) -> Option<OsString> {
+        let val = self.var_os(key)?;
+        if val.is_empty() {
+            return None;
+        }
+        if let Some(s) = val.to_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(OsString::from(trimmed))
+            }
+        } else {
+            Some(val)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,6 +93,26 @@ pub mod mock {
 
         fn current_exe(&self) -> Result<PathBuf, String> {
             Ok(self.exe.clone())
+        }
+    }
+
+    #[test]
+    fn non_empty_os_filters_whitespace_and_preserves_non_utf8() {
+        let mut env = MockEnv::new(Path::new("/tmp"), Path::new("/tmp/bin"));
+        env.set("EMPTY", "   ");
+        env.set("VALID", " /tmp/a ");
+        assert!(env.non_empty_os("EMPTY").is_none());
+        assert_eq!(
+            env.non_empty_os("VALID").as_deref(),
+            Some(OsStr::new("/tmp/a"))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"/tmp/bad-\xff");
+            env.set("RAW", raw);
+            assert!(env.non_empty("RAW").is_none());
+            assert_eq!(env.non_empty_os("RAW").as_deref(), Some(raw));
         }
     }
 }
