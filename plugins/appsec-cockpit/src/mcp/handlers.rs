@@ -3823,14 +3823,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let proj_a_raw = tmp.path().join("proj-a");
         let proj_b_raw = tmp.path().join("proj-b");
-        let sd_a = tmp.path().join("state-a");
-        let sd_b = tmp.path().join("state-b");
+        let sd_a_raw = tmp.path().join("state-a");
+        let sd_b_raw = tmp.path().join("state-b");
         fs::create_dir_all(&proj_a_raw).unwrap();
         fs::create_dir_all(&proj_b_raw).unwrap();
-        fs::create_dir_all(&sd_a).unwrap();
-        fs::create_dir_all(&sd_b).unwrap();
+        fs::create_dir_all(&sd_a_raw).unwrap();
+        fs::create_dir_all(&sd_b_raw).unwrap();
         let proj_a = fs::canonicalize(&proj_a_raw).unwrap();
         let proj_b = fs::canonicalize(&proj_b_raw).unwrap();
+        let sd_a = fs::canonicalize(&sd_a_raw).unwrap();
+        let sd_b = fs::canonicalize(&sd_b_raw).unwrap();
 
         // Cache rich scan for `proj_a` in `sd_a`.
         cache_tool_payload(
