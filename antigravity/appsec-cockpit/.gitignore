@@ -6,3 +6,5 @@ bin/
 *.swp
 .DS_Store
 .appsec-audit/
+.appsec-state/
+appsec-state/

@@ -59,6 +59,14 @@ Never mark a CVE or finding `not_affected` without verified reachability/mitigat
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "<name>",
+      "version": "<version>",
+      "bom-ref": "pkg:<ecosystem>/<name>@<version>"
+    }
+  ],
   "vulnerabilities": [
     {
       "id": "CVE-YYYY-NNNNN",
