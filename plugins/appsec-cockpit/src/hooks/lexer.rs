@@ -41,6 +41,19 @@ fn skip_continuations(chars: &[char], mut i: usize) -> usize {
     i
 }
 
+#[inline]
+fn scan_shell_var_name_end(chars: &[char], mut end: usize) -> usize {
+    while end < chars.len() {
+        let e_next = skip_continuations(chars, end);
+        if e_next < chars.len() && (chars[e_next].is_ascii_alphanumeric() || chars[e_next] == '_') {
+            end = e_next + 1;
+        } else {
+            return e_next;
+        }
+    }
+    end
+}
+
 #[derive(Clone, Copy)]
 struct ScanBudget {
     remaining: usize,
@@ -2616,20 +2629,16 @@ pub fn tokenize_shell_tokens_checked(
                 .get(next_i)
                 .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
             {
-                let mut end = next_i + 1;
-                while end < chars.len() {
-                    let e_next = skip_continuations(&chars, end);
-                    if chars[e_next].is_ascii_alphanumeric() || chars[e_next] == '_' {
-                        end = e_next + 1;
-                    } else {
-                        end = e_next;
-                        break;
-                    }
-                }
+                let end = scan_shell_var_name_end(&chars, next_i + 1);
                 let next_after = skip_continuations(&chars, end);
-                let followed_by_erased_boundary = chars
-                    .get(next_after)
-                    .is_some_and(|ch| matches!(ch, '\'' | '"' | '\\'));
+                let followed_by_erased_boundary = match chars.get(next_after) {
+                    Some('\'' | '"' | '\\') => true,
+                    Some('$') if !in_double => {
+                        let after_dollar = skip_continuations(&chars, next_after + 1);
+                        matches!(chars.get(after_dollar), Some('\'' | '"'))
+                    }
+                    _ => false,
+                };
                 if followed_by_erased_boundary {
                     cur_chars.push(('$', false));
                     cur_chars.push(('{', false));
@@ -4266,16 +4275,7 @@ fn expand_shell_vars_variants_inner(
                 .get(next_i)
                 .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
             {
-                let mut end = next_i + 1;
-                while end < chars.len() {
-                    let e_next = skip_continuations(&chars, end);
-                    if chars[e_next].is_ascii_alphanumeric() || chars[e_next] == '_' {
-                        end = e_next + 1;
-                    } else {
-                        end = e_next;
-                        break;
-                    }
-                }
+                let end = scan_shell_var_name_end(&chars, next_i + 1);
                 let name: String = chars[next_i..end]
                     .iter()
                     .filter(|c| !is_shell_whitespace(**c) && **c != '\\')
@@ -4598,5 +4598,25 @@ mod tests {
             tokenize_shell_words("echo >&0/../.env"),
             vec!["echo", ">", "0/../.env"]
         );
+
+        // 8. `$VAR` boundary preserved before `$'...'`, `$"..."`, and trailing `\<newline>`.
+        assert_eq!(
+            tokenize_shell_words(r#"cat $F$'\x76' $F$"v" $F$''v $F$""v "$F"$"v" $F\v $F\"#),
+            vec![
+                "cat", "${F}v", "${F}v", "${F}v", "${F}v", "${F}v", "${F}v", "${F}"
+            ]
+        );
+        assert_eq!(tokenize_shell_words("cat $F\\\n"), vec!["cat", "$F"]);
+        let mut f_vars = HashMap::new();
+        f_vars.insert("F".to_string(), ".en".to_string());
+        for tok in tokenize_shell_words(r#"cat $F$'\x76' $F$"v" $F$''v $F$""v "$F"$"v""#)
+            .into_iter()
+            .skip(1)
+        {
+            assert_eq!(
+                expand_shell_vars_variants_checked(&tok, &f_vars).unwrap(),
+                vec![".env"]
+            );
+        }
     }
 }

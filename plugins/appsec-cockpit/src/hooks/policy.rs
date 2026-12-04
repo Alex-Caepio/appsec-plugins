@@ -800,8 +800,11 @@ fn contains_boundary_token(haystack: &str, needle: &str, check_code_ext: bool) -
         let full_ident = format!("{needle}{next_word}");
         let preceded_by_pub = idx >= 4
             && matches!(
-                &haystack[idx.saturating_sub(7)..idx],
-                s if s.ends_with("public-") || s.ends_with("public_") || s.ends_with("pub-") || s.ends_with("pub")
+                &haystack[..idx],
+                s if s.ends_with("public-")
+                    || s.ends_with("public_")
+                    || s.ends_with("pub-")
+                    || s.ends_with("pub")
             );
         if !(check_code_ext && has_non_secret_code_extension(&full_ident)) && !preceded_by_pub {
             return true;
@@ -4623,5 +4626,22 @@ mod tests {
         let dp = extract_paths(&dir_path_payload, Some("list_dir"));
         assert!(dp.contains(&"~/.ssh/.".to_string()));
         assert!(dp.contains(&".env".to_string()));
+
+        // 5. UTF-8 multi-byte prefix before boundary token & `$VAR` + `$'...'` / `$"..."` concatenation.
+        assert!(
+            check_bash_command(r#"python3 -c 'print("ééééid_rsa.rs")'"#, &roots).is_none(),
+            "UTF-8 prefix before non-secret code extension must not panic or false-positive"
+        );
+        assert!(
+            check_bash_command(r#"python3 -c 'print("éééépublic-key.pem")'"#, &roots).is_none(),
+            "UTF-8 prefix before public-key.pem must not panic or false-positive"
+        );
+        assert!(
+            check_bash_command(r#"python3 -c 'print("ééééid_rsa")'"#, &roots).is_some(),
+            "UTF-8 prefix before raw id_rsa must not panic and must block"
+        );
+        assert!(check_bash_command(r"F=.en; cat $F$'\x76'", &roots).is_some());
+        assert!(check_bash_command(r#"F=.en; cat $F$"v""#, &roots).is_some());
+        assert!(check_bash_command("cat $F\\\n", &roots).is_none());
     }
 }
