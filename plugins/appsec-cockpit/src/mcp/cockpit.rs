@@ -2,15 +2,15 @@
 
 use super::handlers::{
     check_cancelled, find_git_repo_ancestor, format_engine_status_error,
-    is_cockpit_internal_out_path_with_env, is_sensitive_system_dir_path, opt_bool, opt_str,
-    opt_string_list, path_has_git_component, path_inside_sensitive_dir,
-    validate_external_out_path_with_env,
+    is_cockpit_internal_out_path_with_env, opt_bool, opt_str, opt_string_list,
+    path_has_git_component, path_inside_sensitive_dir, validate_external_out_path_with_env,
 };
 use super::schema::reject_flag_injection;
-use crate::engine;
+use crate::engine::{self, state::is_sensitive_system_dir_path};
 use crate::hooks::policy::{is_sensitive_secret_dir, is_sensitive_secret_path_with_roots};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
@@ -181,7 +181,7 @@ pub(super) fn builtin_ci_template_with_policy(
     Ok(base.replacen(default_flags, &custom_flags, 1))
 }
 
-fn split_shell_tokens(input: &str) -> Vec<&str> {
+fn split_shell_tokens(input: &str, yaml_double_quoted: bool) -> Vec<&str> {
     let bytes = input.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -198,7 +198,28 @@ fn split_shell_tokens(input: &str) -> Vec<&str> {
             let b = bytes[i];
             match quote {
                 Some(q) => {
-                    if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    if yaml_double_quoted && b == b'\\' {
+                        if bytes.get(i + 1) == Some(&b'\\') {
+                            if q == b'"' && bytes.get(i + 2) == Some(&b'\\') && i + 3 < bytes.len()
+                            {
+                                i += 4;
+                                continue;
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            if q == b'"' {
+                                quote = None;
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        if i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                    } else if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
                         i += 2;
                         continue;
                     }
@@ -210,6 +231,28 @@ fn split_shell_tokens(input: &str) -> Vec<&str> {
                 None => {
                     if b.is_ascii_whitespace() {
                         break;
+                    }
+                    if yaml_double_quoted && b == b'\\' {
+                        if bytes.get(i + 1) == Some(&b'\\') {
+                            if bytes.get(i + 2) == Some(&b'\\') && i + 3 < bytes.len() {
+                                i += 4;
+                                continue;
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            quote = Some(b'"');
+                            i += 2;
+                            continue;
+                        }
+                        if i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                    } else if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
                     }
                     if b == b'\'' || b == b'"' {
                         quote = Some(b);
@@ -223,10 +266,14 @@ fn split_shell_tokens(input: &str) -> Vec<&str> {
     tokens
 }
 
-fn strip_gate_policy_flags_from_line(line: &str, policy: &CiGatePolicy<'_>) -> String {
+fn strip_gate_policy_flags_from_line(
+    line: &str,
+    policy: &CiGatePolicy<'_>,
+    yaml_double_quoted: bool,
+) -> String {
     let trimmed = line.trim_start();
     let leading_ws = &line[..line.len() - trimmed.len()];
-    let tokens = split_shell_tokens(trimmed);
+    let tokens = split_shell_tokens(trimmed, yaml_double_quoted);
 
     let mut val_flags: Vec<&'static str> = vec!["--fail-on"];
     if policy.fail_on_epss.is_some() {
@@ -244,7 +291,9 @@ fn strip_gate_policy_flags_from_line(line: &str, policy: &CiGatePolicy<'_>) -> S
     let mut idx = 0usize;
     while idx < tokens.len() {
         let tok = tokens[idx];
-        if BOOL_FLAGS.contains(&tok) {
+        if BOOL_FLAGS.iter().any(|flag| {
+            tok == *flag || (tok.starts_with(flag) && tok.as_bytes().get(flag.len()) == Some(&b'='))
+        }) {
             idx += 1;
             continue;
         }
@@ -266,7 +315,7 @@ fn strip_gate_policy_flags_from_line(line: &str, policy: &CiGatePolicy<'_>) -> S
     format!("{leading_ws}{}", kept.join(" "))
 }
 
-fn find_gate_cmd_offset(cmd: &str) -> Option<usize> {
+fn find_gate_cmd_offset(cmd: &str, yaml_double_quoted: bool) -> Option<usize> {
     let bytes = cmd.as_bytes();
     let needle = b"infra-engine appsec gate";
     let mut i = 0usize;
@@ -275,7 +324,27 @@ fn find_gate_cmd_offset(cmd: &str) -> Option<usize> {
         let b = bytes[i];
         match quote {
             Some(q) => {
-                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                if yaml_double_quoted && b == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\\') {
+                        if q == b'"' && bytes.get(i + 2) == Some(&b'\\') && i + 3 < bytes.len() {
+                            i += 4;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        if q == b'"' {
+                            quote = None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                } else if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
                     i += 2;
                     continue;
                 }
@@ -285,7 +354,25 @@ fn find_gate_cmd_offset(cmd: &str) -> Option<usize> {
                 i += 1;
             }
             None => {
-                if b == b'\\' && i + 1 < bytes.len() {
+                if yaml_double_quoted && b == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\\') {
+                        if bytes.get(i + 2) == Some(&b'\\') && i + 3 < bytes.len() {
+                            i += 4;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        quote = Some(b'"');
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                } else if b == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                     continue;
                 }
@@ -312,7 +399,7 @@ fn find_gate_cmd_offset(cmd: &str) -> Option<usize> {
     None
 }
 
-fn find_command_segment_end(cmd: &str) -> usize {
+fn find_command_segment_end(cmd: &str, yaml_double_quoted: bool) -> usize {
     let bytes = cmd.as_bytes();
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
@@ -320,7 +407,27 @@ fn find_command_segment_end(cmd: &str) -> usize {
         let b = bytes[i];
         match quote {
             Some(q) => {
-                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                if yaml_double_quoted && b == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\\') {
+                        if q == b'"' && bytes.get(i + 2) == Some(&b'\\') && i + 3 < bytes.len() {
+                            i += 4;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        if q == b'"' {
+                            quote = None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                } else if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
                     i += 2;
                     continue;
                 }
@@ -330,7 +437,26 @@ fn find_command_segment_end(cmd: &str) -> usize {
                 i += 1;
             }
             None => {
-                if b == b'\\' {
+                if yaml_double_quoted && b == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\\') {
+                        if bytes.get(i + 2) == Some(&b'\\') && i + 3 < bytes.len() {
+                            i += 4;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        quote = Some(b'"');
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 >= bytes.len() {
+                        return i;
+                    }
+                    i += 2;
+                    continue;
+                } else if b == b'\\' {
                     if i + 1 >= bytes.len() {
                         return i;
                     }
@@ -383,6 +509,28 @@ fn split_outer_yaml_quote(scalar: &str) -> Option<(char, &str, &str)> {
     None
 }
 
+fn extract_yaml_quoted_scalar(body: &str) -> (&str, Option<char>, &str, &str) {
+    if let Some((q, inner, tail)) = split_outer_yaml_quote(body) {
+        return ("", Some(q), inner, tail);
+    }
+    if let Some(colon_idx) = body.find(':') {
+        let key = &body[..colon_idx];
+        let rest = &body[colon_idx + 1..];
+        let rest_trim = rest.trim_start_matches([' ', '\t']);
+        if !key.is_empty()
+            && rest.len() > rest_trim.len()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && let Some((q, inner, tail)) = split_outer_yaml_quote(rest_trim)
+        {
+            let ws_len = rest.len() - rest_trim.len();
+            return (&body[..colon_idx + 1 + ws_len], Some(q), inner, tail);
+        }
+    }
+    ("", None, body, "")
+}
+
 fn rewrite_gate_policy_line(line: &str, policy: &CiGatePolicy<'_>, flags: &str) -> Option<String> {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
@@ -394,33 +542,47 @@ fn rewrite_gate_policy_line(line: &str, policy: &CiGatePolicy<'_>, flags: &str) 
     } else {
         ("", trimmed)
     };
-    let (outer_q, inner_cmd, yaml_tail) = match split_outer_yaml_quote(body) {
-        Some((q, inner, tail)) => (Some(q), inner, tail),
-        None => (None, body, ""),
+    let (key_prefix, outer_q, inner_cmd, yaml_tail) = extract_yaml_quoted_scalar(body);
+    let yaml_double_quoted = outer_q == Some('"');
+    let decoded_inner: Cow<'_, str> = if outer_q == Some('\'') && inner_cmd.contains("''") {
+        Cow::Owned(inner_cmd.replace("''", "'"))
+    } else {
+        Cow::Borrowed(inner_cmd)
     };
-    let cmd_start = find_gate_cmd_offset(inner_cmd)?;
-    let prefix = &inner_cmd[..cmd_start];
-    let cmd_and_rest = &inner_cmd[cmd_start..];
-    let seg_end = find_command_segment_end(cmd_and_rest);
+    let cmd_start = find_gate_cmd_offset(&decoded_inner, yaml_double_quoted)?;
+    let prefix = &decoded_inner[..cmd_start];
+    let cmd_and_rest = &decoded_inner[cmd_start..];
+    let seg_end = find_command_segment_end(cmd_and_rest, yaml_double_quoted);
     let cmd_seg = cmd_and_rest[..seg_end].trim_end();
     let cmd_tail = &cmd_and_rest[seg_end..];
-    let stripped = strip_gate_policy_flags_from_line(cmd_seg, policy);
+    let stripped = strip_gate_policy_flags_from_line(cmd_seg, policy, yaml_double_quoted);
+
+    let mut inner_out = String::new();
+    inner_out.push_str(prefix);
+    inner_out.push_str(&stripped);
+    inner_out.push(' ');
+    inner_out.push_str(flags);
+    if !cmd_tail.is_empty() {
+        if !cmd_tail.starts_with(char::is_whitespace) {
+            inner_out.push(' ');
+        }
+        inner_out.push_str(cmd_tail);
+    }
+
+    let encoded_inner: Cow<'_, str> = if outer_q == Some('\'') {
+        Cow::Owned(inner_out.replace('\'', "''"))
+    } else {
+        Cow::Owned(inner_out)
+    };
+
     let mut rewritten = String::new();
     rewritten.push_str(leading_ws);
     rewritten.push_str(list_prefix);
+    rewritten.push_str(key_prefix);
     if let Some(q) = outer_q {
         rewritten.push(q);
     }
-    rewritten.push_str(prefix);
-    rewritten.push_str(&stripped);
-    rewritten.push(' ');
-    rewritten.push_str(flags);
-    if !cmd_tail.is_empty() {
-        if !cmd_tail.starts_with(char::is_whitespace) {
-            rewritten.push(' ');
-        }
-        rewritten.push_str(cmd_tail);
-    }
+    rewritten.push_str(&encoded_inner);
     if let Some(q) = outer_q {
         rewritten.push(q);
     }
@@ -428,34 +590,132 @@ fn rewrite_gate_policy_line(line: &str, policy: &CiGatePolicy<'_>, flags: &str) 
     Some(rewritten)
 }
 
-fn apply_ci_policy_to_engine_template(
+fn has_unescaped_trailing_backslash(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    let trail_bs = trimmed
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    trail_bs % 2 == 1
+}
+
+fn apply_ci_policy_to_engine_template_with_source(
     platform: &str,
     raw: &str,
     policy: &CiGatePolicy<'_>,
-) -> Result<String, String> {
+) -> Result<(String, &'static str), String> {
     if !policy.is_customized() {
-        return Ok(raw.to_string());
+        return Ok((raw.to_string(), "infra_engine"));
     }
     let flags = policy.gate_flags();
     let had_trailing_newline = raw.ends_with('\n');
+    let lines: Vec<&str> = raw.lines().collect();
     let mut matched_any = false;
-    let mut updated_lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
+    let mut updated_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim_start();
+        let leading_ws_len = line.len() - trimmed.len();
+        let is_list_item = trimmed.starts_with("- ");
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let is_unquoted_gate_cont = !trimmed.starts_with('#')
+            && split_outer_yaml_quote(body).is_none()
+            && has_unescaped_trailing_backslash(line)
+            && find_gate_cmd_offset(body, false).is_some();
+
+        if is_unquoted_gate_cont && idx + 1 < lines.len() {
+            let mut end_idx = idx;
+            let mut joined = line.trim_end();
+            joined = &joined[..joined.len() - 1];
+            let mut combined = joined.trim_end().to_string();
+            let mut consumed_any = false;
+
+            while end_idx + 1 < lines.len() {
+                let next_line = lines[end_idx + 1];
+                let next_trimmed = next_line.trim_start();
+                let next_indent = next_line.len() - next_trimmed.len();
+                let indent_ok = if is_list_item {
+                    next_indent > leading_ws_len
+                } else {
+                    next_indent >= leading_ws_len
+                };
+                if next_trimmed.is_empty()
+                    || next_trimmed.starts_with('#')
+                    || next_trimmed.starts_with("- ")
+                    || !indent_ok
+                {
+                    break;
+                }
+                consumed_any = true;
+                end_idx += 1;
+                let cont_here = has_unescaped_trailing_backslash(next_line);
+                if cont_here {
+                    let stripped_next = next_trimmed.trim_end();
+                    let without_bs = stripped_next[..stripped_next.len() - 1].trim_end();
+                    if !without_bs.is_empty() {
+                        combined.push(' ');
+                        combined.push_str(without_bs);
+                    }
+                } else {
+                    combined.push(' ');
+                    combined.push_str(next_trimmed);
+                    break;
+                }
+            }
+
+            if consumed_any {
+                if has_unescaped_trailing_backslash(lines[end_idx]) {
+                    combined.push_str(" \\");
+                }
+                if let Some(rewritten) = rewrite_gate_policy_line(&combined, policy, &flags) {
+                    matched_any = true;
+                    updated_lines.push(rewritten);
+                    idx = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+
         if let Some(rewritten) = rewrite_gate_policy_line(line, policy, &flags) {
             matched_any = true;
             updated_lines.push(rewritten);
         } else {
             updated_lines.push(line.to_string());
         }
+        idx += 1;
     }
+
     if !matched_any {
-        return builtin_ci_template_with_policy(platform, policy);
+        return Ok((
+            builtin_ci_template_with_policy(platform, policy)?,
+            "builtin_fallback",
+        ));
     }
     let mut joined = updated_lines.join("\n");
     if had_trailing_newline {
         joined.push('\n');
     }
-    Ok(joined)
+    Ok((joined, "infra_engine"))
+}
+
+#[cfg(test)]
+fn apply_ci_policy_to_engine_template(
+    platform: &str,
+    raw: &str,
+    policy: &CiGatePolicy<'_>,
+) -> Result<String, String> {
+    apply_ci_policy_to_engine_template_with_source(platform, raw, policy).map(|(s, _)| s)
+}
+
+fn has_git_component_icase(path: &Path) -> bool {
+    path_has_git_component(path)
+        || path
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
 }
 
 fn write_external_ci_file_with_env(
@@ -476,19 +736,35 @@ fn write_external_ci_file_with_env(
         || is_sensitive_secret_dir(&raw_str)
         || path_inside_sensitive_dir(path)
         || is_sensitive_system_dir_path(path)
-        || path_has_git_component(path)
+        || has_git_component_icase(path)
     {
         return Err(format!(
             "Refusing sensitive secret or `.git` target `{}` for CI template.",
             path.display()
         ));
     }
+    if let Some(parent) = path.parent() {
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(anc_meta) = fs::symlink_metadata(anc)
+                && anc_meta.file_type().is_symlink()
+                && !engine::state::is_allowed_system_symlink_prefix_with_env(anc, env)
+            {
+                return Err(format!(
+                    "Refusing symlinked parent directory `{}` for CI template.",
+                    anc.display()
+                ));
+            }
+        }
+    }
     let canon = engine::state::canonical_or_missing_with_env(path, env)?;
     let canon_str = canon.to_string_lossy();
     if is_sensitive_secret_path_with_roots(&canon_str, &[], true)
         || path_inside_sensitive_dir(&canon)
         || is_sensitive_system_dir_path(&canon)
-        || path_has_git_component(&canon)
+        || has_git_component_icase(&canon)
         || canon
             .ancestors()
             .any(|anc| engine::state::is_plugin_dir_with_env(anc, env))
@@ -534,7 +810,7 @@ fn write_external_ci_file_with_env(
     })?;
     if path_inside_sensitive_dir(&canon_parent)
         || is_sensitive_system_dir_path(&canon_parent)
-        || path_has_git_component(&canon_parent)
+        || has_git_component_icase(&canon_parent)
         || canon_parent
             .ancestors()
             .any(|anc| engine::state::is_plugin_dir_with_env(anc, env))
@@ -691,26 +967,26 @@ pub(super) fn handle_ci_init_with_env(
         .map(|raw| validate_external_out_path_with_env(raw, custody_project, env))
         .transpose()?;
 
-    let (template, source_mode) = match engine::locator::locate_engine_local_with_env(env) {
-        Ok(Some(eng)) => {
-            let cli = vec![
-                "ci-init".to_string(),
-                "--platform".to_string(),
-                platform.clone(),
-            ];
-            let (exit_code, stdout, stderr) =
-                engine::run_infra_appsec_with_control(&eng, &cli, timeout, cancelled)?;
-            if exit_code != 0 {
-                return Err(format_engine_status_error(exit_code, &stdout, &stderr));
+    let (template, source_mode) =
+        match engine::locator::locate_engine_local_with_env_and_control(env, cancelled)? {
+            Some(eng) => {
+                let cli = vec![
+                    "ci-init".to_string(),
+                    "--platform".to_string(),
+                    platform.clone(),
+                ];
+                let (exit_code, stdout, stderr) =
+                    engine::run_infra_appsec_with_control(&eng, &cli, timeout, cancelled)?;
+                if exit_code != 0 {
+                    return Err(format_engine_status_error(exit_code, &stdout, &stderr));
+                }
+                apply_ci_policy_to_engine_template_with_source(&platform, &stdout, &policy)?
             }
-            let templated = apply_ci_policy_to_engine_template(&platform, &stdout, &policy)?;
-            (templated, "infra_engine")
-        }
-        Ok(None) | Err(_) => (
-            builtin_ci_template_with_policy(&platform, &policy)?,
-            "builtin_fallback",
-        ),
-    };
+            None => (
+                builtin_ci_template_with_policy(&platform, &policy)?,
+                "builtin_fallback",
+            ),
+        };
 
     if !dry_run && let Some(ref dest) = out_file {
         write_external_ci_file_with_env(dest, &template, env)?;
@@ -761,7 +1037,7 @@ pub(super) fn handle_ensure_engine_with_env(
     let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
 
     if check_only {
-        let local = engine::locator::locate_engine_local_with_env(env)?;
+        let local = engine::locator::locate_engine_local_with_env_and_control(env, cancelled)?;
         let ready = local.is_some();
         return Ok(json!({
             "ok": ready,
@@ -776,7 +1052,7 @@ pub(super) fn handle_ensure_engine_with_env(
             "offline": engine::locator::offline_mode_with_env(env),
         }));
     }
-    let resolved = engine::locator::ensure_engine_with_env(true, env)?;
+    let resolved = engine::locator::ensure_engine_with_env_and_control(true, env, cancelled)?;
     Ok(json!({
         "ok": true,
         "ready": true,
@@ -1196,5 +1472,123 @@ exit 0
                 "unexpected FIFO error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn ci_cancel_integrity_propagation_yaml_rewriter_and_case_insensitive_git_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = MockEnv::new(tmp.path(), &tmp.path().join("bin").join("cockpit"));
+        env.set("HOME", tmp.path());
+        env.set("XDG_CACHE_HOME", tmp.path().join("cache"));
+
+        // `cancelled` propagates to both `handle_ensure_engine_with_env` and `handle_ci_init_with_env`.
+        let cancelled = AtomicBool::new(true);
+        let ensure_err =
+            handle_ensure_engine_with_env(&json!({ "check_only": true }), Some(&cancelled), &env)
+                .unwrap_err();
+        assert!(ensure_err.to_ascii_lowercase().contains("cancel"));
+        let ci_cancel_err = handle_ci_init_with_env(
+            &json!({ "platform": "github", "dry_run": true }),
+            None,
+            Duration::from_secs(5),
+            Some(&cancelled),
+            &env,
+        )
+        .unwrap_err();
+        assert!(ci_cancel_err.to_ascii_lowercase().contains("cancel"));
+
+        // Invalid `APPSEC_INFRA_ENGINE` propagates error rather than falling back to builtin template.
+        let mut bad_env = env.clone();
+        bad_env.set("APPSEC_INFRA_ENGINE", "relative/missing-engine");
+        assert!(
+            handle_ci_init_with_env(
+                &json!({ "platform": "github", "dry_run": true }),
+                None,
+                Duration::from_secs(5),
+                None,
+                &bad_env,
+            )
+            .is_err()
+        );
+
+        // `builtin_fallback` source accuracy when customized template lacks `infra-engine appsec gate`.
+        let custom_policy = CiGatePolicy {
+            fail_on: Some("high"),
+            fail_on_kev: Some(true),
+            fail_on_sla_breach: None,
+            fail_on_epss: None,
+            deny_license: vec!["MIT OR Apache-2.0".to_string()],
+            max_open: None,
+        };
+        let (fallback_yml, src_fb) = apply_ci_policy_to_engine_template_with_source(
+            "github",
+            "name: custom\non: push\n",
+            &custom_policy,
+        )
+        .unwrap();
+        assert_eq!(src_fb, "builtin_fallback");
+        assert!(fallback_yml.contains("infra-engine appsec gate"));
+
+        // Single-quoted YAML scalar escapes `'` as `''` inside single quotes.
+        let sq_line = "      - run: 'infra-engine appsec gate --fail-on low'\n";
+        let (sq_rewritten, src_sq) =
+            apply_ci_policy_to_engine_template_with_source("github", sq_line, &custom_policy)
+                .unwrap();
+        assert_eq!(src_sq, "infra_engine");
+        assert!(
+            sq_rewritten.contains("''MIT OR Apache-2.0''"),
+            "unexpected single-quote YAML rewrite: {sq_rewritten}"
+        );
+
+        // Double-quoted YAML scalar handles `\"` escaped quotes cleanly.
+        let dq_line =
+            "      - run: \"infra-engine appsec gate --deny-license \\\"MIT\\\" --fail-on low\"\n";
+        let policy_dq = CiGatePolicy {
+            fail_on: Some("critical"),
+            fail_on_kev: None,
+            fail_on_sla_breach: None,
+            fail_on_epss: None,
+            deny_license: vec!["GPL-3.0".to_string()],
+            max_open: None,
+        };
+        let (dq_rewritten, src_dq) =
+            apply_ci_policy_to_engine_template_with_source("github", dq_line, &policy_dq).unwrap();
+        assert_eq!(src_dq, "infra_engine");
+        assert!(dq_rewritten.contains("--fail-on critical"));
+        assert!(!dq_rewritten.contains("\\\"MIT\\\""));
+        assert!(dq_rewritten.contains("--deny-license GPL-3.0"));
+        assert!(dq_rewritten.trim_end().ends_with('"'));
+
+        // Multiline `\` continuation lines and `=bool` flag variants are stripped/replaced cleanly.
+        let cont_yml = concat!(
+            "      - run: |\n",
+            "          infra-engine appsec gate \\\n",
+            "            --fail-on low \\\n",
+            "            --fail-on-kev=false \\\n",
+            "            --fail-on-sla-breach=true \\\n",
+            "            --max-open 9\n",
+        );
+        let cont_policy = CiGatePolicy {
+            fail_on: Some("high"),
+            fail_on_kev: Some(true),
+            fail_on_sla_breach: Some(false),
+            fail_on_epss: None,
+            deny_license: Vec::new(),
+            max_open: Some(3),
+        };
+        let (cont_rewritten, _) =
+            apply_ci_policy_to_engine_template_with_source("github", cont_yml, &cont_policy)
+                .unwrap();
+        assert!(cont_rewritten.contains("--fail-on high"));
+        assert!(cont_rewritten.contains("--fail-on-kev"));
+        assert!(!cont_rewritten.contains("--fail-on-kev=false"));
+        assert!(!cont_rewritten.contains("--fail-on-sla-breach=true"));
+        assert!(!cont_rewritten.contains("--max-open 9"));
+        assert!(cont_rewritten.contains("--max-open 3"));
+
+        // Case-insensitive `.GIT` rejection in `write_external_ci_file_with_env`.
+        let uc_git_out = tmp.path().join("proj").join(".GIT").join("ci.yml");
+        let git_err = write_external_ci_file_with_env(&uc_git_out, "name: ci\n", &env).unwrap_err();
+        assert!(git_err.contains(".git"), "unexpected .GIT error: {git_err}");
     }
 }

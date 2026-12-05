@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::Read,
+    io::{self, Read, Write},
     path::{Component, Path},
 };
 
@@ -78,6 +78,7 @@ fn is_html_tag_terminator(b: Option<u8>) -> bool {
     b.is_none_or(|c| c == b'>' || c == b'/' || c.is_ascii_whitespace())
 }
 
+#[cfg(test)]
 fn contains_closing_tag(lower_slice: &str, close_prefix: &str) -> bool {
     let bytes = lower_slice.as_bytes();
     let mut pos = 0usize;
@@ -91,50 +92,139 @@ fn contains_closing_tag(lower_slice: &str, close_prefix: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 fn contains_closing_script_tag(lower_slice: &str) -> bool {
     contains_closing_tag(lower_slice, "</script")
 }
 
-fn has_unbalanced_script_tags(lower_html: &str) -> bool {
-    let bytes = lower_html.as_bytes();
-    let mut idx = 0usize;
-    let mut in_script = false;
-    while idx < bytes.len() {
-        if !in_script {
-            let Some(rel_open) = lower_html[idx..].find("<script") else {
-                return contains_closing_script_tag(&lower_html[idx..]);
-            };
-            let tag_start = idx + rel_open;
-            if contains_closing_script_tag(&lower_html[idx..tag_start]) {
-                return true;
+#[derive(Clone, Copy)]
+enum HtmlAttrState {
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    QuotedValue(u8),
+    UnquotedValue,
+}
+
+fn scan_html_tag(s: &str, lt: usize) -> (Option<usize>, Vec<String>) {
+    let bytes = s.as_bytes();
+    let mut i = lt + 1;
+    if bytes.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    let mut state = HtmlAttrState::BeforeAttrName;
+    let mut attr_name_start = 0usize;
+    let mut attr_name_end = 0usize;
+    let mut val_start = 0usize;
+    let mut styles = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            HtmlAttrState::BeforeAttrName => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() || b == b'/' {
+                    i += 1;
+                } else {
+                    attr_name_start = i;
+                    attr_name_end = i + 1;
+                    state = HtmlAttrState::AttrName;
+                    i += 1;
+                }
             }
-            let after_kw = tag_start + "<script".len();
-            if is_html_tag_terminator(bytes.get(after_kw).copied()) {
-                let Some(rel_gt) = lower_html[after_kw..].find('>') else {
-                    return true;
-                };
-                in_script = true;
-                idx = after_kw + rel_gt + 1;
-            } else {
-                idx = after_kw;
+            HtmlAttrState::AttrName => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    state = HtmlAttrState::AfterAttrName;
+                } else if b == b'=' {
+                    state = HtmlAttrState::BeforeAttrValue;
+                } else if b == b'/' {
+                    state = HtmlAttrState::BeforeAttrName;
+                } else {
+                    attr_name_end = i + 1;
+                }
+                i += 1;
             }
-        } else {
-            let Some(rel_close) = lower_html[idx..].find("</script") else {
-                return true;
-            };
-            let after_kw = idx + rel_close + "</script".len();
-            if is_html_tag_terminator(bytes.get(after_kw).copied()) {
-                let Some(rel_gt) = lower_html[after_kw..].find('>') else {
-                    return true;
-                };
-                in_script = false;
-                idx = after_kw + rel_gt + 1;
-            } else {
-                idx = after_kw;
+            HtmlAttrState::AfterAttrName => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                } else if b == b'=' {
+                    state = HtmlAttrState::BeforeAttrValue;
+                    i += 1;
+                } else if b == b'/' {
+                    state = HtmlAttrState::BeforeAttrName;
+                    i += 1;
+                } else {
+                    attr_name_start = i;
+                    attr_name_end = i + 1;
+                    state = HtmlAttrState::AttrName;
+                    i += 1;
+                }
+            }
+            HtmlAttrState::BeforeAttrValue => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                } else if b == b'\'' || b == b'"' {
+                    val_start = i + 1;
+                    state = HtmlAttrState::QuotedValue(b);
+                    i += 1;
+                } else {
+                    val_start = i;
+                    state = HtmlAttrState::UnquotedValue;
+                    i += 1;
+                }
+            }
+            HtmlAttrState::QuotedValue(q) => {
+                if b == q {
+                    if s[attr_name_start..attr_name_end].eq_ignore_ascii_case("style") {
+                        styles.push(s[val_start..i].to_string());
+                    }
+                    state = HtmlAttrState::BeforeAttrName;
+                }
+                i += 1;
+            }
+            HtmlAttrState::UnquotedValue => {
+                if b == b'>' {
+                    if s[attr_name_start..attr_name_end].eq_ignore_ascii_case("style")
+                        && i > val_start
+                    {
+                        styles.push(s[val_start..i].to_string());
+                    }
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    if s[attr_name_start..attr_name_end].eq_ignore_ascii_case("style")
+                        && i > val_start
+                    {
+                        styles.push(s[val_start..i].to_string());
+                    }
+                    state = HtmlAttrState::BeforeAttrName;
+                }
+                i += 1;
             }
         }
     }
-    in_script
+    if let HtmlAttrState::QuotedValue(_) | HtmlAttrState::UnquotedValue = state
+        && s[attr_name_start..attr_name_end].eq_ignore_ascii_case("style")
+        && bytes.len() > val_start
+    {
+        styles.push(s[val_start..].to_string());
+    }
+    (None, styles)
 }
 
 enum HtmlSectionKind {
@@ -178,6 +268,12 @@ fn find_next_rawtext_open(lower_html: &str, start: usize) -> Option<(usize, &'st
             }
             return None;
         }
+        let next = bytes.get(lt + 1).copied();
+        if next == Some(b'!') {
+            let gt_rel = lower_html[lt + 2..].find('>')?;
+            pos = lt + 2 + gt_rel + 1;
+            continue;
+        }
         for (prefix, kw_len, is_script, is_close) in [
             ("</script", 8, true, true),
             ("</style", 7, false, true),
@@ -191,27 +287,20 @@ fn find_next_rawtext_open(lower_html: &str, start: usize) -> Option<(usize, &'st
                 return Some((lt, if is_script { "script" } else { "style" }, is_script));
             }
         }
-        pos = lt + 1;
-    }
-    None
-}
-
-fn find_tag_end_outside_quotes(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
+        if next == Some(b'/') {
+            if bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic) {
+                pos = scan_html_tag(lower_html, lt).0? + 1;
+            } else {
+                let gt_rel = lower_html[lt + 2..].find('>')?;
+                pos = lt + 2 + gt_rel + 1;
             }
-        } else if b == b'\'' || b == b'"' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some(i);
+            continue;
         }
-        i += 1;
+        if next.is_some_and(|b| b.is_ascii_alphabetic()) {
+            pos = scan_html_tag(lower_html, lt).0? + 1;
+            continue;
+        }
+        pos = lt + 1;
     }
     None
 }
@@ -241,12 +330,7 @@ fn split_html_sections<'a>(
                 "cockpit HTML contains stray `</style>` tag".to_string()
             });
         }
-        let open_kw_len = if is_script {
-            "<script".len()
-        } else {
-            "<style".len()
-        };
-        let Some(tag_gt) = find_tag_end_outside_quotes(lower_html, tag_start + open_kw_len) else {
+        let Some(tag_gt) = scan_html_tag(lower_html, tag_start).0 else {
             return Err(format!("cockpit HTML contains unclosed `<{kind}>` tag"));
         };
         // Include opening `<script ...>` / `<style ...>` tag in Markup so its attributes are checked.
@@ -347,6 +431,27 @@ fn decode_html_entities(input: &str) -> String {
                         "lpar" => Some('('),
                         "rpar" => Some(')'),
                         "commat" => Some('@'),
+                        "hyphen" | "dash" => Some('-'),
+                        "semi" => Some(';'),
+                        "period" => Some('.'),
+                        "comma" => Some(','),
+                        "lsqb" | "lbrack" => Some('['),
+                        "rsqb" | "rbrack" => Some(']'),
+                        "lcub" | "lbrace" => Some('{'),
+                        "rcub" | "rbrace" => Some('}'),
+                        "num" => Some('#'),
+                        "quest" => Some('?'),
+                        "excl" => Some('!'),
+                        "plus" => Some('+'),
+                        "equals" => Some('='),
+                        "ast" | "midast" => Some('*'),
+                        "lowbar" | "underbar" => Some('_'),
+                        "verbar" | "vert" => Some('|'),
+                        "percnt" => Some('%'),
+                        "dollar" => Some('$'),
+                        "grave" => Some('`'),
+                        "hat" => Some('^'),
+                        "tilde" => Some('~'),
                         _ => None,
                     };
                     if let Some(ch) = decoded {
@@ -483,72 +588,7 @@ fn verify_css_invariants(raw_css: &str, context: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_inline_style_values(tag: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let lower = tag.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if !b.is_ascii() {
-            let ch_len = lower[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
-            continue;
-        }
-        if bytes[i..].starts_with(b"style")
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/')
-        {
-            let mut k = i + 5;
-            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if bytes.get(k) == Some(&b'=') {
-                k += 1;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if let Some(&q @ (b'\'' | b'"')) = bytes.get(k) {
-                    let start = k + 1;
-                    let mut end = start;
-                    while end < bytes.len() && bytes[end] != q {
-                        end += 1;
-                    }
-                    values.push(tag[start..end].to_string());
-                    i = if end < bytes.len() { end + 1 } else { end };
-                    continue;
-                }
-                let start = k;
-                let mut end = start;
-                while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
-                    end += 1;
-                }
-                if end > start {
-                    values.push(tag[start..end].to_string());
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    values
-}
-
-fn verify_html_tag_invariants(raw_tag: &str) -> Result<(), String> {
+fn verify_html_tag_invariants(raw_tag: &str, inline_styles: Vec<String>) -> Result<(), String> {
     let decoded = decode_html_entities(raw_tag).to_ascii_lowercase();
     let compact: String = decoded
         .chars()
@@ -572,7 +612,7 @@ fn verify_html_tag_invariants(raw_tag: &str) -> Result<(), String> {
             return Err(format!("cockpit HTML tag must not contain `{forbidden}`"));
         }
     }
-    for raw_style in extract_inline_style_values(raw_tag) {
+    for raw_style in inline_styles {
         let decoded_style = decode_html_entities(&raw_style);
         verify_css_invariants(&decoded_style, "inline style attribute")?;
     }
@@ -594,21 +634,43 @@ fn verify_markup_invariants(markup: &str) -> Result<(), String> {
             }
             break;
         }
-        if bytes
-            .get(lt + 1)
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/' || *b == b'!')
-        {
-            if let Some(tag_end) = find_tag_end_outside_quotes(markup, lt + 1) {
+        let next = bytes.get(lt + 1).copied();
+        if next == Some(b'!') {
+            // HTML5 DOCTYPE and bogus-comment states terminate at the very first `>` without quote tracking.
+            if let Some(gt_rel) = markup[lt + 2..].find('>') {
+                let tag_end = lt + 2 + gt_rel;
                 let raw_tag = &markup[lt..=tag_end];
-                if !raw_tag.starts_with("<!") {
-                    verify_html_tag_invariants(raw_tag)?;
-                }
+                verify_html_tag_invariants(raw_tag, Vec::new())?;
                 i = tag_end + 1;
             } else {
-                let raw_tag = &markup[lt..];
-                if !raw_tag.starts_with("<!") {
-                    verify_html_tag_invariants(raw_tag)?;
+                verify_html_tag_invariants(&markup[lt..], Vec::new())?;
+                break;
+            }
+        } else if next == Some(b'/') {
+            if bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic) {
+                let (tag_end, styles) = scan_html_tag(markup, lt);
+                if let Some(end) = tag_end {
+                    verify_html_tag_invariants(&markup[lt..=end], styles)?;
+                    i = end + 1;
+                } else {
+                    verify_html_tag_invariants(&markup[lt..], styles)?;
+                    break;
                 }
+            } else if let Some(gt_rel) = markup[lt + 2..].find('>') {
+                let tag_end = lt + 2 + gt_rel;
+                verify_html_tag_invariants(&markup[lt..=tag_end], Vec::new())?;
+                i = tag_end + 1;
+            } else {
+                verify_html_tag_invariants(&markup[lt..], Vec::new())?;
+                break;
+            }
+        } else if next.is_some_and(|b| b.is_ascii_alphabetic()) {
+            let (tag_end, styles) = scan_html_tag(markup, lt);
+            if let Some(end) = tag_end {
+                verify_html_tag_invariants(&markup[lt..=end], styles)?;
+                i = end + 1;
+            } else {
+                verify_html_tag_invariants(&markup[lt..], styles)?;
                 break;
             }
         } else {
@@ -629,7 +691,12 @@ fn contains_data_uri_literal(text: &str) -> bool {
                 && bytes[start - 1] != b'_'
                 && bytes[start - 1] != b'$';
         if prev_ok {
-            let after = &bytes[start + "data:".len()..];
+            let raw_after = &bytes[start + "data:".len()..];
+            let trim_idx = raw_after
+                .iter()
+                .position(|b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+                .unwrap_or(raw_after.len());
+            let after = &raw_after[trim_idx..];
             if after.first().is_some_and(|&b| b == b',' || b == b';') {
                 return true;
             }
@@ -682,11 +749,6 @@ pub fn verify_cockpit_html_invariants(html: &str) -> Result<(), String> {
     }
     if lower.contains("word-break: break-all") || lower.contains("word-break:break-all") {
         return Err("cockpit HTML must not contain `word-break: break-all`".to_string());
-    }
-    if has_unbalanced_script_tags(&lower) {
-        return Err(
-            "cockpit HTML contains unclosed or unbalanced `<script>`/`</script>` tags".to_string(),
-        );
     }
     for section in split_html_sections(html, &lower)? {
         match section.kind {
@@ -791,7 +853,7 @@ fn try_load_override_html(raw_path: &str, env: &dyn Env) -> Result<String, Strin
             opts.custom_flags(nofollow);
         }
     }
-    let mut file = opts
+    let file = opts
         .open(&abs)
         .map_err(|e| format!("failed opening `{}`: {e}", abs.display()))?;
     let opened_meta = file
@@ -800,8 +862,17 @@ fn try_load_override_html(raw_path: &str, env: &dyn Env) -> Result<String, Strin
     if !opened_meta.is_file() || opened_meta.len() == 0 || opened_meta.len() > MAX_APP_HTML_BYTES {
         return Err(format!("invalid opened override file `{}`", abs.display()));
     }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)
+    let mut buf = Vec::new();
+    file.take(MAX_APP_HTML_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed reading `{}`: {e}", abs.display()))?;
+    if buf.len() as u64 > MAX_APP_HTML_BYTES {
+        return Err(format!(
+            "override path `{}` exceeds {MAX_APP_HTML_BYTES} bytes",
+            abs.display()
+        ));
+    }
+    let raw = String::from_utf8(buf)
         .map_err(|e| format!("failed reading `{}` as UTF-8: {e}", abs.display()))?;
     let rendered = raw.replace("__APPSEC_VERSION__", VERSION);
     verify_cockpit_html_invariants(&rendered)?;
@@ -813,7 +884,8 @@ fn load_html_body_with_diagnostic(env: &dyn Env) -> (String, Option<String>) {
         match try_load_override_html(&override_path, env) {
             Ok(rendered) => return (rendered, None),
             Err(reason) => {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "appsec-cockpit: ignoring APPSEC_COCKPIT_APP_HTML `{override_path}` ({reason}); falling back to embedded cockpit HTML"
                 );
                 return (
@@ -1140,11 +1212,72 @@ mod tests {
         assert!(contains_closing_script_tag("foo</script\t>bar"));
         assert!(!contains_closing_script_tag("foo</scripting>bar"));
 
-        assert!(has_unbalanced_script_tags(
-            "<script>var a=1;</script/></script>"
+        assert!(
+            split_html_sections(
+                "<script>var a=1;</script/></script>",
+                "<script>var a=1;</script/></script>",
+            )
+            .is_err()
+        );
+        assert!(
+            split_html_sections(
+                "<script>var a=1;</script/><div></div>",
+                "<script>var a=1;</script/><div></div>",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn html_bogus_comment_inline_styles_entities_data_whitespace_and_bounded_override() {
+        // Bogus comment `<!...>` and non-alpha `</...>` end at first `>` regardless of quotes.
+        assert!(verify_cockpit_html_invariants("<!x=\"><img src='//evil.example/a.png'>").is_err());
+        assert!(verify_cockpit_html_invariants("</=\"><img src='//evil.example/a.png'>").is_err());
+
+        // HTML5 attribute state machine handles missing whitespace and quotes in unquoted attr values.
+        assert!(
+            verify_cockpit_html_invariants(
+                "<div title=\"x\"style=\"background:url(//evil)\"></div>"
+            )
+            .is_err()
+        );
+        assert!(
+            verify_cockpit_html_invariants("<div x=a\" style=\"word-break:break-word\"></div>")
+                .is_err()
+        );
+
+        // Unified `<script>` balancing ignores `>` inside attributes, comments, and `<style>`.
+        let balanced = "<!DOCTYPE html><html><head><style>/* <script> */</style></head><body><!-- <script> --><script data-x=\">\">const ok = 1;</script></body></html>";
+        assert!(verify_cockpit_html_invariants(balanced).is_ok());
+
+        // Extended HTML entities (`&hyphen;`, `&semi;`) and `data:` with whitespace in JS.
+        assert!(
+            verify_cockpit_html_invariants(
+                "<div style=\"word&hyphen;break&semi;word&hyphen;break:break&hyphen;word\"></div>"
+            )
+            .is_err()
+        );
+        assert!(contains_data_uri_literal(
+            "const x = \"data: \t text/html,ok\";"
         ));
-        assert!(!has_unbalanced_script_tags(
-            "<script>var a=1;</script/><div></div>"
+        assert!(!contains_data_uri_literal(
+            "const label = \"scan data: 42 items\";"
         ));
+        assert!(
+            verify_cockpit_html_invariants("<script>const x = \"data: text/html,ok\";</script>")
+                .is_err()
+        );
+
+        // Bounded read rejects > MAX_APP_HTML_BYTES override files.
+        let tmp = tempfile::tempdir().unwrap();
+        let big_file = tmp.path().join("huge.html");
+        let huge = vec![b'a'; (MAX_APP_HTML_BYTES as usize) + 64];
+        std::fs::write(&big_file, &huge).unwrap();
+        let env = crate::engine::env::mock::MockEnv::new(
+            tmp.path(),
+            &tmp.path().join("bin").join("cockpit"),
+        );
+        let err = try_load_override_html(big_file.to_str().unwrap(), &env).unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected size error: {err}");
     }
 }

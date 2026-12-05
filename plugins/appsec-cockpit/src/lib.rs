@@ -4,10 +4,26 @@ pub mod mcp;
 
 use serde_json::json;
 use std::{
-    env,
-    path::{Path, PathBuf},
+    env, fs,
+    io::{self, Write},
+    path::Path,
     process::{Command, Stdio},
 };
+
+fn write_stdout(text: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("Failed writing stdout: {e}")),
+    }
+}
+
+fn write_stderr(text: &str) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.flush();
+}
 
 /// Convert an `i32` process/subcommand status code into an `ExitCode` byte without clamping
 /// negative crash/NTSTATUS codes (e.g. Windows `0xC0000005`) to `0` (success).
@@ -27,30 +43,43 @@ fn usage() -> &'static str {
         env!("CARGO_PKG_VERSION"),
         " — Standalone AppSec Cockpit MCP server, tri-host hook router & release engine locator\n\n",
         "USAGE:\n",
-        "  appsec-cockpit mcp [--project PATH]\n",
-        "  appsec-cockpit hook <claude|codex|antigravity> <event> [--root PATH]\n",
+        "  appsec-cockpit mcp [--project PATH] [--root PATH]\n",
+        "  appsec-cockpit hook [claude|codex|antigravity|agy] <event> [--host HOST] [--root PATH] [--project PATH]\n",
         "  appsec-cockpit ensure-engine [--check-only] [--json]\n",
-        "  appsec-cockpit status [--project PATH] [--state-dir PATH] [--json]\n",
+        "  appsec-cockpit status [--project PATH] [--root PATH] [--state-dir PATH] [--json]\n",
         "  appsec-cockpit appsec <subcommand> [ARGS...]\n",
         "  appsec-cockpit --help | --version\n"
     )
+}
+
+fn validate_flag_value_token(flag_label: &str, val: &str) -> Result<String, String> {
+    if val.trim().is_empty() {
+        return Err(format!("Missing value after `{flag_label}`."));
+    }
+    if val.contains('\0') || val.contains('\n') || val.contains('\r') {
+        return Err(format!(
+            "Invalid control characters in value after `{flag_label}`."
+        ));
+    }
+    if val.trim_start().starts_with('-') {
+        return Err(format!(
+            "Missing value after `{flag_label}` (found option-like token `{val}`)."
+        ));
+    }
+    Ok(val.to_string())
 }
 
 fn require_flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
     *index += 1;
     let val = args
         .get(*index)
-        .cloned()
         .ok_or_else(|| format!("Missing value after `{flag}`."))?;
-    if val.starts_with("--") || matches!(val.as_str(), "-h" | "-V") {
-        return Err(format!(
-            "Missing value after `{flag}` (found option `{val}`)."
-        ));
-    }
-    if val.trim().is_empty() {
-        return Err(format!("Missing value after `{flag}`."));
-    }
-    Ok(val)
+    validate_flag_value_token(flag, val)
+}
+
+fn has_git_repo_ancestor(path: &Path) -> bool {
+    path.ancestors()
+        .any(|anc| !anc.as_os_str().is_empty() && fs::symlink_metadata(anc.join(".git")).is_ok())
 }
 
 fn cmd_ensure_engine(args: &[String]) -> Result<i32, String> {
@@ -59,11 +88,11 @@ fn cmd_ensure_engine(args: &[String]) -> Result<i32, String> {
     for (idx, arg) in args.iter().enumerate() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!(
+                write_stdout(&format!(
                     "Usage: appsec-cockpit ensure-engine [--check-only] [--json]\n\
-                     Locate local infra-engine or download and SHA-256 verify Release v{}.",
+                     Locate local infra-engine or download and SHA-256 verify Release v{}.\n",
                     engine::VERSION
-                );
+                ))?;
                 return Ok(0);
             }
             "--check-only" => check_only = true,
@@ -84,28 +113,26 @@ fn cmd_ensure_engine(args: &[String]) -> Result<i32, String> {
     )?;
     let ready = val["ready"] == true;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
-        );
+        let formatted = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+        write_stdout(&format!("{formatted}\n"))?;
     } else if ready {
-        println!(
-            "infra-engine ready: {} (source={})",
+        write_stdout(&format!(
+            "infra-engine ready: {} (source={})\n",
             val["engine_path"].as_str().unwrap_or("unknown"),
             val["source"].as_str().unwrap_or("unknown")
-        );
+        ))?;
     } else {
         let spec = engine::target_release_spec(env::consts::OS, env::consts::ARCH);
         let expected_sha = spec.and_then(|s| s.archive_sha256).unwrap_or("unpublished");
         let expected_url = engine::default_release_url(env::consts::OS, env::consts::ARCH);
-        eprintln!(
-            "infra-engine missing locally (target={}-{}, expected SHA-256: {}, url={}, offline={}).",
+        write_stderr(&format!(
+            "infra-engine missing locally (target={}-{}, expected SHA-256: {}, url={}, offline={}).\n",
             env::consts::OS,
             env::consts::ARCH,
             expected_sha,
             expected_url,
             val["offline"].as_bool().unwrap_or(false)
-        );
+        ));
     }
     Ok(if ready { 0 } else { 1 })
 }
@@ -118,7 +145,9 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
     while i < args.len() {
         let arg = &args[i];
         if matches!(arg.as_str(), "-h" | "--help") {
-            println!("Usage: appsec-cockpit status [--project PATH] [--state-dir PATH] [--json]");
+            write_stdout(
+                "Usage: appsec-cockpit status [--project PATH] [--root PATH] [--state-dir PATH] [--json]\n",
+            )?;
             return Ok(0);
         } else if arg == "--" {
             if let Some(extra) = args.get(i + 1) {
@@ -134,16 +163,13 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
             project = Some(require_flag_value(args, &mut i, arg)?);
         } else if let Some((flag, val)) = arg
             .strip_prefix("--project=")
-            .map(|v| ("--project", v))
-            .or_else(|| arg.strip_prefix("--root=").map(|v| ("--root", v)))
+            .map(|v| ("--project=", v))
+            .or_else(|| arg.strip_prefix("--root=").map(|v| ("--root=", v)))
         {
             if project.is_some() {
                 return Err("Duplicate `--project`/`--root` option.".to_string());
             }
-            if val.trim().is_empty() {
-                return Err(format!("Missing value after `{flag}=`."));
-            }
-            project = Some(val.to_string());
+            project = Some(validate_flag_value_token(flag, val)?);
         } else if arg == "--state-dir" {
             if state_dir.is_some() {
                 return Err("Duplicate `--state-dir` option.".to_string());
@@ -153,20 +179,24 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
             if state_dir.is_some() {
                 return Err("Duplicate `--state-dir` option.".to_string());
             }
-            if val.trim().is_empty() {
-                return Err("Missing value after `--state-dir=`.".to_string());
-            }
-            state_dir = Some(val.to_string());
+            state_dir = Some(validate_flag_value_token("--state-dir=", val)?);
         } else {
             return Err(format!("Unknown option `{arg}`."));
         }
         i += 1;
     }
 
-    let active_root = env::current_dir()
+    let cwd_root = env::current_dir()
         .ok()
         .filter(|d| !engine::is_plugin_dir(d))
         .map(|d| std::fs::canonicalize(&d).unwrap_or(d));
+    // When `--state-dir` is given without `--project`, only treat `cwd` as an active project root
+    // if it is inside a `.git` repository so `$HOME` or `/tmp` never falsely block valid state dirs.
+    let active_root = if project.is_none() && state_dir.is_some() {
+        cwd_root.filter(|d| has_git_repo_ancestor(d))
+    } else {
+        cwd_root
+    };
     if project.is_none()
         && let Some(ref sd) = state_dir
     {
@@ -188,40 +218,39 @@ fn cmd_status(args: &[String]) -> Result<i32, String> {
     )?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
-        );
+        let formatted = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+        write_stdout(&format!("{formatted}\n"))?;
     } else {
-        println!("appsec-cockpit {}", engine::VERSION);
+        let mut out = format!("appsec-cockpit {}\n", engine::VERSION);
         if let Some(eng) = val.get("infra_engine").filter(|v| !v.is_null()) {
-            println!(
-                "infra-engine: {} ({})",
+            out.push_str(&format!(
+                "infra-engine: {} ({})\n",
                 eng["path"].as_str().unwrap_or(""),
                 eng["source"].as_str().unwrap_or("")
-            );
+            ));
         } else if let Some(err) = val.get("engine_error").and_then(serde_json::Value::as_str) {
-            println!("infra-engine: <error: {err}>");
+            out.push_str(&format!("infra-engine: <error: {err}>\n"));
         } else {
-            println!("infra-engine: <not provisioned — run `appsec-cockpit ensure-engine`>");
+            out.push_str("infra-engine: <not provisioned — run `appsec-cockpit ensure-engine`>\n");
         }
         if let Some(proj) = val.get("project").and_then(serde_json::Value::as_str) {
-            println!("project: {proj}");
+            out.push_str(&format!("project: {proj}\n"));
         }
         if let Some(sd) = val.get("state_dir").and_then(serde_json::Value::as_str) {
-            println!("state_dir: {sd}");
+            out.push_str(&format!("state_dir: {sd}\n"));
         }
+        write_stdout(&out)?;
     }
     Ok(0)
 }
 
 fn cmd_mcp(args: &[String]) -> Result<i32, String> {
-    let mut default_project: Option<PathBuf> = None;
+    let mut raw_project: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if matches!(arg.as_str(), "-h" | "--help") {
-            println!("Usage: appsec-cockpit mcp [--project PATH]");
+            write_stdout("Usage: appsec-cockpit mcp [--project PATH] [--root PATH]\n")?;
             return Ok(0);
         } else if arg == "--" {
             if let Some(extra) = args.get(i + 1) {
@@ -229,29 +258,29 @@ fn cmd_mcp(args: &[String]) -> Result<i32, String> {
             }
             break;
         } else if arg == "--project" || arg == "--root" {
-            if default_project.is_some() {
+            if raw_project.is_some() {
                 return Err("Duplicate `--project`/`--root` option.".to_string());
             }
-            let raw = require_flag_value(args, &mut i, arg)?;
-            default_project = Some(engine::validate_project_dir(&raw)?);
+            raw_project = Some(require_flag_value(args, &mut i, arg)?);
         } else if let Some((flag, val)) = arg
             .strip_prefix("--project=")
-            .map(|v| ("--project", v))
-            .or_else(|| arg.strip_prefix("--root=").map(|v| ("--root", v)))
+            .map(|v| ("--project=", v))
+            .or_else(|| arg.strip_prefix("--root=").map(|v| ("--root=", v)))
         {
-            if default_project.is_some() {
+            if raw_project.is_some() {
                 return Err("Duplicate `--project`/`--root` option.".to_string());
             }
-            if val.trim().is_empty() {
-                return Err(format!("Missing value after `{flag}=`."));
-            }
-            default_project = Some(engine::validate_project_dir(val)?);
+            raw_project = Some(validate_flag_value_token(flag, val)?);
         } else {
             return Err(format!("Unknown mcp option `{arg}`."));
         }
         i += 1;
     }
 
+    let mut default_project = match raw_project {
+        Some(raw) => Some(engine::validate_project_dir(&raw)?),
+        None => None,
+    };
     if default_project.is_none()
         && let Ok(cwd) = env::current_dir()
         && !engine::is_plugin_dir(&cwd)
@@ -273,6 +302,7 @@ const KNOWN_APPSEC_VALUE_FLAGS: &[&str] = &[
     "--preset",
     "--vex",
     "--standard",
+    "--asvs-version",
     "--format",
     "--out",
     "--mode",
@@ -293,6 +323,7 @@ const KNOWN_APPSEC_VALUE_FLAGS: &[&str] = &[
     "--package",
     "--search",
     "--sort",
+    "--sort-dir",
     "--feeds",
     "--feed",
     "--url",
@@ -302,26 +333,55 @@ const KNOWN_APPSEC_VALUE_FLAGS: &[&str] = &[
     "--min-severity",
     "--limit",
     "--offset",
+    "--scope",
+];
+
+const KNOWN_APPSEC_BOOL_FLAGS: &[&str] = &[
+    "--new-only",
+    "--ignore-vex-not-affected",
+    "--publish",
+    "--summary-only",
+    "--allow-sandbox",
+    "--execute-stdio-probes",
+    "--no-sandbox",
+    "--verify",
+    "--dsse",
+    "--fail-on-kev",
+    "--fail-on-sla-breach",
+    "--scan",
+    "--dry-run",
+    "--json",
+    "--verbose",
+    "--quiet",
+    "--refresh",
+    "--all",
+    "-v",
+    "-q",
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParsedPassthroughArgs {
     help_only: bool,
+    subcommand: Option<String>,
     projects: Vec<String>,
     state_dirs: Vec<String>,
+    out_paths: Vec<String>,
     positional_dirs: Vec<String>,
 }
 
 fn parse_appsec_passthrough_args(args: &[String]) -> Result<ParsedPassthroughArgs, String> {
     let mut parsed = ParsedPassthroughArgs::default();
-    if args.first().map(String::as_str) == Some("help") {
+    if args.first().map(String::as_str) == Some("help")
+        && !args[1..].iter().any(|a| a.starts_with('-'))
+    {
         parsed.help_only = true;
     }
     let mut seen_subcommand = false;
+    let mut prev_unlisted_flag = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--" {
+        if arg == "--" && !prev_unlisted_flag {
             for pos in &args[i + 1..] {
                 if !pos.trim().is_empty() && Path::new(pos).is_dir() {
                     parsed.positional_dirs.push(pos.clone());
@@ -330,39 +390,65 @@ fn parse_appsec_passthrough_args(args: &[String]) -> Result<ParsedPassthroughArg
             break;
         }
         if matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version") {
-            parsed.help_only = true;
+            if !prev_unlisted_flag {
+                parsed.help_only = true;
+            }
+            prev_unlisted_flag = false;
         } else if arg == "--project" || arg == "--root" {
+            prev_unlisted_flag = false;
             parsed.projects.push(require_flag_value(args, &mut i, arg)?);
         } else if let Some((lhs, rhs)) = arg
             .strip_prefix("--project=")
-            .map(|v| ("--project", v))
-            .or_else(|| arg.strip_prefix("--root=").map(|v| ("--root", v)))
+            .map(|v| ("--project=", v))
+            .or_else(|| arg.strip_prefix("--root=").map(|v| ("--root=", v)))
         {
-            if rhs.trim().is_empty() {
-                return Err(format!("Missing value after `{lhs}=`."));
-            }
-            parsed.projects.push(rhs.to_string());
+            prev_unlisted_flag = false;
+            parsed.projects.push(validate_flag_value_token(lhs, rhs)?);
         } else if arg == "--state-dir" {
+            prev_unlisted_flag = false;
             parsed
                 .state_dirs
                 .push(require_flag_value(args, &mut i, arg)?);
         } else if let Some(rhs) = arg.strip_prefix("--state-dir=") {
-            if rhs.trim().is_empty() {
-                return Err("Missing value after `--state-dir=`.".to_string());
-            }
-            parsed.state_dirs.push(rhs.to_string());
+            prev_unlisted_flag = false;
+            parsed
+                .state_dirs
+                .push(validate_flag_value_token("--state-dir=", rhs)?);
+        } else if arg == "--out" {
+            prev_unlisted_flag = false;
+            parsed
+                .out_paths
+                .push(require_flag_value(args, &mut i, arg)?);
+        } else if let Some(rhs) = arg.strip_prefix("--out=") {
+            prev_unlisted_flag = false;
+            parsed
+                .out_paths
+                .push(validate_flag_value_token("--out=", rhs)?);
         } else if KNOWN_APPSEC_VALUE_FLAGS.contains(&arg.as_str()) {
+            prev_unlisted_flag = false;
             // Skip known non-target flag value so `--query --` or `--query --help`
             // is never misread as `--` or a standalone help flag.
             if i + 1 < args.len() {
                 i += 1;
             }
+        } else if KNOWN_APPSEC_BOOL_FLAGS.contains(&arg.as_str())
+            || (arg.starts_with("--") && arg.contains('='))
+        {
+            prev_unlisted_flag = false;
+        } else if arg.starts_with('-') && arg != "-" {
+            // Unlisted flag without `=`: it may take the next token as its value,
+            // so do not allow the immediately following `--help` or `--` to skip custody checks.
+            prev_unlisted_flag = true;
         } else if !arg.starts_with('-') {
+            prev_unlisted_flag = false;
             if !seen_subcommand {
                 seen_subcommand = true;
+                parsed.subcommand = Some(arg.to_ascii_lowercase());
             } else if !arg.trim().is_empty() && Path::new(arg).is_dir() {
                 parsed.positional_dirs.push(arg.clone());
             }
+        } else {
+            prev_unlisted_flag = false;
         }
         i += 1;
     }
@@ -383,10 +469,7 @@ fn collect_cli_flag_values(args: &[String], names: &[&str]) -> Result<Vec<String
         } else if let Some((lhs, rhs)) = arg.split_once('=')
             && names.contains(&lhs)
         {
-            if rhs.trim().is_empty() {
-                return Err(format!("Missing value after `{lhs}=`."));
-            }
-            vals.push(rhs.to_string());
+            vals.push(validate_flag_value_token(&format!("{lhs}="), rhs)?);
         } else if KNOWN_APPSEC_VALUE_FLAGS.contains(&arg.as_str()) && i + 1 < args.len() {
             i += 1;
         }
@@ -395,19 +478,32 @@ fn collect_cli_flag_values(args: &[String], names: &[&str]) -> Result<Vec<String
     Ok(vals)
 }
 
+fn is_projectless_appsec_subcommand(parsed: &ParsedPassthroughArgs) -> bool {
+    match parsed.subcommand.as_deref() {
+        Some("sync-threat-intel" | "retry-integrations" | "ci-init") => true,
+        Some("poll-integrations") => {
+            !parsed.state_dirs.is_empty()
+                || env::var_os("APPSEC_STATE_DIR").is_some_and(|v| !v.is_empty())
+        }
+        _ => false,
+    }
+}
+
 fn validate_cli_project_and_state_args(args: &[String]) -> Result<(), String> {
     let parsed = parse_appsec_passthrough_args(args)?;
     if parsed.help_only {
         return Ok(());
     }
 
+    let projectless = is_projectless_appsec_subcommand(&parsed);
     let mut check_projects =
         Vec::with_capacity(parsed.projects.len() + parsed.positional_dirs.len());
     for raw in parsed.projects.into_iter().chain(parsed.positional_dirs) {
         check_projects.push(engine::validate_project_dir(&raw)?);
     }
 
-    if check_projects.is_empty()
+    if !projectless
+        && check_projects.is_empty()
         && let Ok(cwd) = env::current_dir()
         && !engine::is_plugin_dir(&cwd)
     {
@@ -422,6 +518,10 @@ fn validate_cli_project_and_state_args(args: &[String]) -> Result<(), String> {
         && env::var_os("APPSEC_STATE_DIR").is_some_and(|v| !v.is_empty())
     {
         let _ = engine::validate_portfolio_state_dir(&check_projects, None)?;
+    }
+
+    for out_raw in &parsed.out_paths {
+        let _ = mcp::validate_cli_out_path(out_raw, &check_projects, &parsed.state_dirs)?;
     }
 
     Ok(())
@@ -454,15 +554,15 @@ fn passthrough_appsec(args: &[String]) -> Result<i32, String> {
 
 pub fn dispatch(args: &[String]) -> Result<i32, String> {
     let Some(first) = args.first().map(String::as_str) else {
-        print!("{}", usage());
+        write_stdout(usage())?;
         return Ok(0);
     };
     if matches!(first, "-h" | "--help" | "help") {
-        print!("{}", usage());
+        write_stdout(usage())?;
         return Ok(0);
     }
     if matches!(first, "-V" | "--version" | "version") {
-        println!("appsec-cockpit {}", env!("CARGO_PKG_VERSION"));
+        write_stdout(&format!("appsec-cockpit {}\n", env!("CARGO_PKG_VERSION")))?;
         return Ok(0);
     }
     let rest = &args[1..];
@@ -655,5 +755,195 @@ mod tests {
             .is_ok()
         );
         assert!(!inside_state.exists());
+    }
+
+    #[test]
+    fn cli_out_custody_projectless_subcommands_and_help_bypass_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("repo");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let non_git = tmp.path().join("non-git");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let outside_state = tmp.path().join("state");
+        let outside_out = tmp.path().join("report.sarif");
+        let inside_out = proj.join("report.sarif");
+        let git_out = proj.join(".git").join("config");
+        let ssh_out = tmp.path().join(".ssh").join("id_rsa");
+        let inside_state = proj.join(".appsec-state");
+        let in_state_out = outside_state.join("cockpit.db");
+
+        let proj_s = proj.to_str().unwrap();
+        let state_s = outside_state.to_str().unwrap();
+        let out_ok_s = outside_out.to_str().unwrap();
+
+        // `--out` / `--out=` custody on passthrough appsec commands.
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "export",
+                "--project",
+                proj_s,
+                "--state-dir",
+                state_s,
+                "--out",
+                out_ok_s,
+            ]))
+            .is_ok()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "export",
+                "--project",
+                proj_s,
+                &format!("--out={}", inside_out.to_str().unwrap()),
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "export",
+                "--project",
+                proj_s,
+                "--out",
+                git_out.to_str().unwrap(),
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "export",
+                "--project",
+                proj_s,
+                "--out",
+                ssh_out.to_str().unwrap(),
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "export",
+                "--project",
+                proj_s,
+                "--state-dir",
+                state_s,
+                "--out",
+                in_state_out.to_str().unwrap(),
+            ]))
+            .is_err()
+        );
+
+        let mock_env =
+            crate::engine::env::mock::MockEnv::new(&proj, &tmp.path().join("bin").join("cockpit"));
+        assert!(
+            mcp::validate_cli_out_path_with_env(
+                "relative.sarif",
+                std::slice::from_ref(&proj),
+                &[],
+                &mock_env
+            )
+            .is_err()
+        );
+        assert!(
+            mcp::validate_cli_out_path_with_env(
+                out_ok_s,
+                std::slice::from_ref(&proj),
+                &[state_s.to_string()],
+                &mock_env
+            )
+            .is_ok()
+        );
+
+        // Projectless subcommands and git ancestor detection.
+        assert!(!has_git_repo_ancestor(&non_git));
+        assert!(has_git_repo_ancestor(&proj));
+        let nested = proj.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(has_git_repo_ancestor(&nested));
+
+        assert!(is_projectless_appsec_subcommand(
+            &parse_appsec_passthrough_args(&s(&["sync-threat-intel"])).unwrap()
+        ));
+        assert!(is_projectless_appsec_subcommand(
+            &parse_appsec_passthrough_args(&s(&["retry-integrations"])).unwrap()
+        ));
+        assert!(is_projectless_appsec_subcommand(
+            &parse_appsec_passthrough_args(&s(&["ci-init"])).unwrap()
+        ));
+        assert!(is_projectless_appsec_subcommand(
+            &parse_appsec_passthrough_args(&s(&["poll-integrations", "--state-dir", state_s]))
+                .unwrap()
+        ));
+        assert!(!is_projectless_appsec_subcommand(
+            &parse_appsec_passthrough_args(&s(&["poll-integrations"])).unwrap()
+        ));
+        assert!(!is_projectless_appsec_subcommand(
+            &parse_appsec_passthrough_args(&s(&["scan"])).unwrap()
+        ));
+        assert!(
+            validate_cli_project_and_state_args(&s(&["sync-threat-intel", "--state-dir", state_s]))
+                .is_ok()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&["ci-init", "--state-dir", state_s])).is_ok()
+        );
+
+        // Unlisted flag before `--help`, value-flag consuming `--help`, `--` before `--help`, and `-x`.
+        let inside_s = inside_state.to_str().unwrap();
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "scan",
+                "--unlisted",
+                "--help",
+                "--state-dir",
+                inside_s,
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "scan",
+                "--format",
+                "--help",
+                "--state-dir",
+                inside_s,
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "scan",
+                "--state-dir",
+                inside_s,
+                "--",
+                "--help",
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_cli_project_and_state_args(&s(&[
+                "scan",
+                "--unlisted",
+                "--",
+                "--state-dir",
+                inside_s,
+            ]))
+            .is_err()
+        );
+        assert!(validate_cli_project_and_state_args(&s(&["scan", "--project", "-x"])).is_err());
+        assert!(validate_cli_project_and_state_args(&s(&["scan", "--state-dir=-bad"])).is_err());
+        assert!(validate_cli_project_and_state_args(&s(&["scan", "--out", "-x"])).is_err());
+        assert!(validate_cli_project_and_state_args(&s(&["scan", "--out=-x"])).is_err());
+        assert!(validate_flag_value_token("--out", "ok\0bad").is_err());
+        assert!(cmd_status(&s(&["--project", "-x"])).is_err());
+
+        // `cmd_mcp --help` must not eagerly validate `--project`.
+        assert_eq!(
+            cmd_mcp(&s(&[
+                "--project",
+                "/definitely/missing/project/dir",
+                "--help"
+            ]))
+            .unwrap(),
+            0
+        );
     }
 }

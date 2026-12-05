@@ -105,6 +105,9 @@ pub fn canonical_tool_name(name: &str) -> &str {
 }
 
 /// Exact 14 model-visible `appsec_*` MCP tools plus 4 app-only UI helpers advertised via `tools/list`.
+/// Annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) reflect target-repository
+/// mutability and remote scanning/network intent; external state writes and one-time `infra-engine`
+/// provisioning remain strictly isolated outside target repositories.
 pub fn tools_list() -> Vec<Value> {
     vec![
         tool_spec(ToolMetaCfg {
@@ -185,11 +188,11 @@ pub fn tools_list() -> Vec<Value> {
             properties: json!({
                 "project": {"type": "string", "description": "Existing target project root directory."},
                 "state_dir": {"type": "string", "description": "Optional external state directory outside project."},
-                "probe_live": {"type": "boolean", "description": "Execute isolated JSON-RPC stdio probes against allowlisted servers."},
-                "no_sandbox": {"type": "boolean", "description": "Force static_fallback mode without OS sandbox probes."},
-                "stdio_allowlist": {"type": "array", "items": {"type": "string"}, "description": "Allowlisted MCP server names for live stdio probing."},
-                "families": {"type": "array", "items": {"type": "string"}, "description": "Optional red-team probe families."},
-                "target_servers": {"type": "array", "items": {"type": "string"}, "description": "Optional target MCP server names."},
+                "probe_live": {"type": "boolean", "description": "Execute isolated JSON-RPC stdio probes against allowlisted servers (requires non-empty `stdio_allowlist`; cannot be combined with `no_sandbox: true`)."},
+                "no_sandbox": {"type": "boolean", "description": "Force static_fallback mode without OS sandbox probes (cannot be combined with `probe_live: true` or `stdio_allowlist`)."},
+                "stdio_allowlist": {"type": "array", "items": {"type": "string"}, "description": "Allowlisted MCP server names for live stdio probing (required and non-empty when `probe_live: true`; forbidden when `probe_live` is false or `no_sandbox` is true; entries must not contain `*` or `,`)."},
+                "families": {"type": "array", "items": {"type": "string"}, "description": "Optional red-team probe families (entries must not contain `,`)."},
+                "target_servers": {"type": "array", "items": {"type": "string"}, "description": "Optional target MCP server names (entries must not contain `,`)."},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Sandbox timeout in seconds (1-30)."},
                 "summary_only": {"type": "boolean", "description": "Return summary metadata without full probe rows."},
                 "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Filter probes to severity >= threshold when severity is present."},
@@ -471,7 +474,7 @@ pub fn tools_list() -> Vec<Value> {
                 "asvs_version": {"type": "string", "enum": ["asvs_v4", "asvs_v5", "v4", "v5", "4", "5", "4.0", "5.0"], "description": "OWASP ASVS version alias when kind=crosswalk."},
                 "framework": {"type": "string", "enum": ["nist_ssdf", "pci_dss_v4", "soc2", "iso_27001", "all"], "description": "Compliance framework filter when kind=crosswalk."},
                 "status": {"type": "string", "enum": ["all", "satisfied", "partial", "gap", "not_tested", "fail", "warn", "pass", "info", "vulnerable", "blocked"], "description": "Control/check status filter when kind=crosswalk, domain_audit, or redteam."},
-                "sort": {"type": "string", "enum": ["default", "none", "severity", "rule", "file", "risk", "location", "key", "git", "severity_desc", "severity_asc", "risk_desc", "risk_asc", "rule_asc", "rule_desc", "file_asc", "file_desc", "location_asc", "location_desc", "key_asc", "key_desc", "git_asc", "git_desc", "open_desc", "asvs_asc", "name_asc", "sla_desc", "kev_desc"], "description": "Optional sort field (optionally suffixed with _asc or _desc) applied before slicing."},
+                "sort": {"type": "string", "enum": ["default", "none", "severity", "rule", "file", "risk", "location", "key", "git", "open", "asvs", "name", "sla", "kev", "severity_desc", "severity_asc", "risk_desc", "risk_asc", "rule_asc", "rule_desc", "file_asc", "file_desc", "location_asc", "location_desc", "key_asc", "key_desc", "git_asc", "git_desc", "open_asc", "open_desc", "asvs_asc", "asvs_desc", "name_asc", "name_desc", "sla_asc", "sla_desc", "kev_asc", "kev_desc"], "description": "Optional sort field (optionally suffixed with _asc or _desc) applied before slicing."},
                 "sort_dir": {"type": "string", "enum": ["asc", "desc"], "description": "Optional sort direction when `sort` omits `_asc`/`_desc`."},
                 "offset": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "Zero-based pagination offset (default: 0)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Page size (default: 50, max: 200)."}
@@ -516,24 +519,24 @@ pub fn tools_list() -> Vec<Value> {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "string", "minLength": 1},
-                            "name": {"type": "string", "minLength": 1},
+                            "id": {"type": "string", "minLength": 1, "maxLength": 256},
+                            "name": {"type": "string", "minLength": 1, "maxLength": 256},
                             "builtin": {"type": "boolean"},
                             "projectScoped": {"type": "boolean"},
-                            "project": {"type": "string"},
-                            "severity": {"type": "string"},
-                            "triage": {"type": "string"},
+                            "project": {"type": "string", "maxLength": 4096},
+                            "severity": {"type": "string", "maxLength": 64},
+                            "triage": {"type": "string", "maxLength": 64},
                             "triageFlags": {
                                 "type": "object",
                                 "properties": {
                                     "kev": {"type": "boolean"},
                                     "sla_breached": {"type": "boolean"},
                                     "regressed": {"type": "boolean"},
-                                    "vex": {"type": "string"}
+                                    "vex": {"type": "string", "maxLength": 64}
                                 },
                                 "additionalProperties": true
                             },
-                            "search": {"type": "string"}
+                            "search": {"type": "string", "maxLength": 4096}
                         },
                         "required": ["id", "name"],
                         "additionalProperties": true
@@ -545,15 +548,33 @@ pub fn tools_list() -> Vec<Value> {
                     "properties": {
                         "fail_on": {"type": "string", "enum": ["", "critical", "high", "medium", "low"]},
                         "fail_on_kev": {"type": "boolean"},
-                        "fail_on_epss": {"description": "Optional EPSS threshold string or number."},
+                        "fail_on_epss": {
+                            "anyOf": [
+                                {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                                {"type": "string", "maxLength": 64}
+                            ],
+                            "description": "Optional EPSS threshold string or number."
+                        },
                         "fail_on_sla_breach": {"type": "boolean"},
-                        "deny_license": {"description": "Denied SPDX license string or array."},
-                        "max_open": {"description": "Optional maximum open findings string or integer."},
-                        "baseline": {"type": "string"},
+                        "deny_license": {
+                            "anyOf": [
+                                {"type": "string", "maxLength": 1024},
+                                {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}, "maxItems": 64}
+                            ],
+                            "description": "Denied SPDX license string or array."
+                        },
+                        "max_open": {
+                            "anyOf": [
+                                {"type": "integer", "minimum": 0, "maximum": 2147483647},
+                                {"type": "string", "maxLength": 32}
+                            ],
+                            "description": "Optional maximum open findings string or integer."
+                        },
+                        "baseline": {"type": "string", "maxLength": 4096},
                         "new_only": {"type": "boolean"},
-                        "base": {"type": "string"},
-                        "target": {"type": "string"},
-                        "vex": {"type": "string"},
+                        "base": {"type": "string", "maxLength": 256},
+                        "target": {"type": "string", "maxLength": 256},
+                        "vex": {"type": "string", "maxLength": 4096},
                         "ignore_vex_not_affected": {"type": "boolean"}
                     },
                     "additionalProperties": false
@@ -605,9 +626,62 @@ fn json_int_bound(v: &Value) -> Option<i128> {
         .or_else(|| v.as_u64().map(i128::from))
 }
 
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() && c != '\t')
+}
+
+fn validate_no_control_chars(key: &str, val: &Value) -> Result<(), String> {
+    match val {
+        Value::String(s) => {
+            if has_control_chars(s) {
+                return Err(format!(
+                    "Argument `{key}` contains invalid control characters."
+                ));
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_no_control_chars(&format!("{key}[{idx}]"), item)?;
+            }
+        }
+        Value::Object(map) => {
+            for (sub_k, sub_v) in map {
+                if has_control_chars(sub_k) {
+                    return Err(format!(
+                        "Property name `{key}.{sub_k}` contains invalid control characters."
+                    ));
+                }
+                validate_no_control_chars(&format!("{key}.{sub_k}"), sub_v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(), String> {
     if val.is_null() {
         return Err(format!("Argument `{key}` must not be null."));
+    }
+    if let Some(variants) = prop.get("anyOf").and_then(Value::as_array) {
+        if !variants
+            .iter()
+            .any(|sub| validate_value_against_prop(key, val, sub).is_ok())
+        {
+            return Err(format!(
+                "Argument `{key}` does not match any allowed schema variant."
+            ));
+        }
+    } else if let Some(variants) = prop.get("oneOf").and_then(Value::as_array) {
+        let matches = variants
+            .iter()
+            .filter(|sub| validate_value_against_prop(key, val, sub).is_ok())
+            .count();
+        if matches != 1 {
+            return Err(format!(
+                "Argument `{key}` must match exactly one allowed schema variant."
+            ));
+        }
     }
     let expected_type = prop.get("type").and_then(Value::as_str);
     match expected_type {
@@ -637,7 +711,7 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
                     "Argument `{key}` must be at most {max_len} characters."
                 ));
             }
-            if s.contains('\0') || s.contains('\n') || s.contains('\r') {
+            if has_control_chars(s) {
                 return Err(format!(
                     "Argument `{key}` contains invalid control characters."
                 ));
@@ -702,22 +776,32 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
                     let item_key = format!("{key}[{idx}]");
                     validate_value_against_prop(&item_key, item, items_schema)?;
                 }
+            } else {
+                validate_no_control_chars(key, val)?;
             }
         }
         Some("object") => {
             let map = val
                 .as_object()
                 .ok_or_else(|| format!("Argument `{key}` must be a JSON object."))?;
-            if let Some(sub_props) = prop.get("properties").and_then(Value::as_object) {
-                let disallow_extra =
-                    prop.get("additionalProperties").and_then(Value::as_bool) == Some(false);
-                for (sub_k, sub_v) in map {
-                    if let Some(sub_schema) = sub_props.get(sub_k) {
-                        let sub_key = format!("{key}.{sub_k}");
-                        validate_value_against_prop(&sub_key, sub_v, sub_schema)?;
-                    } else if disallow_extra {
-                        return Err(format!("Unknown property `{key}.{sub_k}`."));
-                    }
+            let sub_props = prop.get("properties").and_then(Value::as_object);
+            let extra_schema = prop.get("additionalProperties");
+            let disallow_extra = extra_schema.and_then(Value::as_bool) == Some(false);
+            for (sub_k, sub_v) in map {
+                if has_control_chars(sub_k) {
+                    return Err(format!(
+                        "Property name `{key}.{sub_k}` contains invalid control characters."
+                    ));
+                }
+                let sub_key = format!("{key}.{sub_k}");
+                if let Some(sub_schema) = sub_props.and_then(|p| p.get(sub_k)) {
+                    validate_value_against_prop(&sub_key, sub_v, sub_schema)?;
+                } else if disallow_extra {
+                    return Err(format!("Unknown property `{key}.{sub_k}`."));
+                } else if let Some(add_schema) = extra_schema.filter(|s| s.is_object()) {
+                    validate_value_against_prop(&sub_key, sub_v, add_schema)?;
+                } else {
+                    validate_no_control_chars(&sub_key, sub_v)?;
                 }
             }
             if let Some(req) = prop.get("required").and_then(Value::as_array) {
@@ -741,13 +825,7 @@ fn validate_value_against_prop(key: &str, val: &Value, prop: &Value) -> Result<(
             }
         }
         _ => {
-            if let Some(s) = val.as_str()
-                && (s.contains('\0') || s.contains('\n') || s.contains('\r'))
-            {
-                return Err(format!(
-                    "Argument `{key}` contains invalid control characters."
-                ));
-            }
+            validate_no_control_chars(key, val)?;
         }
     }
 
@@ -836,6 +914,19 @@ pub fn validate_args(spec: &Value, input: &Value) -> Result<(), String> {
                 return Err(
                     "Argument `stdio_allowlist` is required when `probe_live: true`.".to_string(),
                 );
+            }
+            for list_key in ["families", "target_servers"] {
+                if let Some(arr) = obj.get(list_key).and_then(Value::as_array) {
+                    for item in arr {
+                        let s = item.as_str().map(str::trim).unwrap_or("");
+                        if s.is_empty() || s.contains(',') {
+                            return Err(format!(
+                                "Argument `{list_key}` entries must be non-empty values without `,`."
+                            ));
+                        }
+                        reject_flag_injection(list_key, s)?;
+                    }
+                }
             }
         }
         Some("appsec_verify_fix") => {
@@ -1316,5 +1407,117 @@ mod tests {
         assert!(validate_args(vf, &json!({ "project": "/tmp" })).is_err());
         assert!(validate_args(vf, &json!({ "project": "/tmp", "rule_id": "R1" })).is_err());
         assert!(validate_args(vf, &json!({ "project": "/tmp", "finding_id": "f1" })).is_ok());
+    }
+
+    #[test]
+    fn schema_gate_policy_anyof_recursive_controls_sort_tokens_and_redteam_commas() {
+        let list = tools_list();
+        let ui_set = list
+            .iter()
+            .find(|t| t["name"] == UI_STATE_SET_TOOL_NAME)
+            .unwrap();
+
+        // `gatePolicy` anyOf: typed numbers/arrays AND bounded UI strings.
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on_epss": 0.5 } })).is_ok());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on_epss": "0.5" } })).is_ok());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on_epss": 1.5 } })).is_err());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "fail_on_epss": true } })).is_err());
+
+        assert!(
+            validate_args(
+                ui_set,
+                &json!({ "gatePolicy": { "deny_license": ["MIT", "GPL-3.0"] } })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_args(
+                ui_set,
+                &json!({ "gatePolicy": { "deny_license": "MIT, GPL-3.0" } })
+            )
+            .is_ok()
+        );
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "deny_license": 42 } })).is_err());
+
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "max_open": 10 } })).is_ok());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "max_open": "10" } })).is_ok());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "max_open": -1 } })).is_err());
+        assert!(validate_args(ui_set, &json!({ "gatePolicy": { "max_open": {} } })).is_err());
+
+        // Recursive control-character checks across nested `additionalProperties: true` objects/arrays/keys.
+        assert!(validate_args(ui_set, &json!({ "uiPrefs": { "bad\nkey": "ok" } })).is_err());
+        assert!(
+            validate_args(
+                ui_set,
+                &json!({ "uiPrefs": { "nested": { "msg": "bad\x07" } } })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ui_set,
+                &json!({ "uiPrefs": { "arr": ["ok", "bad\u{0000}"] } })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                ui_set,
+                &json!({ "savedPresets": [{ "id": "p1", "name": "Ok", "nested": { "k": "v\x1b" } }] })
+            )
+            .is_err()
+        );
+
+        // `appsec_ui_findings_page` accepts all 10 handler-supported `sort` tokens.
+        let ui_page = list
+            .iter()
+            .find(|t| t["name"] == UI_PAGE_TOOL_NAME)
+            .unwrap();
+        for tok in [
+            "open",
+            "open_asc",
+            "asvs",
+            "asvs_desc",
+            "name",
+            "name_desc",
+            "sla",
+            "sla_asc",
+            "kev",
+            "kev_asc",
+        ] {
+            assert!(
+                validate_args(ui_page, &json!({ "sort": tok })).is_ok(),
+                "expected sort token `{tok}` to be accepted"
+            );
+        }
+        assert!(validate_args(ui_page, &json!({ "sort": "bogus_sort" })).is_err());
+
+        // `appsec_redteam` rejects commas in `families` and `target_servers` elements.
+        let rt = list.iter().find(|t| t["name"] == "appsec_redteam").unwrap();
+        assert!(
+            validate_args(
+                rt,
+                &json!({ "project": "/tmp", "families": ["injection,ssrf"] })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                rt,
+                &json!({ "project": "/tmp", "target_servers": ["srv1,srv2"] })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_args(
+                rt,
+                &json!({
+                    "project": "/tmp",
+                    "families": ["injection", "ssrf"],
+                    "target_servers": ["srv1", "srv2"]
+                })
+            )
+            .is_ok()
+        );
     }
 }

@@ -18,6 +18,8 @@ fn cache_path_key(path: &Path) -> String {
 
 pub(super) const MAX_STRUCTURED_BYTES: usize = 768 * 1024;
 pub(super) const MAX_CACHE_ENTRIES: usize = 16;
+const MAX_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CROSSWALKS_PER_ENTRY: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(super) enum CacheKind<'a> {
@@ -63,6 +65,8 @@ pub(super) struct CachedEntry {
     pub domain_audit_cached_at: Option<String>,
     pub redteam: Option<Value>,
     pub redteam_cached_at: Option<String>,
+    crosswalk_order: Vec<String>,
+    approx_bytes: usize,
 }
 
 impl CachedEntry {
@@ -71,12 +75,35 @@ impl CachedEntry {
         versions.sort();
         versions
     }
+
+    fn recompute_bytes(&mut self) -> usize {
+        let mut total = 0usize;
+        for slot in [
+            &self.scan_or_gate,
+            &self.sarif,
+            &self.gate,
+            &self.portfolio,
+            &self.domain_audit,
+            &self.redteam,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            total = total.saturating_add(json_byte_len(slot));
+        }
+        for cw in self.crosswalks.values() {
+            total = total.saturating_add(json_byte_len(&cw.payload));
+        }
+        self.approx_bytes = total;
+        total
+    }
 }
 
 #[derive(Default)]
 struct SessionCache {
     order: Vec<CacheKey>,
     entries: HashMap<CacheKey, CachedEntry>,
+    total_bytes: usize,
     latest_scan_key: Option<CacheKey>,
     latest_portfolio_key: Option<CacheKey>,
     latest_crosswalk_key: Option<CacheKey>,
@@ -210,25 +237,38 @@ impl SessionCache {
         self.order.push(key.clone());
     }
 
+    fn evict_key(&mut self, oldest: &CacheKey) {
+        if let Some(removed) = self.entries.remove(oldest) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+        if self.latest_scan_key.as_ref() == Some(oldest) {
+            self.latest_scan_key = None;
+        }
+        if self.latest_portfolio_key.as_ref() == Some(oldest) {
+            self.latest_portfolio_key = None;
+        }
+        if self.latest_crosswalk_key.as_ref() == Some(oldest) {
+            self.latest_crosswalk_key = None;
+        }
+        if self.latest_domain_audit_key.as_ref() == Some(oldest) {
+            self.latest_domain_audit_key = None;
+        }
+        if self.latest_redteam_key.as_ref() == Some(oldest) {
+            self.latest_redteam_key = None;
+        }
+    }
+
     fn evict_lru_if_full(&mut self) {
         while self.order.len() >= MAX_CACHE_ENTRIES {
             let oldest = self.order.remove(0);
-            self.entries.remove(&oldest);
-            if self.latest_scan_key.as_ref() == Some(&oldest) {
-                self.latest_scan_key = None;
-            }
-            if self.latest_portfolio_key.as_ref() == Some(&oldest) {
-                self.latest_portfolio_key = None;
-            }
-            if self.latest_crosswalk_key.as_ref() == Some(&oldest) {
-                self.latest_crosswalk_key = None;
-            }
-            if self.latest_domain_audit_key.as_ref() == Some(&oldest) {
-                self.latest_domain_audit_key = None;
-            }
-            if self.latest_redteam_key.as_ref() == Some(&oldest) {
-                self.latest_redteam_key = None;
-            }
+            self.evict_key(&oldest);
+        }
+    }
+
+    fn evict_to_byte_budget(&mut self) {
+        while self.order.len() > 1 && self.total_bytes > MAX_CACHE_TOTAL_BYTES {
+            let oldest = self.order.remove(0);
+            self.evict_key(&oldest);
         }
     }
 
@@ -291,76 +331,95 @@ impl SessionCache {
             self.evict_lru_if_full();
         }
         self.touch(&key);
-        let entry = self
-            .entries
-            .entry(key.clone())
-            .or_insert_with(|| CachedEntry {
-                state_dir: sd_key,
-                project: proj_opt.clone(),
-                ..CachedEntry::default()
-            });
-        if proj_opt.is_some() {
-            entry.project = proj_opt;
-        }
-        match kind {
-            CacheKind::Scan => {
-                entry.scan_or_gate = Some(payload.clone());
-                entry.scan_source_tool = Some("appsec_scan".to_string());
-                entry.scan_cached_at = Some(now_iso);
-                self.latest_scan_key = Some(key);
+        let old_bytes = self.entries.get(&key).map_or(0, |e| e.approx_bytes);
+        let new_bytes = {
+            let entry = self
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| CachedEntry {
+                    state_dir: sd_key,
+                    project: proj_opt.clone(),
+                    ..CachedEntry::default()
+                });
+            if proj_opt.is_some() {
+                entry.project = proj_opt;
             }
-            CacheKind::Sarif => {
-                entry.sarif = Some(payload.clone());
-                entry.sarif_cached_at = Some(now_iso.clone());
-                if entry.scan_or_gate.is_none()
-                    || entry.scan_source_tool.as_deref() == Some("appsec_scan_sarif")
-                {
-                    entry.scan_or_gate =
-                        Some(sarif_to_findings_summary(payload, state_dir, project));
-                    entry.scan_source_tool = Some("appsec_scan_sarif".to_string());
+            match kind {
+                CacheKind::Scan => {
+                    entry.scan_or_gate = Some(payload.clone());
+                    entry.scan_source_tool = Some("appsec_scan".to_string());
                     entry.scan_cached_at = Some(now_iso);
                     self.latest_scan_key = Some(key);
                 }
-            }
-            CacheKind::Gate => {
-                entry.gate = Some(payload.clone());
-                entry.gate_cached_at = Some(now_iso.clone());
-                let has_findings = payload.get("findings").and_then(Value::as_array).is_some();
-                if entry.scan_or_gate.is_none() || has_findings {
-                    entry.scan_or_gate = Some(payload.clone());
-                    entry.scan_source_tool = Some("appsec_gate".to_string());
-                    entry.scan_cached_at = Some(now_iso);
+                CacheKind::Sarif => {
+                    entry.sarif = Some(payload.clone());
+                    entry.sarif_cached_at = Some(now_iso.clone());
+                    if entry.scan_or_gate.is_none()
+                        || entry.scan_source_tool.as_deref() == Some("appsec_scan_sarif")
+                    {
+                        entry.scan_or_gate =
+                            Some(sarif_to_findings_summary(payload, state_dir, project));
+                        entry.scan_source_tool = Some("appsec_scan_sarif".to_string());
+                        entry.scan_cached_at = Some(now_iso);
+                        self.latest_scan_key = Some(key);
+                    }
                 }
-                self.latest_scan_key = Some(key);
+                CacheKind::Gate => {
+                    entry.gate = Some(payload.clone());
+                    entry.gate_cached_at = Some(now_iso.clone());
+                    let has_findings = payload.get("findings").and_then(Value::as_array).is_some();
+                    if entry.scan_or_gate.is_none() || has_findings {
+                        entry.scan_or_gate = Some(payload.clone());
+                        entry.scan_source_tool = Some("appsec_gate".to_string());
+                        entry.scan_cached_at = Some(now_iso);
+                    }
+                    self.latest_scan_key = Some(key);
+                }
+                CacheKind::Portfolio => {
+                    entry.portfolio = Some(payload.clone());
+                    entry.portfolio_cached_at = Some(now_iso);
+                    self.latest_portfolio_key = Some(key);
+                }
+                CacheKind::Crosswalk(std_ver) => {
+                    let ver = std_ver.to_string();
+                    if let Some(pos) = entry.crosswalk_order.iter().position(|v| v == &ver) {
+                        entry.crosswalk_order.remove(pos);
+                    }
+                    while entry.crosswalk_order.len() >= MAX_CROSSWALKS_PER_ENTRY {
+                        let evicted_ver = entry.crosswalk_order.remove(0);
+                        entry.crosswalks.remove(&evicted_ver);
+                    }
+                    entry.crosswalk_order.push(ver.clone());
+                    entry.crosswalks.insert(
+                        ver.clone(),
+                        CachedCrosswalk {
+                            standard_version: ver.clone(),
+                            payload: payload.clone(),
+                            cached_at: now_iso,
+                        },
+                    );
+                    entry.latest_crosswalk_version = Some(ver);
+                    self.latest_crosswalk_key = Some(key);
+                }
+                CacheKind::DomainAudit => {
+                    entry.domain_audit = Some(payload.clone());
+                    entry.domain_audit_cached_at = Some(now_iso);
+                    self.latest_domain_audit_key = Some(key);
+                }
+                CacheKind::Redteam => {
+                    entry.redteam = Some(payload.clone());
+                    entry.redteam_cached_at = Some(now_iso);
+                    self.latest_redteam_key = Some(key);
+                }
             }
-            CacheKind::Portfolio => {
-                entry.portfolio = Some(payload.clone());
-                entry.portfolio_cached_at = Some(now_iso);
-                self.latest_portfolio_key = Some(key);
-            }
-            CacheKind::Crosswalk(std_ver) => {
-                let ver = std_ver.to_string();
-                entry.crosswalks.insert(
-                    ver.clone(),
-                    CachedCrosswalk {
-                        standard_version: ver.clone(),
-                        payload: payload.clone(),
-                        cached_at: now_iso,
-                    },
-                );
-                entry.latest_crosswalk_version = Some(ver);
-                self.latest_crosswalk_key = Some(key);
-            }
-            CacheKind::DomainAudit => {
-                entry.domain_audit = Some(payload.clone());
-                entry.domain_audit_cached_at = Some(now_iso);
-                self.latest_domain_audit_key = Some(key);
-            }
-            CacheKind::Redteam => {
-                entry.redteam = Some(payload.clone());
-                entry.redteam_cached_at = Some(now_iso);
-                self.latest_redteam_key = Some(key);
-            }
+            entry.recompute_bytes()
+        };
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if self.total_bytes > MAX_CACHE_TOTAL_BYTES {
+            self.evict_to_byte_budget();
         }
     }
 
@@ -555,7 +614,8 @@ impl SessionCache {
             if hit.is_some() {
                 return hit;
             }
-            // Explicit `state_dir` or project-scoped queries must NEVER fall back across other `state_dir`s.
+            // Project-scoped queries and callers disabling fallback (`allow_latest_fallback == false`)
+            // must never fall back across other `state_dir`s.
             if proj_str.is_some() || !allow_latest_fallback {
                 return None;
             }
@@ -811,8 +871,11 @@ impl FilterArgs {
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
-            .map(|n| n as usize);
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
         Self {
             summary_only,
             min_sev,
@@ -1113,7 +1176,7 @@ struct ByteCounter(usize);
 
 impl std::io::Write for ByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
+        self.0 = self.0.saturating_add(buf.len());
         Ok(buf.len())
     }
 
@@ -1601,9 +1664,13 @@ fn clear_root_arrays_matching(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    for (key, _) in &oversized_entries {
-        if json_byte_len(&Value::Object(obj.clone())) <= max_bytes {
-            break;
+    let mut cur_bytes = json_map_byte_len(obj);
+    for (key, entry_bytes) in &oversized_entries {
+        if cur_bytes <= max_bytes {
+            cur_bytes = json_map_byte_len(obj);
+            if cur_bytes <= max_bytes {
+                break;
+            }
         }
         if let Some(len) = obj.get(key).and_then(Value::as_array).map(Vec::len)
             && len > 0
@@ -1619,6 +1686,7 @@ fn clear_root_arrays_matching(
             total_dropped = total_dropped.saturating_add(len as u64);
             obj.insert("dropped_items".to_string(), json!(total_dropped));
             dropped_arrays.insert(key.clone(), json!(len));
+            cur_bytes = cur_bytes.saturating_sub(entry_bytes.saturating_sub(96));
         }
     }
     if !dropped_arrays.is_empty() {
@@ -1650,76 +1718,132 @@ fn shrink_nested_arrays_recursive(val: &mut Value) -> bool {
 }
 
 fn prune_oversized_nested_fields(val: &mut Value, max_bytes: usize) {
-    // Iteratively remove largest non-essential sub-keys from nested objects, then from root if needed.
-    while json_byte_len(val) > max_bytes {
-        let Some(root) = val.as_object_mut() else {
-            break;
-        };
-        let mut dropped_nested = false;
-        let largest_sub = root
-            .iter()
-            .filter_map(|(k, v)| {
-                v.as_object()
-                    .map(|m| (k.clone(), m.len(), json_byte_len(v)))
-            })
-            .filter(|(k, len, _)| k != "severity_counts" && *len > 0)
-            .max_by_key(|a| a.2)
-            .map(|(k, _, _)| k);
-        if let Some(sub_key) = largest_sub
-            && let Some(sub_obj) = root.get_mut(&sub_key).and_then(Value::as_object_mut)
-            && let Some(victim) = sub_obj
+    let mut cur_bytes = json_byte_len(val);
+    if cur_bytes <= max_bytes {
+        return;
+    }
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+
+    // 1. Remove largest non-essential sub-keys from nested objects in batches proportional to excess bytes.
+    let mut sub_objs: Vec<(String, usize)> = root
+        .iter()
+        .filter_map(|(k, v)| {
+            v.as_object()
+                .filter(|m| k != "severity_counts" && !m.is_empty())
+                .map(|m| (k.clone(), json_map_byte_len(m)))
+        })
+        .collect();
+    sub_objs.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    for (sub_key, _) in sub_objs {
+        if cur_bytes <= max_bytes {
+            return;
+        }
+        while cur_bytes > max_bytes {
+            let excess = cur_bytes - max_bytes;
+            let Some(sub_obj) = root.get_mut(&sub_key).and_then(Value::as_object_mut) else {
+                break;
+            };
+            if sub_obj.is_empty() {
+                break;
+            }
+            let mut children: Vec<(String, usize)> = sub_obj
                 .iter()
-                .max_by_key(|(_, v)| json_byte_len(v))
-                .map(|(k, _)| k.clone())
-        {
-            sub_obj.remove(&victim);
-            dropped_nested = true;
-        }
-        if dropped_nested {
+                .map(|(ck, cv)| {
+                    let est = json_str_len(ck)
+                        .saturating_add(2)
+                        .saturating_add(json_byte_len(cv));
+                    (ck.clone(), est)
+                })
+                .collect();
+            children.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let mut dropped_est = 0usize;
+            let mut dropped_any = false;
+            for (ck, cbytes) in children {
+                if dropped_est >= excess {
+                    break;
+                }
+                if sub_obj.remove(&ck).is_some() {
+                    dropped_est = dropped_est.saturating_add(cbytes);
+                    dropped_any = true;
+                }
+            }
+            if !dropped_any {
+                break;
+            }
             root.insert("truncated".to_string(), json!(true));
-            continue;
+            cur_bytes = json_map_byte_len(root);
         }
-        let preserved = |k: &str| {
-            matches!(
-                k,
-                "ok" | "blocked"
-                    | "gate_passed"
-                    | "exit_code"
-                    | "project"
-                    | "state_dir"
-                    | "truncated"
-                    | "payload_trimmed"
-                    | "findings_count"
-                    | "total_findings"
-                    | "returned_findings"
-                    | "violations_count"
-                    | "projects_total"
-                    | "severity_counts"
-            )
-        };
-        let root_victim = root
-            .iter()
-            .filter(|(k, _)| !preserved(k))
-            .max_by_key(|(_, v)| json_byte_len(v))
-            .map(|(k, _)| k.clone());
-        if let Some(victim) = root_victim {
-            root.remove(&victim);
+    }
+
+    if cur_bytes <= max_bytes {
+        return;
+    }
+
+    // 2. Batch-prune non-preserved root keys, then preserved keys (except `truncated` / `payload_trimmed`).
+    let is_preserved = |k: &str| {
+        matches!(
+            k,
+            "ok" | "blocked"
+                | "gate_passed"
+                | "exit_code"
+                | "project"
+                | "state_dir"
+                | "version"
+                | "sarif_results_truncated"
+                | "truncated"
+                | "payload_trimmed"
+                | "findings_count"
+                | "total_findings"
+                | "returned_findings"
+                | "violations_count"
+                | "projects_total"
+                | "severity_counts"
+        )
+    };
+
+    for allow_preserved in [false, true] {
+        while cur_bytes > max_bytes {
+            let excess = cur_bytes - max_bytes;
+            let mut candidates: Vec<(String, usize)> = root
+                .iter()
+                .filter(|(k, _)| {
+                    if allow_preserved {
+                        !matches!(k.as_str(), "truncated" | "payload_trimmed")
+                    } else {
+                        !is_preserved(k)
+                    }
+                })
+                .map(|(k, v)| {
+                    let est = json_str_len(k)
+                        .saturating_add(2)
+                        .saturating_add(json_byte_len(v));
+                    (k.clone(), est)
+                })
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let mut dropped_est = 0usize;
+            let mut dropped_any = false;
+            for (k, bytes) in candidates {
+                if dropped_est >= excess {
+                    break;
+                }
+                if root.remove(&k).is_some() {
+                    dropped_est = dropped_est.saturating_add(bytes);
+                    dropped_any = true;
+                }
+            }
+            if !dropped_any {
+                break;
+            }
             root.insert("truncated".to_string(), json!(true));
             root.insert("payload_trimmed".to_string(), json!(true));
-        } else {
-            let any_victim = root
-                .iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "truncated" | "payload_trimmed"))
-                .max_by_key(|(_, v)| json_byte_len(v))
-                .map(|(k, _)| k.clone());
-            match any_victim {
-                Some(k) => {
-                    root.remove(&k);
-                    root.insert("truncated".to_string(), json!(true));
-                    root.insert("payload_trimmed".to_string(), json!(true));
-                }
-                None => break,
-            }
+            cur_bytes = json_map_byte_len(root);
         }
     }
 }
@@ -1800,22 +1924,28 @@ pub(super) fn enforce_payload_budget(mut val: Value) -> Value {
     }
 
     if let Some(obj) = val.as_object_mut() {
-        let oversized_strs: Vec<String> = obj
+        let mut oversized_strs: Vec<(String, usize)> = obj
             .iter()
             .filter_map(|(k, v)| match v {
-                Value::String(s)
-                    if !LARGE_STR_FIELDS.contains(&k.as_str()) && json_str_len(s) > 4096 =>
-                {
-                    Some(k.clone())
+                Value::String(s) if !LARGE_STR_FIELDS.contains(&k.as_str()) => {
+                    let slen = json_str_len(s);
+                    (slen > 4096).then(|| (k.clone(), slen))
                 }
                 _ => None,
             })
             .collect();
-        for key in oversized_strs {
-            if json_byte_len(&Value::Object(obj.clone())) <= MAX_STRUCTURED_BYTES {
-                break;
+        oversized_strs.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let mut cur_bytes = json_map_byte_len(obj);
+        for (key, orig_len) in oversized_strs {
+            if cur_bytes <= MAX_STRUCTURED_BYTES {
+                cur_bytes = json_map_byte_len(obj);
+                if cur_bytes <= MAX_STRUCTURED_BYTES {
+                    break;
+                }
             }
-            truncate_str_field(obj, &key, 4096);
+            if truncate_str_field(obj, &key, 4096) {
+                cur_bytes = cur_bytes.saturating_sub(orig_len.saturating_sub(4128));
+            }
         }
         // Clear oversized non-primary arrays before touching `/findings`.
         clear_root_arrays_matching(obj, MAX_STRUCTURED_BYTES, false, 32 * 1024);
@@ -1886,16 +2016,25 @@ pub(super) fn enforce_payload_budget(mut val: Value) -> Value {
 
     if let Some(obj) = val.as_object_mut() {
         clear_root_arrays_matching(obj, MAX_STRUCTURED_BYTES, true, 0);
-        let keys: Vec<String> = obj.keys().cloned().collect();
-        for key in &keys {
-            if json_byte_len(&Value::Object(obj.clone())) <= MAX_STRUCTURED_BYTES {
-                break;
+        let mut str_keys: Vec<(String, usize)> = obj
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), json_str_len(s))))
+            .filter(|(_, slen)| *slen > 4096)
+            .collect();
+        str_keys.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let mut cur_bytes = json_map_byte_len(obj);
+        for (key, orig_len) in &str_keys {
+            if cur_bytes <= MAX_STRUCTURED_BYTES {
+                cur_bytes = json_map_byte_len(obj);
+                if cur_bytes <= MAX_STRUCTURED_BYTES {
+                    break;
+                }
             }
-            if obj[key].is_string() {
-                truncate_str_field(obj, key, 4096);
+            if truncate_str_field(obj, key, 4096) {
+                cur_bytes = cur_bytes.saturating_sub(orig_len.saturating_sub(4128));
             }
         }
-        if json_byte_len(&Value::Object(obj.clone())) > MAX_STRUCTURED_BYTES {
+        if json_map_byte_len(obj) > MAX_STRUCTURED_BYTES {
             obj.remove("dropped_arrays");
         }
     }
@@ -1980,39 +2119,65 @@ pub(super) fn cap_sarif_budget(mut val: Value) -> (Value, bool) {
         }
     }
 
-    // If non-result SARIF fields (e.g. `tool.driver.rules`, `artifacts`, `invocations`, or empty `runs`) still exceed budget:
-    if json_byte_len(&val) > MAX_STRUCTURED_BYTES
+    // If non-result SARIF fields (e.g. `tool.driver.rules`, `tool.extensions`, `artifacts`, `invocations`, or multi-run bloat) still exceed budget:
+    let mut approx_total = json_byte_len(&val);
+    if approx_total > MAX_STRUCTURED_BYTES
         && let Some(runs) = val.get_mut("runs").and_then(Value::as_array_mut)
     {
-        for run in runs.iter_mut() {
-            if let Some(run_obj) = run.as_object_mut() {
-                for heavy_key in [
-                    "artifacts",
-                    "invocations",
-                    "taxonomies",
-                    "webRequests",
-                    "webResponses",
-                    "threadFlowLocations",
-                    "graphs",
-                    "logicalLocations",
-                    "properties",
-                ] {
-                    if json_map_byte_len(run_obj) <= MAX_STRUCTURED_BYTES / 2 {
-                        break;
-                    }
-                    if run_obj.remove(heavy_key).is_some() {
-                        trimmed = true;
-                    }
+        for heavy_key in [
+            "artifacts",
+            "invocations",
+            "taxonomies",
+            "webRequests",
+            "webResponses",
+            "threadFlowLocations",
+            "graphs",
+            "logicalLocations",
+            "properties",
+        ] {
+            for run in runs.iter_mut() {
+                if approx_total <= MAX_STRUCTURED_BYTES {
+                    break;
                 }
-                if json_map_byte_len(run_obj) > MAX_STRUCTURED_BYTES / 2
-                    && let Some(driver) = run_obj
-                        .get_mut("tool")
-                        .and_then(Value::as_object_mut)
-                        .and_then(|tool| tool.get_mut("driver"))
-                        .and_then(Value::as_object_mut)
-                    && driver.remove("rules").is_some()
+                if let Some(run_obj) = run.as_object_mut()
+                    && let Some(removed) = run_obj.remove(heavy_key)
                 {
                     trimmed = true;
+                    approx_total = approx_total.saturating_sub(json_byte_len(&removed));
+                }
+            }
+            if approx_total <= MAX_STRUCTURED_BYTES {
+                break;
+            }
+        }
+        if approx_total > MAX_STRUCTURED_BYTES {
+            for run in runs.iter_mut() {
+                if approx_total <= MAX_STRUCTURED_BYTES {
+                    break;
+                }
+                if let Some(tool_obj) = run
+                    .as_object_mut()
+                    .and_then(|r| r.get_mut("tool"))
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(removed) = tool_obj.remove("extensions") {
+                        trimmed = true;
+                        approx_total = approx_total.saturating_sub(json_byte_len(&removed));
+                    }
+                    if approx_total > MAX_STRUCTURED_BYTES
+                        && let Some(driver) =
+                            tool_obj.get_mut("driver").and_then(Value::as_object_mut)
+                    {
+                        for driver_key in ["notifications", "rules"] {
+                            if approx_total <= MAX_STRUCTURED_BYTES {
+                                break;
+                            }
+                            if let Some(removed) = driver.remove(driver_key) {
+                                trimmed = true;
+                                approx_total = approx_total.saturating_sub(json_byte_len(&removed));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2051,6 +2216,21 @@ pub(super) fn cap_sarif_budget(mut val: Value) -> (Value, bool) {
         if json_byte_len(&val) > MAX_STRUCTURED_BYTES {
             trim_pointer_array_to_fit(&mut val, "/runs", MAX_STRUCTURED_BYTES);
         }
+    }
+    if json_byte_len(&val) > MAX_STRUCTURED_BYTES {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("sarif_results_truncated".to_string(), json!(true));
+        }
+        val = enforce_payload_budget(val);
+        if let Some(obj) = val.as_object_mut()
+            && !obj.contains_key("sarif_results_truncated")
+        {
+            obj.insert("sarif_results_truncated".to_string(), json!(true));
+            if json_byte_len(&val) > MAX_STRUCTURED_BYTES {
+                val = enforce_payload_budget(val);
+            }
+        }
+        trimmed = true;
     }
     (val, trimmed)
 }
@@ -3036,5 +3216,118 @@ mod tests {
         }));
         assert!(json_byte_len(&ui_items) <= MAX_STRUCTURED_BYTES);
         assert!(ui_items.get("total_items").is_none());
+    }
+
+    #[test]
+    fn sarif_multi_run_batch_prune_session_cache_bounds_and_byte_counter() {
+        // Multi-run SARIF where each run is under MAX_STRUCTURED_BYTES / 2, plus heavy extensions/notifications.
+        let make_blobs = |tag: &str, count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|i| json!({ "id": format!("{tag}-{i}"), "text": "x".repeat(4096) }))
+                .collect()
+        };
+        let multi_sarif = json!({
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": "scanner-a",
+                            "notifications": make_blobs("N", 60)
+                        },
+                        "extensions": [{ "name": "ext-a", "rules": make_blobs("E", 20) }]
+                    },
+                    "results": [{ "ruleId": "R-0", "message": { "text": "finding 0" } }]
+                },
+                {
+                    "tool": {
+                        "driver": { "name": "scanner-b" },
+                        "extensions": [{ "name": "ext-b", "rules": make_blobs("EB", 75) }]
+                    },
+                    "results": [{ "ruleId": "R-1", "message": { "text": "finding 1" } }]
+                },
+                {
+                    "tool": {
+                        "driver": { "name": "scanner-c" },
+                        "extensions": [{ "name": "ext-c", "rules": make_blobs("EC", 75) }]
+                    },
+                    "results": [{ "ruleId": "R-2", "message": { "text": "finding 2" } }]
+                }
+            ]
+        });
+        let (capped, trimmed) = cap_sarif_budget(multi_sarif);
+        assert!(trimmed);
+        assert!(json_byte_len(&capped) <= MAX_STRUCTURED_BYTES);
+        assert_eq!(capped["sarif_results_truncated"], json!(true));
+        let driver0 = capped["runs"][0]["tool"]["driver"].as_object().unwrap();
+        assert!(!driver0.contains_key("notifications"));
+        assert!(capped["runs"][0]["tool"].get("extensions").is_none());
+
+        // Giant top-level property triggers `enforce_payload_budget` backstop and preserves truncation flag.
+        let bloated_sarif = json!({
+            "version": "2.1.0",
+            "properties": { "mega_blob": "b".repeat(MAX_STRUCTURED_BYTES + 8192) },
+            "runs": [{ "tool": { "driver": { "name": "s" } }, "results": [{ "ruleId": "R1" }] }]
+        });
+        let (capped_bloated, trimmed_bloated) = cap_sarif_budget(bloated_sarif);
+        assert!(trimmed_bloated);
+        assert!(json_byte_len(&capped_bloated) <= MAX_STRUCTURED_BYTES);
+        assert_eq!(capped_bloated["sarif_results_truncated"], json!(true));
+
+        // Batch pruning handles >10k scalar keys cleanly and preserves metadata.
+        let mut many_keys = serde_json::Map::new();
+        for i in 0..12_000 {
+            many_keys.insert(format!("k_{i}"), json!("value-payload"));
+        }
+        let mut wide = json!({
+            "version": "2.1.0",
+            "sarif_results_truncated": true,
+            "meta": Value::Object(many_keys),
+        });
+        prune_oversized_nested_fields(&mut wide, 64 * 1024);
+        assert!(json_byte_len(&wide) <= 64 * 1024);
+        assert_eq!(wide["version"], json!("2.1.0"));
+        assert_eq!(wide["sarif_results_truncated"], json!(true));
+
+        // SessionCache crosswalk cap (MAX_CROSSWALKS_PER_ENTRY = 8) & byte bound (MAX_CACHE_TOTAL_BYTES = 64 MiB).
+        let mut cache = SessionCache::default();
+        let sd = Path::new("/tmp/appsec-cache-state");
+        let p0 = Path::new("/tmp/appsec-cache-proj-0");
+        for i in 0..10 {
+            let std_name = format!("std-{i}");
+            cache.insert_with_kind(
+                sd,
+                Some(p0),
+                CacheKind::Crosswalk(&std_name),
+                &json!({ "standard": std_name, "frameworks": [{ "id": i }] }),
+            );
+        }
+        let key0 = CacheKey {
+            state_dir: cache_path_key(sd),
+            project: cache_path_key(p0),
+            scope: String::new(),
+        };
+        let entry0 = cache.entries.get(&key0).unwrap();
+        assert!(entry0.crosswalks.len() <= MAX_CROSSWALKS_PER_ENTRY);
+        assert!(entry0.crosswalk_order.len() <= MAX_CROSSWALKS_PER_ENTRY);
+        assert!(!entry0.crosswalks.contains_key("std-0"));
+        assert!(entry0.crosswalks.contains_key("std-9"));
+
+        let big_finding = "F".repeat(12 * 1024);
+        let big_payload = json!({
+            "findings": vec![json!({ "id": "f", "blob": big_finding }); 1024]
+        });
+        for idx in 1..=6 {
+            let proj_i = PathBuf::from(format!("/tmp/appsec-cache-proj-{idx}"));
+            cache.insert_with_kind(sd, Some(&proj_i), CacheKind::Scan, &big_payload);
+        }
+        assert!(cache.total_bytes <= MAX_CACHE_TOTAL_BYTES);
+        assert!(cache.entries.len() < 7);
+
+        // ByteCounter saturating addition near usize::MAX.
+        let mut counter = ByteCounter(usize::MAX - 3);
+        let written = std::io::Write::write(&mut counter, b"hello world").unwrap();
+        assert_eq!(written, 11);
+        assert_eq!(counter.0, usize::MAX);
     }
 }

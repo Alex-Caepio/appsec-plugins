@@ -62,10 +62,26 @@ fn rpc_error_with_data(id: Value, code: i64, message: impl Into<String>, data: V
 }
 
 fn err_result(msg: impl Into<String>) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": msg.into() }],
-        "isError": true
-    })
+    const SUFFIX: &str = "\n... [error truncated]";
+    let raw = msg.into();
+    let mut cap = MAX_CALL_TOOL_RESULT_BYTES.saturating_sub(256);
+    loop {
+        let text = truncate_utf8_with_suffix(&raw, cap, SUFFIX);
+        let res = json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": true
+        });
+        if serde_json::to_vec(&res).is_ok_and(|v| v.len() <= MAX_CALL_TOOL_RESULT_BYTES) {
+            return res;
+        }
+        if cap <= SUFFIX.len() {
+            return json!({
+                "content": [{ "type": "text", "text": "Tool error truncated to fit MCP response budget." }],
+                "isError": true
+            });
+        }
+        cap /= 2;
+    }
 }
 
 fn discard_until_newline<R: BufRead>(reader: &mut R) -> Result<(), String> {
@@ -110,58 +126,72 @@ fn percent_decode(raw: &str) -> String {
 }
 
 fn normalize_file_uri_str(uri: &str, windows_style: bool) -> Option<String> {
-    if uri.len() <= 7 || !uri[..7].eq_ignore_ascii_case("file://") {
+    if uri.contains('\0') {
+        return None;
+    }
+    let uri_bytes = uri.as_bytes();
+    if uri_bytes.len() <= 7 || !uri_bytes[..7].eq_ignore_ascii_case(b"file://") {
         return None;
     }
     let after_scheme = &uri[7..];
-    let rest = if after_scheme.len() >= 9
-        && after_scheme[..9].eq_ignore_ascii_case("localhost")
-        && matches!(after_scheme.as_bytes().get(9), Some(b'/' | b'\\'))
+    let after_bytes = after_scheme.as_bytes();
+    let rest = if after_bytes.len() >= 9
+        && after_bytes[..9].eq_ignore_ascii_case(b"localhost")
+        && matches!(after_bytes.get(9), Some(b'/' | b'\\'))
     {
         &after_scheme[9..]
     } else {
         after_scheme
     };
 
-    if rest.starts_with('/') {
+    if rest.starts_with('/') || (windows_style && rest.starts_with('\\')) {
         let decoded = percent_decode(rest);
+        if decoded.contains('\0') {
+            return None;
+        }
         if windows_style {
-            if let Some(unc_tail) = decoded
-                .strip_prefix("//?/UNC/")
-                .or_else(|| decoded.strip_prefix("/?/UNC/"))
-                .or_else(|| decoded.strip_prefix("//?/unc/"))
-                .or_else(|| decoded.strip_prefix("/?/unc/"))
+            let norm = decoded.replace('\\', "/");
+            let unc_tail = if norm
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/"))
             {
-                let norm = unc_tail.replace('\\', "/");
-                let clean = norm.trim_start_matches('/');
+                Some(&norm[8..])
+            } else if norm
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("/?/unc/"))
+            {
+                Some(&norm[7..])
+            } else {
+                None
+            };
+            if let Some(unc_tail) = unc_tail {
+                let clean = unc_tail.trim_start_matches('/');
                 let mut parts = clean.split('/').filter(|s| !s.is_empty());
                 if parts.next().is_some() && parts.next().is_some() {
                     return Some(format!("//{clean}"));
                 }
                 return None;
             }
-            let trimmed_q = decoded
+            let trimmed_q = norm
                 .strip_prefix("//?/")
-                .or_else(|| decoded.strip_prefix("/?/"))
-                .unwrap_or(decoded.as_str());
+                .or_else(|| norm.strip_prefix("/?/"))
+                .unwrap_or(norm.as_str());
             let tb = trimmed_q.as_bytes();
             if tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':' {
-                return Some(trimmed_q.to_string());
+                if tb.get(2).is_none_or(|&b| b == b'/') {
+                    return Some(trimmed_q.to_string());
+                }
+                return None;
             }
-            let bytes = decoded.as_bytes();
-            if bytes.len() >= 3
-                && bytes[0] == b'/'
-                && bytes[1].is_ascii_alphabetic()
-                && bytes[2] == b':'
-            {
-                return Some(decoded[1..].to_string());
+            let nb = norm.as_bytes();
+            if nb.len() >= 3 && nb[0] == b'/' && nb[1].is_ascii_alphabetic() && nb[2] == b':' {
+                if nb.get(3).is_none_or(|&b| b == b'/') {
+                    return Some(norm[1..].to_string());
+                }
+                return None;
             }
-            if let Some(unc_tail) = decoded
-                .strip_prefix("//")
-                .or_else(|| decoded.strip_prefix("/\\\\"))
-            {
-                let norm = unc_tail.replace('\\', "/");
-                let clean = norm.trim_start_matches('/');
+            if let Some(unc_tail) = norm.strip_prefix("//") {
+                let clean = unc_tail.trim_start_matches('/');
                 let mut parts = clean.split('/').filter(|s| !s.is_empty());
                 if parts.next().is_some() && parts.next().is_some() {
                     return Some(format!("//{clean}"));
@@ -177,14 +207,16 @@ fn normalize_file_uri_str(uri: &str, windows_style: bool) -> Option<String> {
     }
 
     let decoded = percent_decode(rest);
+    if decoded.contains('\0') {
+        return None;
+    }
     let norm = decoded.replace('\\', "/");
     let nb = norm.as_bytes();
-    if nb.len() >= 2
-        && nb[0].is_ascii_alphabetic()
-        && nb[1] == b':'
-        && nb.get(2).is_none_or(|&b| b == b'/')
-    {
-        return Some(decoded);
+    if nb.len() >= 2 && nb[0].is_ascii_alphabetic() && nb[1] == b':' {
+        if nb.get(2).is_none_or(|&b| b == b'/') {
+            return Some(decoded);
+        }
+        return None;
     }
 
     let clean = norm.trim_start_matches('/');
@@ -242,7 +274,10 @@ fn truncate_utf8_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> Stri
     if text.len() <= max_bytes {
         return text.to_string();
     }
-    let keep = max_bytes.saturating_sub(suffix.len());
+    if max_bytes < suffix.len() {
+        return String::new();
+    }
+    let keep = max_bytes - suffix.len();
     let mut end = keep.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
@@ -897,7 +932,7 @@ where
                     continue;
                 }
             };
-            let Some(obj) = msg.as_object() else {
+            let Value::Object(mut obj) = msg else {
                 send_json_locked(
                     &writer,
                     &rpc_error(Value::Null, -32600, "Invalid JSON-RPC request"),
@@ -905,7 +940,7 @@ where
                 continue;
             };
 
-            let id = obj.get("id").cloned();
+            let id = obj.remove("id");
             let version_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
 
             // Handle client responses/errors to server-initiated requests (never emit -32600 back).
@@ -919,7 +954,10 @@ where
                     let key = id_key(resp_id);
                     if let Some(seq) = pending_roots_requests.remove(&key)
                         && seq > last_applied_roots_seq
-                        && let Some(roots) = msg.pointer("/result/roots").and_then(Value::as_array)
+                        && let Some(roots) = obj
+                            .get("result")
+                            .and_then(|r| r.get("roots"))
+                            .and_then(Value::as_array)
                     {
                         let mut parsed_roots: Vec<PathBuf> = Vec::new();
                         for entry in roots {
@@ -941,8 +979,13 @@ where
                 continue;
             }
 
-            let method = obj.get("method").and_then(Value::as_str);
-            if !version_ok || method.is_none() || id.as_ref().is_some_and(|v| !valid_jsonrpc_id(v))
+            let method_opt = obj
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if !version_ok
+                || method_opt.is_none()
+                || id.as_ref().is_some_and(|v| !valid_jsonrpc_id(v))
             {
                 send_json_locked(
                     &writer,
@@ -954,11 +997,11 @@ where
                 )?;
                 continue;
             }
-            let method = method.unwrap_or_default();
+            let method = method_opt.unwrap_or_default();
 
             // Notifications have no `id` and receive no response.
             let Some(req_id) = id else {
-                match method {
+                match method.as_str() {
                     "notifications/initialized" => {
                         if initialized && client_supports_roots {
                             let srv_id = register_roots_request(
@@ -995,7 +1038,8 @@ where
                         }
                     }
                     "notifications/cancelled" => {
-                        if let Some(cancel_id) = msg.pointer("/params/requestId") {
+                        if let Some(cancel_id) = obj.get("params").and_then(|p| p.get("requestId"))
+                        {
                             let key = id_key(cancel_id);
                             let guard = active_calls
                                 .lock()
@@ -1010,18 +1054,46 @@ where
                 continue;
             };
 
-            let params = match obj.get("params") {
-                None => json!({}),
+            if !matches!(
+                method.as_str(),
+                "initialize"
+                    | "ping"
+                    | "tools/list"
+                    | "tools/call"
+                    | "resources/list"
+                    | "resources/read"
+            ) {
+                send_json_locked(
+                    &writer,
+                    &rpc_error(req_id, -32601, format!("Method not found: {method}")),
+                )?;
+                continue;
+            }
+            if !initialized && !matches!(method.as_str(), "initialize" | "ping") {
+                send_json_locked(
+                    &writer,
+                    &rpc_error(
+                        req_id,
+                        -32002,
+                        "Server not initialized; send `initialize` first.",
+                    ),
+                )?;
+                continue;
+            }
+
+            let mut params = match obj.remove("params") {
+                None => Value::Object(Map::new()),
                 Some(Value::Null)
                     if matches!(
-                        method,
+                        method.as_str(),
                         "initialize" | "ping" | "tools/list" | "resources/list"
                     ) =>
                 {
-                    json!({})
+                    Value::Object(Map::new())
                 }
-                Some(other) => other.clone(),
+                Some(other) => other,
             };
+            drop(obj);
             if !params.is_object() {
                 send_json_locked(
                     &writer,
@@ -1030,7 +1102,7 @@ where
                 continue;
             }
 
-            match method {
+            match method.as_str() {
                 "initialize" => {
                     let proto = match negotiate_protocol_version(params.get("protocolVersion")) {
                         Ok(v) => v,
@@ -1101,18 +1173,6 @@ where
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
                     )?;
                 }
-                "tools/list" | "tools/call" | "resources/list" | "resources/read"
-                    if !initialized =>
-                {
-                    send_json_locked(
-                        &writer,
-                        &rpc_error(
-                            req_id,
-                            -32002,
-                            "Server not initialized; send `initialize` first.",
-                        ),
-                    )?;
-                }
                 "tools/list" => {
                     let resp = if let Some(err) = check_list_params(&params, "tools/list") {
                         rpc_error(req_id, -32602, err)
@@ -1156,24 +1216,34 @@ where
                     send_json_locked(&writer, &resp)?;
                 }
                 "tools/call" => {
-                    let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                    let Some(tool_name) = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    else {
                         send_json_locked(
                             &writer,
                             &rpc_error(req_id, -32602, "Missing tool `name`"),
                         )?;
                         continue;
                     };
-                    if !is_known_tool(tool_name) {
+                    if !is_known_tool(&tool_name) {
                         send_json_locked(
                             &writer,
                             &rpc_error(req_id, -32602, format!("Unknown MCP tool `{tool_name}`.")),
                         )?;
                         continue;
                     }
-                    let mut args = match params.get("arguments") {
+                    let progress_token = params
+                        .pointer("/_meta/progressToken")
+                        .filter(|v| v.is_string() || v.is_number())
+                        .cloned();
+                    let mut args = match params.as_object_mut().and_then(|p| p.remove("arguments"))
+                    {
                         None | Some(Value::Null) => Value::Object(Map::new()),
-                        Some(other) => other.clone(),
+                        Some(other) => other,
                     };
+                    drop(params);
                     if !args.is_object() {
                         send_json_locked(
                             &writer,
@@ -1202,16 +1272,12 @@ where
                         continue;
                     }
 
-                    let progress_token = params
-                        .pointer("/_meta/progressToken")
-                        .filter(|v| v.is_string() || v.is_number())
-                        .cloned();
                     let roots_snapshot = negotiated_roots
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
                     let root_snapshot = roots_snapshot.first().cloned();
-                    let canonical_name = canonical_tool_name(tool_name);
+                    let canonical_name = canonical_tool_name(&tool_name);
                     if canonical_name == "appsec_portfolio"
                         && roots_snapshot.len() > 1
                         && let Some(obj) = args.as_object_mut()
@@ -1363,12 +1429,7 @@ where
                         }
                     });
                 }
-                other => {
-                    send_json_locked(
-                        &writer,
-                        &rpc_error(req_id, -32601, format!("Method not found: {other}")),
-                    )?;
-                }
+                _ => unreachable!("all unknown methods handled above"),
             }
         }
         Ok(())
@@ -1934,5 +1995,81 @@ mod tests {
         let mut big_str = json!("y".repeat(4096));
         shrink_json_value_for_budget(&mut big_str, 512);
         assert!(serde_json::to_vec(&big_str).unwrap().len() <= 512);
+    }
+
+    #[test]
+    fn uri_normalization_budget_caps_and_jsonrpc_error_priority() {
+        // Non-ASCII UTF-8 strings must never slice across char boundaries or panic.
+        assert!(normalize_file_uri_str("aaaaaaéa", false).is_none());
+        assert!(normalize_file_uri_str("file://localhosé/repo", false).is_none());
+        // NUL byte / `%00` rejection.
+        assert!(normalize_file_uri_str("file://localhost/repo%00evil", false).is_none());
+        assert!(normalize_file_uri_str("file:///repo\0evil", false).is_none());
+        // Windows `localhost\...` normalizes like `/` (not bogus `//C:/repo`),
+        // `file://C:foo/bar` is rejected, and `localhost\...` is rejected on POSIX.
+        assert_eq!(
+            normalize_file_uri_str("file://localhost\\C:\\repo", true).as_deref(),
+            Some("C:/repo")
+        );
+        assert!(normalize_file_uri_str("file://localhost\\repo", false).is_none());
+        assert!(normalize_file_uri_str("file://C:foo/bar", true).is_none());
+        assert_eq!(
+            normalize_file_uri_str("file:///C:/repo%20name", true).as_deref(),
+            Some("C:/repo name")
+        );
+
+        // `truncate_utf8_with_suffix` with `max_bytes < suffix.len()`.
+        assert_eq!(truncate_utf8_with_suffix("abcdef", 3, "...(truncated)"), "");
+        assert!(truncate_utf8_with_suffix("éé", 1, "...(truncated)").len() <= 1);
+
+        // `err_result` budget cap including JSON escaping overhead.
+        let huge_err = err_result("z".repeat(MAX_CALL_TOOL_RESULT_BYTES * 2));
+        assert!(serde_json::to_vec(&huge_err).unwrap().len() <= MAX_CALL_TOOL_RESULT_BYTES);
+        let quote_err = err_result("\"".repeat(MAX_CALL_TOOL_RESULT_BYTES));
+        assert!(serde_json::to_vec(&quote_err).unwrap().len() <= MAX_CALL_TOOL_RESULT_BYTES);
+
+        // `-32002` (uninitialized) and `-32601` (unknown method) before `params.is_object()` `-32602`.
+        let req_uninit = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":[]});
+        let input_uninit = format!("{req_uninit}\n");
+        let mut out_uninit = Vec::new();
+        serve(
+            None,
+            std::io::Cursor::new(input_uninit.as_bytes()),
+            &mut out_uninit,
+        )
+        .unwrap();
+        let resp_uninit: Value =
+            serde_json::from_slice(String::from_utf8(out_uninit).unwrap().trim().as_bytes())
+                .unwrap();
+        assert_eq!(resp_uninit["error"]["code"], json!(-32002));
+
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26"}
+        });
+        let init_notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let unknown_req = json!({"jsonrpc":"2.0","id":2,"method":"nope/unknown","params":null});
+        let bad_params_req = json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":"bad"});
+        let session_input = format!("{init_req}\n{init_notif}\n{unknown_req}\n{bad_params_req}\n");
+        let mut session_out = Vec::new();
+        serve(
+            None,
+            std::io::Cursor::new(session_input.as_bytes()),
+            &mut session_out,
+        )
+        .unwrap();
+        let lines: Vec<Value> = String::from_utf8(session_out)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1]["id"], json!(2));
+        assert_eq!(lines[1]["error"]["code"], json!(-32601));
+        assert_eq!(lines[2]["id"], json!(3));
+        assert_eq!(lines[2]["error"]["code"], json!(-32602));
     }
 }

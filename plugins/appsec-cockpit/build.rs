@@ -632,14 +632,40 @@ fn minify_js(src: &str) -> String {
                         if bytes.get(i + 1) == Some(&b'?') {
                             line_buf.push('?');
                             i += 1;
-                        } else if bytes.get(i + 1) != Some(&b'.') {
+                            after_dot = false;
+                            pending_control_paren = false;
+                            in_fn_expr_header = false;
+                            regex_allowed = true;
+                            next_brace_is_expr = true;
+                        } else if bytes.get(i + 1) == Some(&b'.')
+                            && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+                        {
+                            line_buf.push('.');
+                            i += 1;
+                            after_dot = true;
+                            pending_control_paren = false;
+                            in_fn_expr_header = false;
+                            regex_allowed = false;
+                            next_brace_is_expr = false;
+                        } else {
                             ternary_depth += 1;
+                            after_dot = false;
+                            pending_control_paren = false;
+                            in_fn_expr_header = false;
+                            regex_allowed = true;
+                            next_brace_is_expr = true;
                         }
+                    }
+                    b'*' => {
                         after_dot = false;
-                        pending_control_paren = false;
-                        in_fn_expr_header = false;
-                        regex_allowed = true;
-                        next_brace_is_expr = true;
+                        if in_fn_expr_header {
+                            regex_allowed = false;
+                            next_brace_is_expr = false;
+                        } else {
+                            pending_control_paren = false;
+                            regex_allowed = true;
+                            next_brace_is_expr = true;
+                        }
                     }
                     b':' => {
                         let in_expr_colon = if ternary_depth > 0 {
@@ -739,7 +765,475 @@ fn contains_closing_tag(lower_slice: &str, close_prefix: &str) -> bool {
     false
 }
 
-fn verify_invariants(assembled: &str, css: &str) {
+fn decode_html_entities(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if bytes.get(i + 1) == Some(&b'#') {
+                let is_hex = matches!(bytes.get(i + 2), Some(b'x' | b'X'));
+                let mut j = i + if is_hex { 3 } else { 2 };
+                let start_digits = j;
+                let radix = if is_hex { 16u32 } else { 10u32 };
+                let mut code = 0u32;
+                while j < bytes.len() {
+                    let Some(d) = (bytes[j] as char).to_digit(radix) else {
+                        break;
+                    };
+                    code = code.saturating_mul(radix).saturating_add(d);
+                    if code > 0x10_FFFF {
+                        code = 0x11_0000;
+                    }
+                    j += 1;
+                }
+                if j > start_digits {
+                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    if ch != '\0' {
+                        out.push(ch);
+                    }
+                    if bytes.get(j) == Some(&b';') {
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            } else if let Some(semi_rel) = input[i + 1..].find(';')
+                && semi_rel > 0
+                && semi_rel <= 12
+            {
+                let name = &input[i + 1..i + 1 + semi_rel];
+                if name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    let decoded = match name.to_ascii_lowercase().as_str() {
+                        "colon" => Some(':'),
+                        "sol" => Some('/'),
+                        "bsol" => Some('\\'),
+                        "tab" => Some('\t'),
+                        "newline" => Some('\n'),
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        "lpar" => Some('('),
+                        "rpar" => Some(')'),
+                        "commat" => Some('@'),
+                        "hyphen" | "dash" => Some('-'),
+                        "semi" => Some(';'),
+                        "period" => Some('.'),
+                        "comma" => Some(','),
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i = i + 1 + semi_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = input[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&input[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn normalize_css_for_check(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut no_comments = String::with_capacity(css.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
+            no_comments.push_str(&css[i..i + ch_len]);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += ch_len;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            no_comments.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            no_comments.push(' ');
+            continue;
+        }
+        let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
+        no_comments.push_str(&css[i..i + ch_len]);
+        i += ch_len;
+    }
+
+    let nc_bytes = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    while j < nc_bytes.len() {
+        if nc_bytes[j] == b'\\' && j + 1 < nc_bytes.len() {
+            let next = nc_bytes[j + 1];
+            if next.is_ascii_hexdigit() {
+                let mut end = j + 2;
+                while end < nc_bytes.len() && end - (j + 1) < 6 && nc_bytes[end].is_ascii_hexdigit()
+                {
+                    end += 1;
+                }
+                if let Ok(code) = u32::from_str_radix(&no_comments[j + 1..end], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    if ch != '\0' {
+                        out.push(ch);
+                    }
+                    if nc_bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                        end += 1;
+                    }
+                    j = end;
+                    continue;
+                }
+            } else if next != b'\n' && next != b'\r' {
+                let ch_len = no_comments[j + 1..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                out.push_str(&no_comments[j + 1..j + 1 + ch_len]);
+                j += 1 + ch_len;
+                continue;
+            }
+        }
+        let ch_len = no_comments[j..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&no_comments[j..j + ch_len]);
+        j += ch_len;
+    }
+    out.to_ascii_lowercase()
+}
+
+fn verify_css_invariants(raw_css: &str, context: &str) {
+    let norm = normalize_css_for_check(raw_css);
+    let compact: String = norm
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    for forbidden in [
+        "url(",
+        "@import",
+        "//",
+        "http:",
+        "https:",
+        "ws:",
+        "wss:",
+        "data:",
+        "javascript:",
+        "vbscript:",
+    ] {
+        assert!(
+            !norm.contains(forbidden) && !compact.contains(forbidden),
+            "assembled cockpit CSS ({context}) must not contain `{forbidden}`"
+        );
+    }
+    assert!(
+        !compact.contains("word-break:break-word"),
+        "assembled cockpit HTML must not contain `word-break: break-word`"
+    );
+    assert!(
+        !compact.contains("word-break:break-all"),
+        "assembled cockpit HTML must not contain `word-break: break-all`"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum HtmlAttrState {
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    QuotedValue(u8),
+    UnquotedValue,
+}
+
+fn scan_html_tag(tag_source: &str, lt: usize) -> (Option<usize>, Vec<String>) {
+    let bytes = tag_source.as_bytes();
+    let mut i = lt + 1;
+    if bytes.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    let mut state = HtmlAttrState::BeforeAttrName;
+    let mut attr_name_start = 0usize;
+    let mut attr_name_end = 0usize;
+    let mut val_start = 0usize;
+    let mut styles = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            HtmlAttrState::BeforeAttrName => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() || b == b'/' {
+                    i += 1;
+                } else {
+                    attr_name_start = i;
+                    attr_name_end = i + 1;
+                    state = HtmlAttrState::AttrName;
+                    i += 1;
+                }
+            }
+            HtmlAttrState::AttrName => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    state = HtmlAttrState::AfterAttrName;
+                } else if b == b'=' {
+                    state = HtmlAttrState::BeforeAttrValue;
+                } else if b == b'/' {
+                    state = HtmlAttrState::BeforeAttrName;
+                } else {
+                    attr_name_end = i + 1;
+                }
+                i += 1;
+            }
+            HtmlAttrState::AfterAttrName => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                } else if b == b'=' {
+                    state = HtmlAttrState::BeforeAttrValue;
+                    i += 1;
+                } else if b == b'/' {
+                    state = HtmlAttrState::BeforeAttrName;
+                    i += 1;
+                } else {
+                    attr_name_start = i;
+                    attr_name_end = i + 1;
+                    state = HtmlAttrState::AttrName;
+                    i += 1;
+                }
+            }
+            HtmlAttrState::BeforeAttrValue => {
+                if b == b'>' {
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                } else if b == b'\'' || b == b'"' {
+                    val_start = i + 1;
+                    state = HtmlAttrState::QuotedValue(b);
+                    i += 1;
+                } else {
+                    val_start = i;
+                    state = HtmlAttrState::UnquotedValue;
+                    i += 1;
+                }
+            }
+            HtmlAttrState::QuotedValue(q) => {
+                if b == q {
+                    if tag_source[attr_name_start..attr_name_end].eq_ignore_ascii_case("style") {
+                        styles.push(tag_source[val_start..i].to_string());
+                    }
+                    state = HtmlAttrState::BeforeAttrName;
+                }
+                i += 1;
+            }
+            HtmlAttrState::UnquotedValue => {
+                if b == b'>' {
+                    if tag_source[attr_name_start..attr_name_end].eq_ignore_ascii_case("style")
+                        && i > val_start
+                    {
+                        styles.push(tag_source[val_start..i].to_string());
+                    }
+                    return (Some(i), styles);
+                }
+                if b.is_ascii_whitespace() {
+                    if tag_source[attr_name_start..attr_name_end].eq_ignore_ascii_case("style")
+                        && i > val_start
+                    {
+                        styles.push(tag_source[val_start..i].to_string());
+                    }
+                    state = HtmlAttrState::BeforeAttrName;
+                }
+                i += 1;
+            }
+        }
+    }
+    if let HtmlAttrState::QuotedValue(_) | HtmlAttrState::UnquotedValue = state
+        && tag_source[attr_name_start..attr_name_end].eq_ignore_ascii_case("style")
+        && bytes.len() > val_start
+    {
+        styles.push(tag_source[val_start..].to_string());
+    }
+    (None, styles)
+}
+
+fn find_html_comment_end(s: &str, lt: usize) -> Option<usize> {
+    let after = s.get(lt + 4..)?;
+    if after.starts_with('>') {
+        return Some(lt + 5);
+    }
+    if after.starts_with("->") {
+        return Some(lt + 6);
+    }
+    let end_std = after.find("-->").map(|r| lt + 4 + r + 3);
+    let end_bang = after.find("--!>").map(|r| lt + 4 + r + 4);
+    match (end_std, end_bang) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn contains_data_uri_literal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("data:") {
+        let start = pos + rel;
+        let prev_ok = start == 0
+            || !bytes[start - 1].is_ascii_alphanumeric()
+                && bytes[start - 1] != b'_'
+                && bytes[start - 1] != b'$';
+        if prev_ok {
+            let raw_after = &bytes[start + "data:".len()..];
+            let trim_idx = raw_after
+                .iter()
+                .position(|b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+                .unwrap_or(raw_after.len());
+            let after = &raw_after[trim_idx..];
+            if after.first().is_some_and(|&b| b == b',' || b == b';') {
+                return true;
+            }
+            let mut k = 0usize;
+            while k < after.len()
+                && (after[k].is_ascii_alphanumeric()
+                    || matches!(
+                        after[k],
+                        b'+' | b'-' | b'.' | b'_' | b'!' | b'#' | b'$' | b'&' | b'^'
+                    ))
+            {
+                k += 1;
+            }
+            if k > 0 && after.get(k) == Some(&b'/') {
+                return true;
+            }
+        }
+        pos = start + "data:".len();
+    }
+    false
+}
+
+fn verify_html_tag_invariants(raw_tag: &str, inline_styles: Vec<String>) {
+    let decoded = decode_html_entities(raw_tag).to_ascii_lowercase();
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    for forbidden in [
+        "http://",
+        "https://",
+        "http:",
+        "https:",
+        "ws://",
+        "wss://",
+        "ws:",
+        "wss:",
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "//",
+    ] {
+        assert!(
+            !decoded.contains(forbidden) && !compact.contains(forbidden),
+            "assembled cockpit HTML tag must not contain `{forbidden}`"
+        );
+    }
+    for raw_style in inline_styles {
+        let decoded_style = decode_html_entities(&raw_style);
+        verify_css_invariants(&decoded_style, "inline style attribute");
+    }
+}
+
+fn verify_shell_markup_invariants(shell: &str) {
+    let bytes = shell.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = shell[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        if shell[lt..].starts_with("<!--") {
+            if let Some(end) = find_html_comment_end(shell, lt) {
+                i = end;
+                continue;
+            }
+            break;
+        }
+        let next = bytes.get(lt + 1).copied();
+        if next == Some(b'!') {
+            if let Some(gt_rel) = shell[lt + 2..].find('>') {
+                let tag_end = lt + 2 + gt_rel;
+                verify_html_tag_invariants(&shell[lt..=tag_end], Vec::new());
+                i = tag_end + 1;
+            } else {
+                verify_html_tag_invariants(&shell[lt..], Vec::new());
+                break;
+            }
+        } else if next == Some(b'/') {
+            if bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic) {
+                let (tag_end, styles) = scan_html_tag(shell, lt);
+                if let Some(end) = tag_end {
+                    verify_html_tag_invariants(&shell[lt..=end], styles);
+                    i = end + 1;
+                } else {
+                    verify_html_tag_invariants(&shell[lt..], styles);
+                    break;
+                }
+            } else if let Some(gt_rel) = shell[lt + 2..].find('>') {
+                let tag_end = lt + 2 + gt_rel;
+                verify_html_tag_invariants(&shell[lt..=tag_end], Vec::new());
+                i = tag_end + 1;
+            } else {
+                verify_html_tag_invariants(&shell[lt..], Vec::new());
+                break;
+            }
+        } else if next.is_some_and(|b| b.is_ascii_alphabetic()) {
+            let (tag_end, styles) = scan_html_tag(shell, lt);
+            if let Some(end) = tag_end {
+                verify_html_tag_invariants(&shell[lt..=end], styles);
+                i = end + 1;
+            } else {
+                verify_html_tag_invariants(&shell[lt..], styles);
+                break;
+            }
+        } else {
+            i = lt + 1;
+        }
+    }
+}
+
+fn verify_invariants(assembled: &str, shell: &str, css: &str, js_bundle: &str) {
     let lower = assembled.to_ascii_lowercase();
     for forbidden in [
         "http://",
@@ -754,24 +1248,15 @@ fn verify_invariants(assembled: &str, css: &str) {
             "assembled cockpit HTML must not contain `{forbidden}`"
         );
     }
-    let css_lower = css.to_ascii_lowercase();
-    for forbidden_css in ["url(", "@import", "//", "data:", "javascript:", "vbscript:"] {
-        assert!(
-            !css_lower.contains(forbidden_css),
-            "assembled cockpit CSS must not contain `{forbidden_css}`"
-        );
-    }
+    verify_css_invariants(css, "styles.css");
+    verify_shell_markup_invariants(shell);
+    assert!(
+        !contains_data_uri_literal(js_bundle),
+        "assembled cockpit script must not contain `data:` URI literals"
+    );
     assert!(
         assembled.contains("overflow-wrap: break-word; word-break: normal;"),
         "assembled cockpit HTML must preserve `overflow-wrap: break-word; word-break: normal;`"
-    );
-    assert!(
-        !lower.contains("word-break: break-word") && !lower.contains("word-break:break-word"),
-        "assembled cockpit HTML must not contain `word-break: break-word`"
-    );
-    assert!(
-        !lower.contains("word-break: break-all") && !lower.contains("word-break:break-all"),
-        "assembled cockpit HTML must not contain `word-break: break-all`"
     );
     assert!(
         assembled.contains("__APPSEC_VERSION__"),
@@ -869,7 +1354,7 @@ fn main() {
     let js_bundle = js_parts.join("\n");
 
     let assembled = assemble_html(&shell, &shell_path, &styles, &js_bundle);
-    verify_invariants(&assembled, &styles);
+    verify_invariants(&assembled, &shell, &styles, &js_bundle);
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     let out_path = out_dir.join("cockpit.assembled.html");
