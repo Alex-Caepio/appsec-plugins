@@ -15,7 +15,7 @@
     return text ? "<div class='mt-4'>" + esc(text) + "</div>" : "";
   }
 
-  function resolveDsseBadge(dsse, inner) {
+  function resolveDsseClaimBadge(dsse, inner) {
     const rawVer = dsse && (dsse.verification !== undefined
       ? dsse.verification
       : (dsse.verified !== undefined ? dsse.verified : (inner && inner.dsse_verification)));
@@ -34,7 +34,7 @@
         return { cls: "danger", label: String(rawVer.status || "failed"), isFailed: true, isVerified: false };
       }
       const ok = rawVer.verified === true || rawVer.ok === true || rawVer.valid === true ||
-        /^(verified|valid|pass|passed|ok|signed)$/i.test(String(rawVer.status || "").trim());
+        /^(verified|valid|pass|passed|ok)$/i.test(String(rawVer.status || "").trim());
       if (ok) {
         return { cls: "success", label: String(rawVer.status || "verified"), isFailed: false, isVerified: true };
       }
@@ -61,6 +61,9 @@
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       const text = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8", { fatal: false }).decode(bytes) : bin;
       const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, error: "DSSE payload must decode to a JSON object." };
+      }
       return { ok: true, parsed };
     } catch (err) {
       return { ok: false, error: (err && err.message) || "Failed decoding base64 DSSE payload." };
@@ -71,33 +74,53 @@
     if (!dsse || typeof dsse !== "object") {
       return { cls: "danger", summary: "No DSSE envelope present.", detailLines: [] };
     }
-    const badge = resolveDsseBadge(dsse, inner);
+    const badge = resolveDsseClaimBadge(dsse, inner);
     const sigs = Array.isArray(dsse.signatures) ? dsse.signatures : (dsse.signature ? [dsse.signature] : []);
     const validSigs = sigs.filter((s) => s && typeof s === "object" && typeof s.sig === "string" && s.sig.trim().length > 0);
     const pType = dsse.payloadType || dsse.predicateType || "";
     const decoded = typeof dsse.payload === "string" ? decodeDssePayloadJson(dsse.payload) : null;
     const detailLines = [];
+    const mismatches = [];
     if (pType) detailLines.push("payloadType: " + pType);
     detailLines.push("signatures: " + validSigs.length + "/" + sigs.length + " populated");
-    if (decoded && decoded.ok && decoded.parsed && typeof decoded.parsed === "object") {
+    if (decoded && decoded.ok && decoded.parsed && typeof decoded.parsed === "object" && !Array.isArray(decoded.parsed)) {
       const stmt = decoded.parsed;
       if (stmt.predicateType) detailLines.push("predicateType: " + stmt.predicateType);
       if (Array.isArray(stmt.subject) && stmt.subject.length) {
         const subNames = stmt.subject.map((sub) => sub && (sub.name || sub.uri)).filter(Boolean).slice(0, 3);
         if (subNames.length) detailLines.push("subject: " + subNames.join(", "));
       }
-      const pred = stmt.predicate && typeof stmt.predicate === "object" ? stmt.predicate : null;
-      if (pred && (pred.patch_id || pred.finding_id || pred.sandbox_verified != null)) {
+      const pred = stmt.predicate && typeof stmt.predicate === "object" && !Array.isArray(stmt.predicate) ? stmt.predicate : null;
+      if (pred && (pred.patch_id != null || pred.finding_id != null || pred.sandbox_verified != null)) {
         const bits = [];
-        if (pred.finding_id) bits.push("finding=" + pred.finding_id);
-        if (pred.patch_id) bits.push("patch=" + pred.patch_id);
+        if (pred.finding_id != null) bits.push("finding=" + pred.finding_id);
+        if (pred.patch_id != null) bits.push("patch=" + pred.patch_id);
         if (pred.sandbox_verified != null) bits.push("sandbox_verified=" + pred.sandbox_verified);
-        if (bits.length) detailLines.push("predicate: " + bits.join(" · "));
+        if (bits.length) detailLines.push("predicate: " + bits.join(" \u00b7 "));
+      }
+      if (pred) {
+        const innerFindingId = inner && inner.finding_id != null ? String(inner.finding_id).trim() : "";
+        const innerPatchId = inner && (inner.patch_id != null ? inner.patch_id : (inner.patch && inner.patch.patch_id));
+        const innerPatchStr = innerPatchId != null ? String(innerPatchId).trim() : "";
+        if (pred.finding_id != null && innerFindingId && String(pred.finding_id).trim() !== innerFindingId) {
+          mismatches.push("finding_id mismatch (" + pred.finding_id + " != " + innerFindingId + ")");
+        }
+        if (pred.patch_id != null && innerPatchStr && String(pred.patch_id).trim() !== innerPatchStr) {
+          mismatches.push("patch_id mismatch (" + pred.patch_id + " != " + innerPatchStr + ")");
+        }
+        if (pred.sandbox_verified === false || String(pred.sandbox_verified).toLowerCase() === "false") {
+          mismatches.push("predicate sandbox_verified=false");
+        } else if (pred.sandbox_verified === true && inner && inner.sandbox_verified === false) {
+          mismatches.push("inner sandbox_verified=false disagrees with predicate");
+        }
       }
     } else if (decoded && !decoded.ok) {
       detailLines.push("payload error: " + decoded.error);
     } else if (!decoded) {
       detailLines.push("payload error: missing or non-string payload");
+    }
+    if (mismatches.length) {
+      detailLines.push("mismatch: " + mismatches.join("; "));
     }
 
     if (badge.isFailed) {
@@ -106,10 +129,17 @@
     if (!validSigs.length || !pType || !decoded || !decoded.ok) {
       const reason = !validSigs.length
         ? "missing signatures"
-        : (!pType ? "missing payloadType" : (!decoded ? "missing payload" : "invalid payload"));
+        : (!pType ? "missing payloadType" : (!decoded ? "missing payload" : (decoded.error || "invalid payload")));
       return {
         cls: "danger",
         summary: "DSSE envelope structure incomplete or unsigned (" + reason + ").",
+        detailLines
+      };
+    }
+    if (mismatches.length) {
+      return {
+        cls: "danger",
+        summary: "DSSE attestation mismatch (" + mismatches.join("; ") + ").",
         detailLines
       };
     }
@@ -121,6 +151,27 @@
       summary: "Envelope structure & base64 payload valid; signature trust unverified by server payload.",
       detailLines
     };
+  }
+
+  function resolveDsseBadge(dsse, inner, opts) {
+    const claim = resolveDsseClaimBadge(dsse, inner);
+    if (!dsse || typeof dsse !== "object" || claim.isFailed || !claim.isVerified) {
+      return claim;
+    }
+    const hasEnvelopeFields = Boolean(
+      "signatures" in dsse ||
+      "signature" in dsse ||
+      "payload" in dsse ||
+      "payloadType" in dsse ||
+      "predicateType" in dsse
+    );
+    if ((opts && opts.strictStructure) || hasEnvelopeFields) {
+      const check = inspectDsseEnvelope(dsse, inner);
+      if (check.cls === "danger") {
+        return { cls: "danger", label: "Verification Failed", isFailed: true, isVerified: false };
+      }
+    }
+    return claim;
   }
 
   function triggerSafeDownload(filename, mimeType, text, label, triggerEl) {
@@ -423,7 +474,9 @@
 
       const dlDiffBtn = target.closest("#rem-dl-diff-btn");
       if (dlDiffBtn && typeof ctx.diff === "string") {
-        const fname = (ctx.targetFile ? basenamePath(ctx.targetFile).replace(/[^a-zA-Z0-9._-]+/g, "-") : (shortId(ctx.findingId) || "patch")) + ".diff";
+        const rawBase = ctx.targetFile ? basenamePath(ctx.targetFile) : (shortId(ctx.findingId) || "patch");
+        const safeBase = String(rawBase).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "") || "patch";
+        const fname = safeBase + ".diff";
         triggerSafeDownload(fname, "text/x-diff", ctx.diff, "Patch Diff (.diff)", dlDiffBtn);
         return;
       }
@@ -431,7 +484,7 @@
       const verifyDsseBtn = target.closest("#rem-verify-dsse-btn");
       if (verifyDsseBtn && ctx.dsse) {
         const checkRes = inspectDsseEnvelope(ctx.dsse, ctx.inner);
-        state.remediationView._dsseCheck = { key: ctx.activeRemKey, res: checkRes };
+        state.remediationView._dsseCheck = { key: ctx.activeRemKey, dsseRef: ctx.dsse, res: checkRes };
         const box = document.getElementById("rem-dsse-check-result");
         if (box) {
           box.className = "banner " + checkRes.cls + " mt-6 mb-0";
@@ -453,7 +506,9 @@
 
       const dlDsseBtn = target.closest("#rem-dl-dsse-btn");
       if (dlDsseBtn && ctx.dsse) {
-        const fname = (ctx.patchId || shortId(ctx.findingId) || "closure-attestation") + ".dsse.json";
+        const rawBase = String(ctx.patchId || shortId(ctx.findingId) || "closure-attestation").trim();
+        const safeBase = rawBase.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "") || "closure-attestation";
+        const fname = safeBase + ".dsse.json";
         triggerSafeDownload(fname, "application/json", JSON.stringify(ctx.dsse, null, 2), "DSSE Attestation (.json)", dlDsseBtn);
         return;
       }
@@ -466,6 +521,7 @@
 
       const reattestBtn = target.closest("#rem-reattest-btn");
       if (reattestBtn && ctx.findingId) {
+        state.remediationView._dsseCheck = null;
         remediateFinding(ctx.findingId, state.tabData.scan);
       }
     });
@@ -501,8 +557,28 @@
     }
 
     const { outer, inner, diff, dsse, targetFile, patchId, findingId, ruleId, activeRemKey, pinKey } = ctx;
+    const regChecks = Array.isArray(inner.regression_checks)
+      ? inner.regression_checks.filter((rc) => rc && typeof rc === "object")
+      : [];
+    const errText = String(
+      outer.error ||
+      inner.error ||
+      outer.message ||
+      inner.message ||
+      (outer.raw_output != null ? outer.raw_output : "")
+    ).trim();
+    const hasFailureOrDetail = Boolean(
+      errText ||
+      inner.status ||
+      outer.ok === false ||
+      (outer.exit_code != null && outer.exit_code !== 0) ||
+      inner.rationale ||
+      inner.verification_plan ||
+      inner.rollback_hint ||
+      regChecks.length > 0
+    );
 
-    if (!diff && !dsse) {
+    if (!diff && !dsse && !hasFailureOrDetail) {
       el.innerHTML = "<div class='card'>" +
         "<div class='fw-600 mb-4'>No diff or DSSE attestation in current remediation payload</div>" +
         "<div class='muted text-sm'>Return to Findings to pick an issue or run a fresh repository scan.</div>" +
@@ -518,13 +594,10 @@
 
     const outside = inner.sandbox_dir_outside_project != null ? inner.sandbox_dir_outside_project : outer.sandbox_dir_outside_project;
     const untouched = inner.target_repo_modified != null ? inner.target_repo_modified : outer.target_repo_modified;
-    const verified = inner.sandbox_verified != null
-      ? Boolean(inner.sandbox_verified)
-      : (inner.verified != null
-          ? Boolean(inner.verified)
-          : (typeof inner.status === "string"
-              ? (!inner.status.includes("fail") && !inner.status.includes("error"))
-              : (outer.ok === true && outer.exit_code === 0)));
+    const statusStr = typeof inner.status === "string" ? inner.status.trim() : "";
+    const statusOk = !statusStr || /^(verified|passed|ok|success)$/i.test(statusStr);
+    const verified = inner.sandbox_verified === true || inner.verified === true ||
+      (inner.sandbox_verified == null && inner.verified == null && outer.ok === true && outer.exit_code === 0 && statusOk);
 
     const confRaw = inner.confidence;
     const confPct = confRaw != null && Number.isFinite(Number(confRaw))
@@ -592,12 +665,11 @@
       ? "<span class='pill warning stale-pill'>Stale</span>"
       : "";
 
-    const regChecks = Array.isArray(inner.regression_checks) ? inner.regression_checks : [];
-    const regPassedCount = regChecks.filter((rc) => rc && rc.passed === true).length;
+    const regPassedCount = regChecks.filter((rc) => rc.passed === true).length;
     const regFailedCount = regChecks.length - regPassedCount;
 
     const dsseBadge = (dsse && typeof dsse === "object")
-      ? resolveDsseBadge(dsse, inner)
+      ? resolveDsseBadge(dsse, inner, { strictStructure: true })
       : { cls: "warning", label: "Unattested", isFailed: false, isVerified: false };
     const dsseStatusWord = (dsse && typeof dsse === "object")
       ? (dsseBadge.isVerified ? "verified" : (dsseBadge.isFailed ? "failed" : dsseBadge.label))
@@ -646,10 +718,27 @@
     "</div>" +
     (remNavItems ? "<nav class='rem-mini-nav' aria-label='Remediation sections'>" + remNavItems + "</nav>" : "");
 
+    if (errText || outer.ok === false || (outer.exit_code != null && outer.exit_code !== 0)) {
+      const errSnippet = errText.length > 500 ? (errText.slice(0, 500) + "\u2026") : errText;
+      const statusMsg = errSnippet || (statusStr ? ("Remediation status: " + statusStr) : "Remediation did not verify cleanly.");
+      html += "<div class='card danger-border' id='rem-error-card'>" +
+        "<div class='card-title'><span>Remediation Status / Error</span>" +
+          (outer.exit_code != null ? "<span class='pill danger'>exit " + esc(outer.exit_code) + "</span>" : "<span class='pill danger'>Failed</span>") +
+        "</div>" +
+        "<div class='banner danger mb-0'>" + esc(statusMsg) + "</div>" +
+      "</div>";
+    }
+
     if (typeof diff === "string") {
-      html += "<div id='rem-diff-section'><div id='rem-diff-slot'>" +
-        renderActiveDiffHtml({ activeRemKey, diff, targetFile }) +
-      "</div></div>";
+      const isDiffTruncated = Boolean(outer.truncated || inner.truncated || outer.payload_trimmed || inner.payload_trimmed);
+      html += "<div id='rem-diff-section'>" +
+        (isDiffTruncated
+          ? "<div class='banner warning mb-6' id='rem-diff-trunc-banner'><strong>Truncated Patch Diff:</strong> Diff payload was truncated by the MCP budget; verify the full patch artifact on disk before applying.</div>"
+          : "") +
+        "<div id='rem-diff-slot'>" +
+          renderActiveDiffHtml({ activeRemKey, diff, targetFile }) +
+        "</div>" +
+      "</div>";
     }
 
     if (regChecks.length) {
@@ -685,12 +774,13 @@
       const sigs = Array.isArray(dsse.signatures) ? dsse.signatures : (dsse.signature ? [dsse.signature] : []);
       const keyIds = sigs.map((s) => s && s.keyid).filter(Boolean).join(", ");
       const pType = dsse.payloadType || dsse.predicateType || "-";
-      let savedCheck = state.remediationView._dsseCheck && state.remediationView._dsseCheck.key === activeRemKey
-        ? state.remediationView._dsseCheck.res
+      const savedCheckObj = state.remediationView._dsseCheck;
+      let savedCheck = (savedCheckObj && savedCheckObj.key === activeRemKey && savedCheckObj.dsseRef === dsse)
+        ? savedCheckObj.res
         : null;
       if (!savedCheck && dsseBadge.isFailed) {
         savedCheck = inspectDsseEnvelope(dsse, inner);
-        state.remediationView._dsseCheck = { key: activeRemKey, res: savedCheck };
+        state.remediationView._dsseCheck = { key: activeRemKey, dsseRef: dsse, res: savedCheck };
       }
       const checkBoxHtml = savedCheck
         ? "<div id='rem-dsse-check-result' class='banner " + esc(savedCheck.cls) + " mt-6 mb-0'" + (savedCheck.cls === "danger" ? " role='alert'" : "") + "><strong>" + esc(savedCheck.summary) + "</strong>" +

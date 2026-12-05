@@ -1,5 +1,8 @@
   let auDaPageSeq = 0;
   let auRtPageSeq = 0;
+  let auDaRunSeq = 0;
+  let auRtRunSeq = 0;
+  let auVfRunSeq = 0;
   const auCollator = (typeof Intl !== "undefined" && typeof Intl.Collator === "function")
     ? new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
     : null;
@@ -11,11 +14,30 @@
     return auCollator ? auCollator.compare(sa, sb) : sa.localeCompare(sb);
   }
 
+  function auNumOrNull(val) {
+    if (val === null || val === undefined || typeof val === "boolean") return null;
+    if (typeof val === "string" && val.trim() === "") return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function safeAuditItems(obj, key) {
+    return extractAuditArray(obj, key).filter((it) => it && typeof it === "object");
+  }
+
   function classifyAuditStatus(stStr) {
-    const s = String(stStr || "").toLowerCase();
-    if (["pass", "passed", "blocked", "closed", "fixed", "ok", "verified"].includes(s)) return "pass";
-    if (["warn", "warning", "medium", "partial"].includes(s)) return "warn";
-    if (["fail", "failed", "vulnerable", "critical", "high", "error", "open", "reintroduced", "bypassed", "exploited"].includes(s)) return "fail";
+    const s = String(stStr || "").trim().toLowerCase();
+    if (["pass", "passed", "blocked", "closed", "closed_structurally", "fixed", "ok", "verified", "verified_fixed", "defended", "mitigated", "satisfied", "approved"].includes(s)) return "pass";
+    if (["warn", "warning", "medium", "partial", "approved_with_conditions", "conditional"].includes(s)) return "warn";
+    if (["fail", "failed", "vulnerable", "critical", "high", "error", "open", "reintroduced", "reopened", "bypassed", "exploited", "gap"].includes(s)) return "fail";
+    return "info";
+  }
+
+  function auditStatusPillClass(rawCls, stCls) {
+    if (rawCls && rawCls !== "neutral") return rawCls;
+    if (stCls === "pass") return "success";
+    if (stCls === "warn") return "warning";
+    if (stCls === "fail") return "danger";
     return "info";
   }
 
@@ -45,6 +67,7 @@
   }
 
   function resolveRedteamStatus(p) {
+    if (!p || typeof p !== "object") return "info";
     return p.verdict || p.status || (p.passed === true ? "pass" : (p.passed === false ? "vulnerable" : (p.vulnerable === true ? "vulnerable" : (p.blocked === true ? "blocked" : (p.severity || "info")))));
   }
 
@@ -59,7 +82,8 @@
       da.summary && da.summary.total
     ];
     for (const v of cands) {
-      if (v != null && Number.isFinite(Number(v))) return Number(v);
+      const n = auNumOrNull(v);
+      if (n !== null) return n;
     }
     return Array.isArray(daItems) ? daItems.length : 0;
   }
@@ -74,9 +98,97 @@
       rt.total
     ];
     for (const v of cands) {
-      if (v != null && Number.isFinite(Number(v))) return Number(v);
+      const n = auNumOrNull(v);
+      if (n !== null) return n;
     }
     return Array.isArray(rtItems) ? rtItems.length : 0;
+  }
+
+  function resolveVerifyFixClosure(vf) {
+    if (!vf || typeof vf !== "object") {
+      return { closed: false, verdictClosed: false, verdict: "open" };
+    }
+    const flags = [vf.verified_fixed, vf.closed_structurally, vf.verified, vf.closed];
+    const hasExplicitFalse = flags.some((v) => v === false);
+    const hasExplicitTrue = flags.some((v) => v === true);
+    const hasExplicitFlag = flags.some((v) => typeof v === "boolean");
+    const closed = hasExplicitFalse
+      ? false
+      : (hasExplicitFlag ? hasExplicitTrue : vf.exit_code === 0);
+    const rawVerdict = vf.closure_status || vf.verdict || vf.status || "";
+    const rawLow = String(rawVerdict).trim().toLowerCase();
+    const explicitOpenStatus = ["open", "fail", "failed", "vulnerable", "reintroduced", "reopened", "partial", "blocked", "error"].includes(rawLow);
+    const verdictClosed = Boolean(closed && !vf.reintroduced && !explicitOpenStatus && vf.ok !== false);
+    const verdict = rawVerdict || (vf.reintroduced ? "reintroduced" : (closed ? "closed" : "open"));
+    return { closed, verdictClosed, verdict };
+  }
+
+  function ensureAuditPanelState(af) {
+    const curProj = state.projectPath || "";
+    if (!af._panelBusy || typeof af._panelBusy !== "object" || (af._panelProj || "") !== curProj) {
+      af._panelBusy = { da: false, rt: false, vf: false };
+      af._panelError = { da: "", rt: "", vf: "" };
+      af._panelProj = curProj;
+    }
+    if (!af._panelError || typeof af._panelError !== "object") {
+      af._panelError = { da: "", rt: "", vf: "" };
+    }
+    return { busy: af._panelBusy, error: af._panelError };
+  }
+
+  function syncVerifyFixState(af, vf) {
+    const nextRef = vf && typeof vf === "object" ? vf : null;
+    if (af._lastVfRef !== undefined && af._lastVfRef !== nextRef) {
+      af.reverifyTarget = "";
+    }
+    af._lastVfRef = nextRef;
+  }
+
+  function extractAuditErrorText(res, fallbackMsg) {
+    if (!res) return fallbackMsg;
+    if (typeof res === "string" && res.trim()) return res.trim();
+    const textPart = res.content && res.content[0] && res.content[0].text ? String(res.content[0].text).trim() : "";
+    if (textPart) return textPart;
+    const sc = res.structuredContent;
+    if (sc && typeof sc === "object") {
+      if (sc.error) return String(sc.error);
+      if (sc.message) return String(sc.message);
+    }
+    if (res.error) return String(res.error);
+    return fallbackMsg;
+  }
+
+  function validateRedteamTokens(tokens, fieldLabel, opts) {
+    const disallowWildcard = Boolean(opts && opts.disallowWildcard);
+    const cleaned = [];
+    for (const raw of (tokens || [])) {
+      const s = String(raw || "").trim();
+      if (!s) continue;
+      if (/[\x00-\x1f\x7f]/.test(s)) {
+        showBanner("Invalid " + fieldLabel + " entry: control characters are not allowed.", "warning");
+        return null;
+      }
+      if (s.startsWith("-")) {
+        showBanner("Invalid " + fieldLabel + " entry '" + s + "': entries must not start with '-'.", "warning");
+        return null;
+      }
+      if (s.includes(",")) {
+        showBanner("Invalid " + fieldLabel + " entry '" + s + "': entries must not contain ','.", "warning");
+        return null;
+      }
+      if (disallowWildcard && s.includes("*")) {
+        showBanner("Invalid " + fieldLabel + " entry '" + s + "': wildcards ('*') are not allowed in stdio_allowlist.", "warning");
+        return null;
+      }
+      cleaned.push(s);
+    }
+    return cleaned;
+  }
+
+  function isAuditToolRunning(toolName, af, panelKey) {
+    const panels = ensureAuditPanelState(af);
+    if (panels.busy[panelKey]) return true;
+    return Boolean(state.isToolRunning && state.toolName === toolName);
   }
 
   function clearAuditExpandedPrefix(af, prefix) {
@@ -101,9 +213,9 @@
   }
 
   function resolveActiveAuditsProject() {
-    if (state.projectPath) return state.projectPath;
     const inp = document.getElementById("project-input");
-    return inp ? inp.value.trim() : "";
+    const inpVal = inp ? inp.value.trim() : "";
+    return inpVal || state.projectPath || "";
   }
 
   function auditItemMatchesSearch(item, extraFields, needle) {
@@ -156,27 +268,37 @@
   function renderVerifyFixFormHtml(af, isInlineSub) {
     const canTools = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
     const d = ensureVfDraft(af);
+    const panels = ensureAuditPanelState(af);
+    const vfBusy = isAuditToolRunning("appsec_verify_fix", af, "vf");
     const scanFindings = (state.tabData.scan && Array.isArray(state.tabData.scan.findings)) ? state.tabData.scan.findings.slice(0, 40) : [];
-    const pickOpts = scanFindings.length
-      ? "<option value=''>Pre-fill from scan finding (optional)...</option>" +
-        scanFindings.map((f, idx) => {
-          const rid = f.rule_id || f.id || "-";
-          const fpath = f.file || f.path || "";
-          return "<option value='" + idx + "'>" + esc(rid + (fpath ? " \u2014 " + basenamePath(fpath) : "")) + "</option>";
-        }).join("")
+    const pickOptItems = scanFindings.map((f, idx) => {
+      if (!f || typeof f !== "object") return "";
+      const rid = f.rule_id || f.id || f.digest || "-";
+      const fpath = f.file || f.path || "";
+      return "<option value='" + idx + "'>" + esc(rid + (fpath ? " \u2014 " + basenamePath(fpath) : "")) + "</option>";
+    }).filter(Boolean).join("");
+    const pickOpts = pickOptItems
+      ? "<option value=''>Pre-fill from scan finding (optional)...</option>" + pickOptItems
       : "";
     const showRef = d.targetMode === "pr" || d.targetMode === "commit";
     const refPlaceholder = d.targetMode === "pr" ? "PR number (e.g. 42)" : "Git commit SHA";
     const wrapperCls = isInlineSub ? "card card-inset mt-10 p-10" : "card";
+    const statusBadge = vfBusy
+      ? "<span class='pill info'>Verifying...</span>"
+      : "<span class='pill neutral'>Ready</span>";
     const headerHtml = isInlineSub
-      ? "<div class='fw-600 text-sm mb-6'>Verify Specific Rule / File / Target</div>"
+      ? "<div class='actions-row mb-6'><span class='fw-600 text-sm'>Verify Specific Rule / File / Target</span>" + (vfBusy ? "<span class='pill info'>Verifying...</span>" : "") + "</div>"
       : "<div class='card-title mb-4'>" +
-          "<div class='actions-row'><strong>Fix Closure Verification</strong><span class='pill neutral'>Ready</span></div>" +
+          "<div class='actions-row'><strong>Fix Closure Verification</strong>" + statusBadge + "</div>" +
           "<span class='muted text-xs'>Structural closure &amp; regression check</span>" +
         "</div>";
+    const errBanner = (!isInlineSub && panels.error.vf)
+      ? "<div class='banner danger mb-8'>" + esc(panels.error.vf) + "</div>"
+      : "";
 
     return "<div class='" + wrapperCls + "' id='au-vf-form-card'>" +
       headerHtml +
+      errBanner +
       "<div class='muted text-xs mb-8'>Verify closure against working tree (<code>work</code>), pull request (<code>pr:N</code>), or commit (<code>commit:&lt;sha&gt;</code>).</div>" +
       (pickOpts
         ? "<div class='mb-8'>" + selectWrapHtml("au-vf-pick-finding", "class='toolbar-select-compact' aria-label='Pre-fill from scan finding'", pickOpts) + "</div>"
@@ -292,66 +414,173 @@
         return;
       }
       if (target.closest("#au-run-rt-btn")) {
-        triggerRedteamRun(af);
+        triggerRedteamRun(af, { _source: "rt" });
       }
     });
   }
 
-  function triggerDomainAuditRun(af) {
+  async function triggerDomainAuditRun(af) {
     const proj = resolveActiveAuditsProject();
     if (!proj) {
       showBanner("Enter a target project directory path first.", "warning");
       const projInp = document.getElementById("project-input");
       if (projInp && typeof projInp.focus === "function") projInp.focus();
-      return;
+      return null;
     }
     const modeSel = document.getElementById("au-da-mode-sel");
     const mode = (modeSel && modeSel.value) || af.daMode || "all";
     af.daMode = mode;
-    af.daShowMd = false;
-    af.daShowAll = false;
-    clearAuditExpandedPrefix(af, "da:");
-    runProjectTool("appsec_domain_audit", proj, state.stateDir, { mode });
+    if (proj !== (state.projectPath || "") && typeof syncProjectContext === "function") {
+      syncProjectContext(proj, state.stateDir || "");
+    }
+    const panels = ensureAuditPanelState(af);
+    const runSeq = ++auDaRunSeq;
+    const reqEpoch = state.contextEpoch;
+    panels.busy.da = true;
+    panels.error.da = "";
+    const res = await runProjectTool("appsec_domain_audit", proj, state.stateDir, { mode });
+    if (runSeq !== auDaRunSeq || reqEpoch !== state.contextEpoch || (proj || "") !== (state.projectPath || "")) {
+      return null;
+    }
+    panels.busy.da = false;
+    if (res && !res.isError) {
+      af.daShowMd = false;
+      af.daShowAll = false;
+      clearAuditExpandedPrefix(af, "da:");
+      panels.error.da = "";
+      if (state.activeTab === "audits") {
+        renderAudits();
+        requestNotifySize();
+      }
+    } else {
+      panels.error.da = extractAuditErrorText(res, "Domain audit failed or was cancelled.");
+      if (state.activeTab === "audits") {
+        renderAudits();
+        requestNotifySize();
+      }
+    }
+    return res;
   }
 
-  function triggerRedteamRun(af, extraOpts) {
+  async function triggerRedteamRun(af, extraOpts) {
     const proj = resolveActiveAuditsProject();
     if (!proj) {
       showBanner("Enter a target project directory path first.", "warning");
       const projInp = document.getElementById("project-input");
       if (projInp && typeof projInp.focus === "function") projInp.focus();
-      return;
+      return null;
     }
-    const famEl = document.getElementById("au-rt-families-inp") || document.getElementById("au-probe-families-inp");
-    const targetsEl = document.getElementById("au-rt-targets-inp");
-    const tEl = document.getElementById("au-rt-timeout-inp") || document.getElementById("au-probe-timeout-inp");
-    const rawFam = famEl ? famEl.value : (af.rtFamilies || "");
+    const o = extraOpts ? Object.assign({}, extraOpts) : {};
+    const source = o._source === "probe" ? "probe" : "rt";
+    delete o._source;
+
+    const famEl = source === "probe"
+      ? (document.getElementById("au-probe-families-inp") || document.getElementById("au-rt-families-inp"))
+      : document.getElementById("au-rt-families-inp");
+    const targetsEl = source === "probe" ? null : document.getElementById("au-rt-targets-inp");
+    const tEl = source === "probe"
+      ? (document.getElementById("au-probe-timeout-inp") || document.getElementById("au-rt-timeout-inp"))
+      : document.getElementById("au-rt-timeout-inp");
+
+    const rawFam = famEl ? famEl.value : (source === "probe" ? (af.probeFamilies != null ? af.probeFamilies : (af.rtFamilies || "")) : (af.rtFamilies || ""));
     const rawTargets = targetsEl ? targetsEl.value : (af.rtTargetServers || "");
-    const rawT = tEl ? tEl.value : (af.rtTimeout || "10");
-    af.rtFamilies = rawFam;
-    af.rtTargetServers = rawTargets;
-    af.rtTimeout = rawT;
-    af.rtShowAll = false;
-    clearAuditExpandedPrefix(af, "rt:");
-    const families = String(rawFam || "").split(",").map((s) => s.trim()).filter(Boolean);
-    const targetServers = String(rawTargets || "").split(",").map((s) => s.trim()).filter(Boolean);
-    const parsedT = Number(rawT);
-    const timeout = Number.isFinite(parsedT) && parsedT >= 1 ? Math.min(30, Math.round(parsedT)) : 10;
-    const args = Object.assign({ timeout, probe_live: false }, extraOpts || {});
-    if (families.length) args.families = families;
-    if ((!args.target_servers || !args.target_servers.length) && targetServers.length) {
-      args.target_servers = targetServers;
+    const fallbackT = source === "probe" && af.probeTimeout != null ? af.probeTimeout : (af.rtTimeout || "10");
+    const rawT = tEl ? tEl.value : fallbackT;
+    if (source === "probe") {
+      af.probeFamilies = rawFam;
+      af.probeTimeout = rawT;
+    } else {
+      af.rtFamilies = rawFam;
+      af.rtTargetServers = rawTargets;
+      af.rtTimeout = rawT;
     }
-    runProjectTool("appsec_redteam", proj, state.stateDir, args);
+
+    const families = validateRedteamTokens(String(rawFam || "").split(","), "families", { disallowWildcard: false });
+    if (families === null) return null;
+    const targetServers = validateRedteamTokens(
+      (Array.isArray(o.target_servers) && o.target_servers.length) ? o.target_servers : String(rawTargets || "").split(","),
+      "target_servers",
+      { disallowWildcard: false }
+    );
+    if (targetServers === null) return null;
+
+    const args = Object.assign({ probe_live: false }, o);
+    if (args.probe_live === true) {
+      const allowlist = validateRedteamTokens(args.stdio_allowlist, "stdio_allowlist", { disallowWildcard: true });
+      if (allowlist === null || !allowlist.length) {
+        if (allowlist !== null) showBanner("Select at least one valid stdio MCP server for live probing.", "warning");
+        return null;
+      }
+      args.stdio_allowlist = allowlist;
+    } else {
+      delete args.stdio_allowlist;
+    }
+
+    const parsedT = Number(rawT);
+    args.timeout = Number.isFinite(parsedT) && parsedT >= 1 ? Math.min(30, Math.round(parsedT)) : 10;
+    if (families.length) args.families = families;
+    if (targetServers.length) args.target_servers = targetServers;
+
+    if (proj !== (state.projectPath || "") && typeof syncProjectContext === "function") {
+      syncProjectContext(proj, state.stateDir || "");
+    }
+    const panels = ensureAuditPanelState(af);
+    const runSeq = ++auRtRunSeq;
+    const reqEpoch = state.contextEpoch;
+    panels.busy.rt = true;
+    panels.error.rt = "";
+    const res = await runProjectTool("appsec_redteam", proj, state.stateDir, args);
+    if (runSeq !== auRtRunSeq || reqEpoch !== state.contextEpoch || (proj || "") !== (state.projectPath || "")) {
+      return null;
+    }
+    panels.busy.rt = false;
+    if (res && !res.isError) {
+      af.rtShowAll = false;
+      clearAuditExpandedPrefix(af, "rt:");
+      if (source === "probe") {
+        af.probeOpen = false;
+        if (!args.probe_live && targetServers.length) {
+          af.rtTargetServers = targetServers.join(", ");
+        }
+      }
+      panels.error.rt = "";
+      if (state.activeTab === "audits") {
+        renderAudits();
+        requestNotifySize();
+      }
+    } else {
+      panels.error.rt = extractAuditErrorText(res, "Red-team execution failed or was cancelled.");
+      if (state.activeTab === "audits") {
+        renderAudits();
+        requestNotifySize();
+      }
+    }
+    return res;
   }
 
   async function loadAuditKindPage(kind, opts) {
     const isDa = kind === "domain_audit";
     const data = isDa ? state.tabData.domainAudit : state.tabData.redteam;
     if (!data || !state.hostCapabilities || !state.hostCapabilities.serverTools) return null;
-    const existing = extractAuditArray(data, isDa ? "checks" : "probes");
+    const existing = safeAuditItems(data, isDa ? "checks" : "probes");
     const o = opts || {};
-    const offset = o.offset != null ? Math.max(0, Number(o.offset)) : existing.length;
+    const toolIn = (state.hostInputsByTool && (isDa ? state.hostInputsByTool.appsec_domain_audit : state.hostInputsByTool.appsec_redteam)) || null;
+    const hasMinSevFilter = Boolean(
+      data.filtered_checks != null ||
+      data.filtered_findings != null ||
+      data.filtered_results != null ||
+      data.filtered_probes != null ||
+      (data.min_severity && String(data.min_severity).trim()) ||
+      (toolIn && toolIn.min_severity && String(toolIn.min_severity).trim())
+    );
+    const rePageFromZero = Boolean(hasMinSevFilter && !data._rePagedUnfiltered && o.offset == null);
+    const initOffset = auNumOrNull(data.offset != null ? data.offset : (toolIn && toolIn.offset));
+    const defaultOffset = rePageFromZero
+      ? 0
+      : (data._nextPageOffset != null
+          ? Math.max(0, Number(data._nextPageOffset))
+          : (initOffset !== null && initOffset > 0 ? (initOffset + existing.length) : existing.length));
+    const offset = o.offset != null ? Math.max(0, Number(o.offset)) : defaultOffset;
     const limit = o.limit != null ? Math.max(1, Math.min(200, Number(o.limit))) : 50;
     const args = {
       kind,
@@ -364,7 +593,8 @@
     else if (proj) args.project = proj;
 
     const reqSeq = isDa ? ++auDaPageSeq : ++auRtPageSeq;
-    const targetProj = state.projectPath;
+    const targetProj = state.projectPath || "";
+    const reqEpoch = state.contextEpoch;
     const useHelper = typeof pageFindingsKind === "function";
     if (!useHelper) {
       setStatus("Loading " + (isDa ? "domain audit" : "red-team") + " page...", "info");
@@ -375,7 +605,7 @@
         ? await pageFindingsKind(kind, args)
         : await callServerTool("appsec_ui_findings_page", args);
       const curSeq = isDa ? auDaPageSeq : auRtPageSeq;
-      if (reqSeq !== curSeq || (targetProj && state.projectPath && state.projectPath !== targetProj)) {
+      if (reqSeq !== curSeq || reqEpoch !== state.contextEpoch || (targetProj || "") !== (state.projectPath || "")) {
         if (!useHelper && state.inFlightCount === 0) setToolRunning(false);
         return null;
       }
@@ -386,27 +616,45 @@
       if (!useHelper && rawRes && rawRes.isError) {
         setStatus("Error", "danger");
         showBanner((rawRes.content && rawRes.content[0] && rawRes.content[0].text) || "Failed loading audit page.", "danger");
+        ensureAuditPanelState(state.auditFilter).error[isDa ? "da" : "rt"] = extractAuditErrorText(rawRes, "Failed loading audit page.");
       } else if (parsed && parsed.cached && Array.isArray(parsed.items)) {
-        indexSearchHaystacks(parsed.items);
+        const cleanItems = parsed.items.filter((it) => it && typeof it === "object");
+        indexSearchHaystacks(cleanItems);
         const arrKey = isDa
           ? (Array.isArray(data.checks) ? "checks" : (Array.isArray(data.findings) ? "findings" : (Array.isArray(data.results) ? "results" : "checks")))
           : (Array.isArray(data.probes) ? "probes" : (Array.isArray(data.results) ? "results" : (Array.isArray(data.findings) ? "findings" : "probes")));
-        const targetArr = Array.isArray(data[arrKey]) ? data[arrKey].slice() : [];
+        const targetArr = rePageFromZero ? [] : (Array.isArray(data[arrKey]) ? data[arrKey].filter((it) => it && typeof it === "object") : []);
         let added = 0;
+        const itemKey = (it) => {
+          if (!it || typeof it !== "object") return "";
+          if (it.id) return "id:" + it.id;
+          if (it.finding_id) return "fid:" + it.finding_id;
+          if (it.probe_id) return "pid:" + it.probe_id + "@" + (it.target_name || it.server || it.target || "");
+          if (it.rule_id) return "rule:" + it.rule_id + "@" + (it.file || it.path || "") + ":" + (it.line != null ? it.line : (it.start_line != null ? it.start_line : ""));
+          const fb = [
+            it.check || it.name || it.probe || "",
+            it.title || it.message || it.claim || it.detail || it.finding || "",
+            it.domain || it.category || it.family || "",
+            it.target_name || it.server || it.target || "",
+            it.file || it.path || it.location || "",
+            it.line != null ? it.line : (it.start_line != null ? it.start_line : "")
+          ].join("|");
+          return fb !== "|||||" ? ("fb:" + fb) : "";
+        };
         if (offset === 0 && targetArr.length === 0) {
-          data[arrKey] = parsed.items.slice();
-          added = data[arrKey].length;
+          const seenInit = new Set();
+          const dedupedInit = [];
+          for (const it of cleanItems) {
+            const k = itemKey(it);
+            if (k && seenInit.has(k)) continue;
+            if (k) seenInit.add(k);
+            dedupedInit.push(it);
+          }
+          data[arrKey] = dedupedInit;
+          added = dedupedInit.length;
         } else {
-          const itemKey = (it) => {
-            if (!it || typeof it !== "object") return "";
-            if (it.id) return "id:" + it.id;
-            if (it.finding_id) return "fid:" + it.finding_id;
-            if (it.probe_id) return "pid:" + it.probe_id + "@" + (it.target_name || it.server || "");
-            if (it.rule_id) return "rule:" + it.rule_id + "@" + (it.file || "") + ":" + (it.line || it.start_line || "");
-            return "";
-          };
           const seenKeys = new Set(targetArr.map(itemKey).filter(Boolean));
-          for (const it of parsed.items) {
+          for (const it of cleanItems) {
             const k = itemKey(it);
             if (k && seenKeys.has(k)) continue;
             if (k) seenKeys.add(k);
@@ -415,27 +663,51 @@
           }
           data[arrKey] = targetArr;
         }
-        const exhausted = !parsed.has_more || parsed.items.length === 0 || (offset > 0 && added === 0);
+        if (rePageFromZero) {
+          data._rePagedUnfiltered = true;
+          delete data.filtered_checks;
+          delete data.filtered_findings;
+          delete data.filtered_results;
+          delete data.filtered_probes;
+          delete data.min_severity;
+        }
+        const resolvedOffset = parsed.offset != null && Number.isFinite(Number(parsed.offset))
+          ? Math.max(0, Number(parsed.offset))
+          : offset;
+        const returnedCount = parsed.returned != null && Number.isFinite(Number(parsed.returned))
+          ? Math.max(0, Number(parsed.returned))
+          : parsed.items.length;
+        data._nextPageOffset = resolvedOffset + returnedCount;
+        state.auditFilter[isDa ? "daPageOffset" : "rtPageOffset"] = data._nextPageOffset;
+        state.auditFilter[isDa ? "daPageResult" : "rtPageResult"] = parsed;
+
+        const exhausted = !parsed.has_more || parsed.items.length === 0;
         if (exhausted) {
           data.truncated = false;
           data.dropped_items = 0;
           data.ui_page_available = false;
+          const exactTotal = (initOffset !== null && initOffset > 0 && !rePageFromZero && parsed.total != null && Number.isFinite(Number(parsed.total)))
+            ? Number(parsed.total)
+            : data[arrKey].length;
           if (isDa) {
-            data.total_checks = data[arrKey].length;
-            if (data.total_findings != null) data.total_findings = data[arrKey].length;
-            if (data.findings_count != null) data.findings_count = data[arrKey].length;
+            data.total_checks = exactTotal;
+            if (data.total_findings != null) data.total_findings = exactTotal;
+            if (data.findings_count != null) data.findings_count = exactTotal;
           } else {
-            data.total_probes = data[arrKey].length;
-            if (data.probes_count != null) data.probes_count = data[arrKey].length;
+            data.total_probes = exactTotal;
+            if (data.probes_count != null) data.probes_count = exactTotal;
           }
         } else {
-          data.truncated = Boolean(parsed.has_more);
+          data.truncated = true;
           if (parsed.total != null) {
             if (isDa) {
               if (data.total_checks == null && data.total_findings == null) data.total_checks = parsed.total;
             } else if (data.total_probes == null) {
               data.total_probes = parsed.total;
             }
+          }
+          if (added === 0 && offset > 0) {
+            showToast("Page overlapped existing items; advancing cursor to offset " + data._nextPageOffset + ".", "info", 3000);
           }
         }
         if (isDa && data[arrKey].length > 150) state.auditFilter.daShowAll = true;
@@ -447,12 +719,16 @@
       }
     } catch (err) {
       const curSeq = isDa ? auDaPageSeq : auRtPageSeq;
-      if (reqSeq !== curSeq) return null;
+      if (reqSeq !== curSeq || reqEpoch !== state.contextEpoch || (targetProj || "") !== (state.projectPath || "")) {
+        if (!useHelper && state.inFlightCount === 0) setToolRunning(false);
+        return null;
+      }
       if (!useHelper) {
         setToolRunning(false);
         setStatus("Error", "danger");
         showBanner((err && err.message) || "Failed loading audit page.", "danger");
       }
+      ensureAuditPanelState(state.auditFilter).error[isDa ? "da" : "rt"] = (err && err.message) || "Failed loading audit page.";
       return null;
     }
     if (typeof updateTabCounts === "function") updateTabCounts();
@@ -472,7 +748,7 @@
       showBanner("Enter a target project directory path first.", "warning");
       const projInp = document.getElementById("project-input");
       if (projInp && typeof projInp.focus === "function") projInp.focus();
-      return;
+      return null;
     }
     const d = ensureVfDraft(af);
     const ruleEl = document.getElementById("au-vf-rule-inp");
@@ -490,17 +766,18 @@
       showBanner("Provide both rule_id and file (or select a scan finding) to verify fix closure.", "warning");
       if (ruleEl && !d.rule_id) ruleEl.focus();
       else if (fileEl && !d.file) fileEl.focus();
-      return;
+      return null;
     }
 
     let targetStr = "work";
-    const extraArgs = {};
+    const extraArgs = { project: proj };
+    if (state.stateDir) extraArgs.state_dir = state.stateDir;
     if (d.targetMode === "pr") {
       const prNum = String(d.targetRef || "").replace(/^pr:/i, "").trim();
       if (!/^\d+$/.test(prNum)) {
         showBanner("Enter a numeric PR number (e.g. 42) to verify against pr:N.", "warning");
         if (refEl) refEl.focus();
-        return;
+        return null;
       }
       targetStr = "pr:" + prNum;
     } else if (d.targetMode === "commit") {
@@ -508,7 +785,7 @@
       if (!sha || sha.startsWith("-") || /\s/.test(sha)) {
         showBanner("Enter a valid commit SHA (not starting with '-') to verify against commit:<sha>.", "warning");
         if (refEl) refEl.focus();
-        return;
+        return null;
       }
       targetStr = "commit:" + sha;
       extraArgs.commit = sha;
@@ -524,9 +801,37 @@
       extraArgs.timeout = Math.min(600, Math.round(tNum));
     }
 
-    af.vfFormOpen = false;
-    clearAuditExpandedPrefix(af, "");
-    await verifyFixInWorkspace(extraArgs);
+    if (state.projectPath && proj !== state.projectPath && typeof syncProjectContext === "function") {
+      syncProjectContext(proj, state.stateDir || "");
+    }
+    const panels = ensureAuditPanelState(af);
+    const runSeq = ++auVfRunSeq;
+    const reqEpoch = state.contextEpoch;
+    const expectedProj = state.projectPath || proj;
+    panels.busy.vf = true;
+    panels.error.vf = "";
+    const res = await verifyFixInWorkspace(extraArgs);
+    if (runSeq !== auVfRunSeq || reqEpoch !== state.contextEpoch || (state.projectPath || proj) !== expectedProj) {
+      return null;
+    }
+    panels.busy.vf = false;
+    if (res && !res.isError) {
+      af.vfFormOpen = false;
+      af.reverifyTarget = "";
+      clearAuditExpandedPrefix(af, "");
+      panels.error.vf = "";
+      if (state.activeTab === "audits") {
+        renderAudits();
+        requestNotifySize();
+      }
+    } else {
+      panels.error.vf = extractAuditErrorText(res, "Fix verification failed or was cancelled.");
+      if (state.activeTab === "audits") {
+        renderAudits();
+        requestNotifySize();
+      }
+    }
+    return res;
   }
 
   function wireAuditsResultsDelegation(resultsEl) {
@@ -594,9 +899,11 @@
       else if (t.id === "au-vf-file-inp") { d.file = t.value; d.finding_id = ""; }
       else if (t.id === "au-vf-target-ref") d.targetRef = t.value;
       else if (t.id === "au-vf-timeout-inp") d.timeout = t.value;
-      else if (t.id === "au-rt-families-inp" || t.id === "au-probe-families-inp") af.rtFamilies = t.value;
+      else if (t.id === "au-rt-families-inp") af.rtFamilies = t.value;
+      else if (t.id === "au-probe-families-inp") af.probeFamilies = t.value;
       else if (t.id === "au-rt-targets-inp") af.rtTargetServers = t.value;
-      else if (t.id === "au-rt-timeout-inp" || t.id === "au-probe-timeout-inp") af.rtTimeout = t.value;
+      else if (t.id === "au-rt-timeout-inp") af.rtTimeout = t.value;
+      else if (t.id === "au-probe-timeout-inp") af.probeTimeout = t.value;
     });
 
     resultsEl.addEventListener("change", (ev) => {
@@ -623,13 +930,18 @@
         return;
       }
       if (t.id === "au-vf-pick-finding") {
-        const idx = Number(t.value);
+        const rawIdx = String(t.value || "").trim();
+        if (rawIdx === "") return;
+        const idx = Number(rawIdx);
         const scanFindings = (state.tabData.scan && Array.isArray(state.tabData.scan.findings)) ? state.tabData.scan.findings : [];
-        const picked = Number.isFinite(idx) && scanFindings[idx] ? scanFindings[idx] : null;
+        const picked = Number.isInteger(idx) && idx >= 0 && scanFindings[idx] && typeof scanFindings[idx] === "object"
+          ? scanFindings[idx]
+          : null;
         if (picked) {
           d.rule_id = picked.rule_id || "";
           d.file = picked.file || picked.path || "";
-          d.finding_id = picked.id || "";
+          d.finding_id = picked.id || picked.digest || picked.canonical_key || "";
+          af.reverifyTarget = "";
           renderAuditResults();
           applyBusyState(true);
           requestNotifySize();
@@ -715,7 +1027,7 @@
       }
 
       if (target.closest("#au-run-rt-btn")) {
-        triggerRedteamRun(af);
+        triggerRedteamRun(af, { _source: "rt" });
         return;
       }
 
@@ -728,21 +1040,50 @@
       }
 
       if ((target.closest("#au-reverify-btn") || target.closest("#au-vf-refresh-link")) && vf) {
+        syncVerifyFixState(af, vf);
+        const proj = resolveActiveAuditsProject() || vf.project || "";
+        if (!proj) {
+          showBanner("Enter a target project directory path first.", "warning");
+          return;
+        }
         const revSel = document.getElementById("au-vf-reverify-target");
         const nextTarget = (revSel && revSel.value) || af.reverifyTarget || vf.target || "work";
-        verifyFixInWorkspace({
+        if (state.projectPath && proj !== state.projectPath && typeof syncProjectContext === "function") {
+          syncProjectContext(proj, state.stateDir || vf.state_dir || "");
+        }
+        const panels = ensureAuditPanelState(af);
+        const runSeq = ++auVfRunSeq;
+        const reqEpoch = state.contextEpoch;
+        const expectedProj = state.projectPath || proj;
+        panels.busy.vf = true;
+        panels.error.vf = "";
+        const res = await verifyFixInWorkspace({
+          project: proj,
+          state_dir: state.stateDir || vf.state_dir || "",
           finding_id: vf.finding_id || "",
           rule_id: vf.rule_id || "",
           file: vf.file || "",
           target: nextTarget
         });
+        if (runSeq !== auVfRunSeq || reqEpoch !== state.contextEpoch || (state.projectPath || proj) !== expectedProj) {
+          return;
+        }
+        panels.busy.vf = false;
+        if (res && !res.isError) {
+          panels.error.vf = "";
+        } else {
+          panels.error.vf = extractAuditErrorText(res, "Fix re-verification failed or was cancelled.");
+        }
+        if (state.activeTab === "audits") {
+          renderAudits();
+          requestNotifySize();
+        }
         return;
       }
 
       if (target.closest("#au-vf-pin-btn") && vf) {
         closeOpenMenus(null);
-        const closed = vf.verified_fixed === true || vf.closed_structurally === true || vf.verified === true || vf.closed === true || vf.exit_code === 0;
-        const verdict = vf.closure_status || vf.verdict || vf.status || (vf.reintroduced ? "reintroduced" : (closed ? "closed" : "open"));
+        const { verdict } = resolveVerifyFixClosure(vf);
         const vfPinKey = "vf:" + (vf.finding_id || vf.rule_id || vf.file || "closure");
         togglePinContext({
           key: vfPinKey,
@@ -757,8 +1098,7 @@
       if (vfAiBtn && vf) {
         closeOpenMenus(null);
         const mode = vfAiBtn.id === "au-vf-ai-explain-btn" ? "explain" : "fix";
-        const closed = vf.verified_fixed === true || vf.closed_structurally === true || vf.verified === true || vf.closed === true || vf.exit_code === 0;
-        const verdict = vf.closure_status || vf.verdict || vf.status || (vf.reintroduced ? "reintroduced" : (closed ? "closed" : "open"));
+        const { verdict } = resolveVerifyFixClosure(vf);
         sendAiMessage(buildAuditAiPrompt(mode, "fix closure verification", vf.rule_id || shortId(vf.finding_id) || "closure", verdict, vf.file || "", vf.message || vf.summary || "", vf.finding_id ? "finding_id: " + vf.finding_id : ""));
         return;
       }
@@ -842,7 +1182,7 @@
       if (daPinBtn) {
         ev.stopPropagation();
         closeOpenMenus(null);
-        const daItems = extractAuditArray(state.tabData.domainAudit, "checks");
+        const daItems = safeAuditItems(state.tabData.domainAudit, "checks");
         const item = daItems[Number(daPinBtn.getAttribute("data-idx"))];
         if (!item) return;
         const name = item.rule_id || item.check || item.name || item.id || "-";
@@ -864,7 +1204,7 @@
       if (daAiBtn) {
         ev.stopPropagation();
         closeOpenMenus(null);
-        const daItems = extractAuditArray(state.tabData.domainAudit, "checks");
+        const daItems = safeAuditItems(state.tabData.domainAudit, "checks");
         const item = daItems[Number(daAiBtn.getAttribute("data-idx"))];
         if (!item) return;
         const mode = daAiBtn.getAttribute("data-mode") || "explain";
@@ -891,7 +1231,7 @@
       if (rtPinBtn) {
         ev.stopPropagation();
         closeOpenMenus(null);
-        const rtItems = extractAuditArray(state.tabData.redteam, "probes");
+        const rtItems = safeAuditItems(state.tabData.redteam, "probes");
         const p = rtItems[Number(rtPinBtn.getAttribute("data-idx"))];
         if (!p) return;
         const st = resolveRedteamStatus(p);
@@ -912,7 +1252,7 @@
       if (rtAiBtn) {
         ev.stopPropagation();
         closeOpenMenus(null);
-        const rtItems = extractAuditArray(state.tabData.redteam, "probes");
+        const rtItems = safeAuditItems(state.tabData.redteam, "probes");
         const p = rtItems[Number(rtAiBtn.getAttribute("data-idx"))];
         if (!p) return;
         const mode = rtAiBtn.getAttribute("data-mode") || "explain";
@@ -941,29 +1281,44 @@
       }
 
       if (target.closest("#au-probe-run-btn")) {
-        const selectedServers = Array.from(resultsEl.querySelectorAll(".au-probe-srv-chk:checked")).map((inp) => inp.value).filter(Boolean);
-        if (!selectedServers.length) {
+        const checkedBoxes = Array.from(resultsEl.querySelectorAll(".au-probe-srv-chk:checked"));
+        const rawNames = checkedBoxes.map((inp) => inp.value).filter(Boolean);
+        if (!rawNames.length) {
           showBanner("Select at least one MCP server for live sandbox probing.", "warning");
           return;
         }
-        af.probeOpen = false;
+        const selectedServers = validateRedteamTokens(rawNames, "target_servers", { disallowWildcard: true });
+        if (!selectedServers || !selectedServers.length) return;
+        const stdioServers = checkedBoxes
+          .filter((inp) => {
+            const tr = String(inp.getAttribute("data-transport") || "").trim().toLowerCase();
+            return !tr || tr === "stdio";
+          })
+          .map((inp) => String(inp.value || "").trim())
+          .filter(Boolean);
+        if (!stdioServers.length) {
+          showBanner("Live stdio probing requires at least one stdio MCP server (selected servers use non-stdio transports).", "warning");
+          return;
+        }
         triggerRedteamRun(af, {
+          _source: "probe",
           probe_live: true,
           target_servers: selectedServers,
-          stdio_allowlist: selectedServers
+          stdio_allowlist: stdioServers
         });
         return;
       }
 
       if (target.closest("#au-probe-static-btn")) {
-        const selectedServers = Array.from(resultsEl.querySelectorAll(".au-probe-srv-chk:checked")).map((inp) => inp.value).filter(Boolean);
-        if (!selectedServers.length) {
+        const rawNames = Array.from(resultsEl.querySelectorAll(".au-probe-srv-chk:checked")).map((inp) => inp.value).filter(Boolean);
+        if (!rawNames.length) {
           showBanner("Select at least one MCP server for targeted static audit.", "warning");
           return;
         }
-        af.probeOpen = false;
-        af.rtTargetServers = selectedServers.join(", ");
+        const selectedServers = validateRedteamTokens(rawNames, "target_servers", { disallowWildcard: false });
+        if (!selectedServers || !selectedServers.length) return;
         triggerRedteamRun(af, {
+          _source: "probe",
           probe_live: false,
           target_servers: selectedServers
         });
@@ -1014,18 +1369,21 @@
     const da = state.tabData.domainAudit;
     const rt = state.tabData.redteam;
     const vf = state.tabData.verifyFix;
+    const af = state.auditFilter;
+    syncVerifyFixState(af, vf);
+    const panels = ensureAuditPanelState(af);
+    const hasAnyPanelError = Boolean(panels.error.da || panels.error.rt || panels.error.vf);
 
-    if (!da && !rt && !vf && state.isToolRunning) {
+    if (!da && !rt && !vf && !hasAnyPanelError && (state.isToolRunning || panels.busy.da || panels.busy.rt || panels.busy.vf)) {
       el.innerHTML = "<div class='grid'>" + [1, 2, 3, 4].map(() => "<div class='card'><div class='skeleton-row sk-w-60 mb-8'></div><div class='skeleton-row sk-w-40 sk-h-20'></div></div>").join("") + "</div>" + renderSkeletonCard(5);
       return;
     }
 
     const snap = captureFocusAndScroll(el);
-    const af = state.auditFilter;
     if (!(af.expanded instanceof Set)) af.expanded = new Set();
 
-    const daItems = extractAuditArray(da, "checks");
-    const rtItems = extractAuditArray(rt, "probes");
+    const daItems = safeAuditItems(da, "checks");
+    const rtItems = safeAuditItems(rt, "probes");
 
     let passCount = 0;
     let warnCount = 0;
@@ -1154,15 +1512,27 @@
     if (summaryEl) {
       if (!da && !rt && !vf) {
         const canTools = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
+        const daBusy = isAuditToolRunning("appsec_domain_audit", af, "da");
+        const rtBusy = isAuditToolRunning("appsec_redteam", af, "rt");
         summaryEl.innerHTML = "<div class='card'>" +
           "<div class='card-title'><span>Audits, Red-Team &amp; Verification</span></div>" +
           "<div class='muted mb-8'>Run AI/MCP &amp; IaC/CI-CD domain audits, execute MCP adversarial red-team probes, or verify fix closure below.</div>" +
           (canTools
             ? "<div class='grid'>" +
-                "<div class='card card-inset p-10'><div class='fw-600 text-sm mb-4'>AI/MCP &amp; IaC Domain Audit</div>" + renderDomainAuditRunnerControls(af, true) + "</div>" +
-                "<div class='card card-inset p-10'><div class='fw-600 text-sm mb-4'>MCP Adversarial Red-Team</div>" + renderRedteamRunnerControls(af, true) + "</div>" +
+                "<div class='card card-inset p-10'>" +
+                  "<div class='actions-row mb-4'><span class='fw-600 text-sm'>AI/MCP &amp; IaC Domain Audit</span>" + (daBusy ? "<span class='pill info'>Running...</span>" : "") + "</div>" +
+                  (panels.error.da ? "<div class='banner danger mb-6'>" + esc(panels.error.da) + "</div>" : "") +
+                  renderDomainAuditRunnerControls(af, true) +
+                "</div>" +
+                "<div class='card card-inset p-10'>" +
+                  "<div class='actions-row mb-4'><span class='fw-600 text-sm'>MCP Adversarial Red-Team</span>" + (rtBusy ? "<span class='pill info'>Running...</span>" : "") + "</div>" +
+                  (panels.error.rt ? "<div class='banner danger mb-6'>" + esc(panels.error.rt) + "</div>" : "") +
+                  renderRedteamRunnerControls(af, true) +
+                "</div>" +
               "</div>"
-            : "<div class='muted text-xs'>Connect MCP server tools to run audits and red-team probes from this panel.</div>") +
+            : ((panels.error.da ? "<div class='banner danger mb-6'>" + esc(panels.error.da) + "</div>" : "") +
+               (panels.error.rt ? "<div class='banner danger mb-6'>" + esc(panels.error.rt) + "</div>" : "") +
+               "<div class='muted text-xs'>Connect MCP server tools to run audits and red-team probes from this panel.</div>")) +
         "</div>";
       } else {
         const kpiHtml = "<div class='grid'>" +
@@ -1224,16 +1594,16 @@
     if (!s) return "";
     const aiFiles = Array.isArray(s.ai_mcp_configs) ? s.ai_mcp_configs : [];
     const iacFiles = Array.isArray(s.iac_cicd_files) ? s.iac_cicd_files : [];
-    const skipped = s.skipped_or_unreadable;
-    if (!aiFiles.length && !iacFiles.length && skipped == null) return "";
+    const skipped = auNumOrNull(s.skipped_or_unreadable);
+    if (!aiFiles.length && !iacFiles.length && skipped === null) return "";
     return "<div class='card card-inset p-8 mb-8 au-da-summary-strip'>" +
       "<div class='actions-row justify-between'>" +
         "<div class='actions-row gap-8'>" +
           renderDaFileListPillGroup("AI/MCP Configs", aiFiles) +
           renderDaFileListPillGroup("IaC/CI-CD Files", iacFiles) +
         "</div>" +
-        (skipped != null
-          ? "<span class='pill " + (Number(skipped) > 0 ? "warning" : "neutral") + " tabular'>" + esc(skipped) + " skipped/unreadable</span>"
+        (skipped !== null
+          ? "<span class='pill " + (skipped > 0 ? "warning" : "neutral") + " tabular'>" + esc(skipped) + " skipped/unreadable</span>"
           : "") +
       "</div>" +
     "</div>";
@@ -1249,6 +1619,11 @@
     const rt = state.tabData.redteam;
     const vf = state.tabData.verifyFix;
     const af = state.auditFilter;
+    syncVerifyFixState(af, vf);
+    const panels = ensureAuditPanelState(af);
+    const daBusy = isAuditToolRunning("appsec_domain_audit", af, "da");
+    const rtBusy = isAuditToolRunning("appsec_redteam", af, "rt");
+    const vfBusy = isAuditToolRunning("appsec_verify_fix", af, "vf");
     if (!(af.expanded instanceof Set)) af.expanded = new Set();
 
     const clrBtn = document.getElementById("au-clear-link");
@@ -1266,8 +1641,8 @@
       return classifyAuditStatus(stStr) === af.status;
     };
 
-    const daItems = extractAuditArray(da, "checks");
-    const rtItems = extractAuditArray(rt, "probes");
+    const daItems = safeAuditItems(da, "checks");
+    const rtItems = safeAuditItems(rt, "probes");
 
     const daIndexMap = new Map();
     daItems.forEach((c, idx) => daIndexMap.set(c, idx));
@@ -1279,13 +1654,12 @@
     let html = "";
 
     if (vf) {
-      const closed = vf.verified_fixed === true || vf.closed_structurally === true || vf.verified === true || vf.closed === true || vf.exit_code === 0;
-      const verdictClosed = closed && !vf.reintroduced;
-      const verdict = vf.closure_status || vf.verdict || vf.status || (vf.reintroduced ? "reintroduced" : (closed ? "closed" : "open"));
+      const { verdictClosed, verdict } = resolveVerifyFixClosure(vf);
       const showExtraReintroPill = Boolean(vf.reintroduced && String(verdict).toLowerCase() !== "reintroduced");
-      const vfChecks = Array.isArray(vf.checks) ? vf.checks : [];
+      const vfChecks = (Array.isArray(vf.checks) ? vf.checks : []).filter((vc) => vc && typeof vc === "object");
       const vfCanReverify = Boolean(hasProjTools && (vf.finding_id || (vf.rule_id && vf.file)));
       const vfPinKey = "vf:" + (vf.finding_id || vf.rule_id || vf.file || "closure");
+      const vfErrMsg = panels.error.vf || (vf.ok === false ? (vf.error || vf.raw_output || "") : "");
       const vfTs = state.tabTimestamps && state.tabTimestamps.verifyFix;
       const vfFreshness = vfTs
         ? "<span class='freshness-meta muted mono'>Updated <span data-ts='" + esc(vfTs) + "'>" + esc(formatAge(vfTs)) + "</span>" +
@@ -1322,6 +1696,7 @@
           "<div class='actions-row'><strong>Fix Closure Verification</strong><span class='pill " + sevClass(verdictClosed ? "closed" : "fail") + "'>" + esc(verdict) + "</span>" +
             (vf.closed_structurally ? "<span class='pill success'>Structurally Closed</span>" : "") +
             (showExtraReintroPill ? "<span class='pill danger'>Reintroduced</span>" : "") +
+            (vfBusy ? "<span class='pill info'>Verifying...</span>" : "") +
             (vf.target ? "<span class='mono muted text-xs'>target: " + esc(vf.target) + "</span>" : "") +
           "</div>" +
           "<div class='actions-row'>" +
@@ -1333,6 +1708,7 @@
             vfMenuHtml +
           "</div>" +
         "</div>" +
+        (vfErrMsg ? "<div class='banner danger mb-8'>" + esc(vfErrMsg) + "</div>" : "") +
         "<div class='actions-row mono text-sm gap-8'>" +
           "<span class='au-vf-meta-item'><span class='muted'>rule_id:</span> " + formatWithWbr(vf.rule_id || "-") + "</span>" +
           "<span class='au-vf-meta-item'><span class='muted'>file:</span> " + (vf.file
@@ -1346,7 +1722,7 @@
         (vf.message || vf.summary ? "<div class='muted mt-4'>" + esc(vf.message || vf.summary) + "</div>" : "") +
         (vfChecks.length ? "<div class='table-wrap mt-8'><table><thead><tr><th scope='col'>Check</th><th scope='col'>Status</th><th scope='col'>Taint / Sinks</th><th scope='col'>Reason</th></tr></thead><tbody>" +
           vfChecks.map((vc) => {
-            const ok = vc.passed === true || vc.closed_structurally === true;
+            const ok = (vc.passed === true || vc.closed_structurally === true) && vc.passed !== false && vc.closed_structurally !== false;
             return "<tr><td class='mono' data-label='Check'>" + esc((vc.kind || "check") + (vc.target ? " (" + vc.target + ")" : "")) + "</td>" +
               "<td data-label='Status'><span class='pill " + (ok ? "success" : "danger") + "'>" + (ok ? "passed" : "open") + "</span></td>" +
               "<td class='mono' data-label='Taint / Sinks'>" + esc((vc.open_taint_paths != null ? vc.open_taint_paths + " taint" : "-") + (vc.open_sinks != null ? " \u00b7 " + vc.open_sinks + " sinks" : "")) + "</td>" +
@@ -1448,7 +1824,7 @@
 
         return "<tr class='clickable-row has-row-menu au-da-row" + (isExpanded ? " selected-row" : "") + "' tabindex='0' aria-expanded='" + (isExpanded ? "true" : "false") + "' data-au-key='" + esc(rowKey) + "'>" +
           "<td class='mono fw-600' data-label='Check'><span class='row-caret' aria-hidden='true'>" + caret + "</span>" + formatWithWbr(shortId(name)) + "</td>" +
-          "<td data-label='Status'><span class='pill " + sevClass(st) + "'>" + esc(st) + "</span></td>" +
+          "<td data-label='Status'><span class='pill " + auditStatusPillClass(sevClass(st), stCls) + "'>" + esc(st) + "</span></td>" +
           "<td class='mono' data-label='Domain'>" + esc(dom || "-") + "</td>" +
           "<td data-label='Detail'><span class='fw-500'>" + esc(detail) + "</span>" + (loc && loc !== detail ? "<div class='mono muted text-xs mt-2'>" + formatWithWbr(loc) + "</div>" : "") + expandedHtml + "</td>" +
           "<td class='row-menu-cell'>" + rowMenuHtml + "</td>" +
@@ -1458,6 +1834,7 @@
       const daTruncated = Boolean(da.truncated || da.dropped_items || daTotal > daItems.length);
       const daCanPage = Boolean(hasTools && !da._pageCacheMiss && (da.ui_page_available === true || (daTruncated && da.ui_page_available !== false)));
       const daPageLabel = daItems.length === 0 ? "Page Cached" : "Load more";
+      const daErrMsg = panels.error.da || (da.ok === false ? (da.error || da.raw_output || "") : "");
       const daTruncBanner = (daTruncated || daCanPage)
         ? "<div class='banner warning banner-row mb-8'><span>Domain audit payload truncated by size budget (" + esc(daItems.length) + " of " + esc(daTotal) + " items shown). Use Mode (<code>ai_mcp</code> or <code>iac_cicd</code>) to narrow scope.</span>" +
             (daCanPage ? "<button type='button' id='au-da-load-more-btn' class='compact primary busy-lock au-da-load-more-btn'>" + esc(daPageLabel) + "</button>" : "") +
@@ -1492,6 +1869,7 @@
         "<div class='card-title'>" +
           "<div class='actions-row'><strong>Domain Audit</strong>" +
             (da.mode ? "<span class='pill neutral'>" + esc(da.mode) + "</span>" : "") +
+            (daBusy ? "<span class='pill info'>Running...</span>" : "") +
             (da.scanned_files != null ? "<span class='muted mono text-xs'>" + esc(da.scanned_files) + " files</span>" : "") +
             (daTotal > 0 ? "<span class='muted mono text-xs'>" + esc(daTotal) + " item(s)</span>" : "") +
           "</div>" +
@@ -1501,14 +1879,18 @@
             renderDomainAuditRunnerControls(af, false) +
           "</div>" +
         "</div>" +
+        (daErrMsg ? "<div class='banner danger mb-8'>" + esc(daErrMsg) + "</div>" : "") +
         renderDaSummaryMetaHtml(da) +
         daTruncBanner +
         daBodyHtml +
       "</div>";
     } else if (rt || vf) {
       html += "<div class='card'>" +
-        "<div class='card-title'><strong>Domain Audit</strong>" + renderDomainAuditRunnerControls(af, true) + "</div>" +
-        "<div class='muted text-xs'>Run AI/MCP or IaC/CI-CD configuration checks on this repository.</div>" +
+        "<div class='card-title'><div class='actions-row'><strong>Domain Audit</strong>" + (daBusy ? "<span class='pill info'>Running...</span>" : "") + "</div>" + renderDomainAuditRunnerControls(af, true) + "</div>" +
+        (panels.error.da ? "<div class='banner danger mb-6'>" + esc(panels.error.da) + "</div>" : "") +
+        (daBusy
+          ? renderSkeletonCard(3)
+          : "<div class='muted text-xs'>Run AI/MCP or IaC/CI-CD configuration checks on this repository.</div>") +
       "</div>";
     }
 
@@ -1571,7 +1953,7 @@
           : "";
         return "<tr class='" + (hasExtra ? "clickable-row " : "") + "has-row-menu rt-probe-row" + (isExpanded ? " selected-row" : "") + "'" + (hasExtra ? " tabindex='0' aria-expanded='" + (isExpanded ? "true" : "false") + "'" : "") + " data-au-key='" + esc(rowKey) + "'>" +
           "<td class='mono' data-label='Probe'>" + esc(probeId) + "</td>" +
-          "<td data-label='Verdict'><span class='pill " + redteamVerdictClass(st) + "'>" + esc(st) + "</span></td>" +
+          "<td data-label='Verdict'><span class='pill " + auditStatusPillClass(redteamVerdictClass(st), stCls) + "'>" + esc(st) + "</span></td>" +
           "<td class='mono' data-label='Target'>" + esc(target) + (p.family && target !== p.family ? "<div class='muted text-xs'>" + esc(p.family) + "</div>" : "") + "</td>" +
           "<td data-label='Detail'><span>" + esc(detail) + "</span>" + extra + "</td>" +
           "<td class='row-menu-cell'>" + rowMenuHtml + "</td>" +
@@ -1585,14 +1967,17 @@
         const sName = typeof s === "string" ? s.trim() : String((s && (s.name || s.server || s.id || s.target_name)) || "").trim();
         if (!sName || seenServers.has(sName)) continue;
         seenServers.add(sName);
-        const sTransport = s && typeof s === "object" && s.transport ? " (" + s.transport + ")" : "";
-        rtServers.push({ name: sName, label: sName + sTransport });
+        const sTransportRaw = s && typeof s === "object" && s.transport ? String(s.transport).trim() : "";
+        const sTransport = sTransportRaw ? " (" + sTransportRaw + ")" : "";
+        rtServers.push({ name: sName, transport: sTransportRaw, label: sName + sTransport });
       }
       const rtServerDatalistHtml = rtServers.length
         ? "<datalist id='au-rt-servers-list'>" + rtServers.map((s) => "<option value='" + esc(s.name) + "'></option>").join("") + "</datalist>"
         : "";
-      const famVal = af.rtFamilies != null ? af.rtFamilies : "";
-      const tVal = af.rtTimeout != null && String(af.rtTimeout).trim() !== "" ? af.rtTimeout : "10";
+      const probeFamVal = af.probeFamilies != null ? af.probeFamilies : (af.rtFamilies != null ? af.rtFamilies : "");
+      const probeTVal = (af.probeTimeout != null && String(af.probeTimeout).trim() !== "")
+        ? af.probeTimeout
+        : (af.rtTimeout != null && String(af.rtTimeout).trim() !== "" ? af.rtTimeout : "10");
       const canProbeLive = Boolean(rtServers.length > 0 && hasProjTools);
       const probePanelHtml = (canProbeLive && af.probeOpen)
         ? "<div id='au-probe-panel' class='card card-inset mb-10 p-10'>" +
@@ -1600,14 +1985,14 @@
             "<div class='muted text-xs mb-8'>Passes selected <code>target_servers</code> (and <code>probe_live: true</code> with <code>stdio_allowlist</code> for live probing), optional <code>families</code>, and <code>timeout</code> (1\u201330s).</div>" +
             "<div class='actions-row mb-8'>" +
               rtServers.map((srv) =>
-                "<label class='inline-check mono text-xs'><input type='checkbox' class='au-probe-srv-chk' value='" + esc(srv.name) + "' checked /> <span>" + esc(srv.label) + "</span></label>"
+                "<label class='inline-check mono text-xs'><input type='checkbox' class='au-probe-srv-chk' value='" + esc(srv.name) + "' data-transport='" + esc(srv.transport || "") + "' checked /> <span>" + esc(srv.label) + "</span></label>"
               ).join("") +
             "</div>" +
             "<div class='actions-row mb-8'>" +
               "<label for='au-probe-families-inp' class='sr-only'>Probe families</label>" +
-              "<input id='au-probe-families-inp' type='text' class='toolbar-input-grow' placeholder='families (comma-sep, optional)' value='" + esc(famVal) + "' />" +
+              "<input id='au-probe-families-inp' type='text' class='toolbar-input-grow' placeholder='families (comma-sep, optional)' value='" + esc(probeFamVal) + "' />" +
               "<label for='au-probe-timeout-inp' class='sr-only'>Sandbox timeout (s)</label>" +
-              "<input id='au-probe-timeout-inp' type='number' min='1' max='30' class='toolbar-select-compact' value='" + esc(tVal) + "' title='Timeout in seconds (1-30)' />" +
+              "<input id='au-probe-timeout-inp' type='number' min='1' max='30' class='toolbar-select-compact' value='" + esc(probeTVal) + "' title='Timeout in seconds (1-30)' />" +
             "</div>" +
             "<div class='actions-row'>" +
               "<button type='button' id='au-probe-run-btn' class='compact primary busy-lock'>Run Live Sandbox Probe</button>" +
@@ -1628,6 +2013,7 @@
       const rtTruncated = Boolean(rt.truncated || rt.dropped_items || rtTotal > rtItems.length);
       const rtCanPage = Boolean(hasTools && !rt._pageCacheMiss && (rt.ui_page_available === true || (rtTruncated && rt.ui_page_available !== false)));
       const rtPageLabel = rtItems.length === 0 ? "Page Cached" : "Load more";
+      const rtErrMsg = panels.error.rt || (rt.ok === false ? (rt.error || rt.raw_output || "") : "");
       const rtTruncBanner = (rtTruncated || rtCanPage)
         ? "<div class='banner warning banner-row mb-8'><span>Red-team probes truncated by size budget (" + esc(rtItems.length) + " of " + esc(rtTotal) + " probes shown). Filter <code>families</code> or <code>target_servers</code> to narrow scope.</span>" +
             (rtCanPage ? "<button type='button' id='au-rt-load-more-btn' class='compact primary busy-lock au-rt-load-more-btn'>" + esc(rtPageLabel) + "</button>" : "") +
@@ -1654,6 +2040,7 @@
         "<div class='card-title'>" +
           "<div class='actions-row'><strong>MCP Adversarial Red-Team</strong>" +
             (isLive ? "<span class='pill warning'>live-sandbox</span>" : "<span class='pill info'>" + esc(rt.sandbox_mode || "static") + "</span>") +
+            (rtBusy ? "<span class='pill info'>Running...</span>" : "") +
             (rtServers.length ? "<span class='muted mono text-xs'>" + esc(rtServers.length) + " server(s)</span>" : "") +
           "</div>" +
           "<div class='actions-row'>" +
@@ -1662,6 +2049,7 @@
             (canProbeLive ? "<button type='button' id='au-probe-toggle-btn' class='compact' aria-expanded='" + (af.probeOpen ? "true" : "false") + "'>Target / Probe Servers</button>" : "") +
           "</div>" +
         "</div>" +
+        (rtErrMsg ? "<div class='banner danger mb-8'>" + esc(rtErrMsg) + "</div>" : "") +
         rtServerDatalistHtml +
         rtTruncBanner +
         rtConfigPanelHtml +
@@ -1673,8 +2061,11 @@
       "</div>";
     } else if (da || vf) {
       html += "<div class='card'>" +
-        "<div class='card-title'><strong>MCP Adversarial Red-Team</strong>" + renderRedteamRunnerControls(af, true) + "</div>" +
-        "<div class='muted text-xs'>Run sandboxed adversarial probes against discovered MCP servers.</div>" +
+        "<div class='card-title'><div class='actions-row'><strong>MCP Adversarial Red-Team</strong>" + (rtBusy ? "<span class='pill info'>Running...</span>" : "") + "</div>" + renderRedteamRunnerControls(af, true) + "</div>" +
+        (panels.error.rt ? "<div class='banner danger mb-6'>" + esc(panels.error.rt) + "</div>" : "") +
+        (rtBusy
+          ? renderSkeletonCard(3)
+          : "<div class='muted text-xs'>Run sandboxed adversarial probes against discovered MCP servers.</div>") +
       "</div>";
     }
 

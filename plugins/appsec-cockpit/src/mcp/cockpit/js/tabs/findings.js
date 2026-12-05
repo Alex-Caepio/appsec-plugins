@@ -62,9 +62,76 @@
     return entry ? entry.record : null;
   }
 
+  const anonFindingKeys = typeof WeakMap === "function" ? new WeakMap() : null;
+  let anonFindingSeq = 0;
+
+  function findingRowKey(f, fallbackIdx) {
+    if (!f || typeof f !== "object") return fallbackIdx != null ? ("__row_" + fallbackIdx) : "";
+    const sid = findingStableId(f);
+    if (sid) return sid;
+    if (anonFindingKeys) {
+      let k = anonFindingKeys.get(f);
+      if (!k) {
+        k = "__obj_" + (++anonFindingSeq);
+        anonFindingKeys.set(f, k);
+      }
+      return k;
+    }
+    return fallbackIdx != null ? ("__row_" + fallbackIdx) : "";
+  }
+
+  function clearIndexRowSelections(isSecMode) {
+    const fv = state.findingsView;
+    if (!fv) return;
+    if (isSecMode) {
+      if (fv.checkedSecretIds instanceof Set) {
+        for (const sid of Array.from(fv.checkedSecretIds)) {
+          if (/^sec:__row_\d+$/.test(String(sid))) {
+            fv.checkedSecretIds.delete(sid);
+            if (fv.checkedSecretRecords instanceof Map) fv.checkedSecretRecords.delete(sid);
+          }
+        }
+      }
+      if (/^sec:__row_\d+$/.test(String(fv.selectedId || ""))) {
+        fv.selectedId = null;
+      }
+    } else {
+      if (fv.checkedIds instanceof Set) {
+        for (const id of Array.from(fv.checkedIds)) {
+          if (/^__row_\d+$/.test(String(id))) {
+            fv.checkedIds.delete(id);
+            if (fv.checkedRecords instanceof Map) fv.checkedRecords.delete(id);
+          }
+        }
+      }
+      if (/^__row_\d+$/.test(String(fv.selectedId || ""))) {
+        fv.selectedId = null;
+        fv._inspectedRecord = null;
+      }
+    }
+  }
+
+  function resolveFindingByAnyId(fid) {
+    if (!fid) return null;
+    const direct = findFindingRecordById(fid);
+    if (direct) return direct;
+    const fv = state.findingsView;
+    const items = Array.isArray(fv._lastItems) ? fv._lastItems : [];
+    const startIdx = fv._lastStartIdx || 0;
+    const byVisible = items.find((it, idx) =>
+      it && (findingRowKey(it, startIdx + idx) === fid || ("__row_" + (startIdx + idx)) === fid)
+    );
+    if (byVisible) return byVisible;
+    const recMap = fv.checkedRecords instanceof Map ? fv.checkedRecords : null;
+    if (recMap && recMap.has(fid)) return recMap.get(fid);
+    const insp = fv._inspectedRecord;
+    if (insp && (fid === fv.selectedId || findingRowKey(insp) === fid)) return insp;
+    return null;
+  }
+
   function isCrosswalkJumpTag(tag) {
     const t = String(tag || "").trim();
-    return /^CWE-\d+/i.test(t) || /^(?:ASVS(?:4|5)?-)?V\d+(?:\.\d+)*/i.test(t);
+    return /^CWE-\d+$/i.test(t) || /^(?:ASVS(?:4|5)?-)?V\d+(?:\.\d+)*$/i.test(t);
   }
 
   function normalizeCrosswalkTagQuery(tag) {
@@ -320,6 +387,15 @@
     if (list.length > 20) {
       lines.push("... plus " + (list.length - 20) + " additional selected finding(s).");
     }
+    const rawBody = String(jsonText || "").slice(0, 4000);
+    let maxTicks = 2;
+    const tickRuns = rawBody.match(/`+/g);
+    if (tickRuns) {
+      for (const run of tickRuns) {
+        if (run.length > maxTicks) maxTicks = run.length;
+      }
+    }
+    const fence = "`".repeat(maxTicks + 1);
     lines.push(
       "",
       "Tasks:",
@@ -328,9 +404,9 @@
       "3. Summarize exact file:line evidence and wait for explicit human reviewer approval before passing `vex` + `ignore_vex_not_affected: true` to `appsec_gate`.",
       "",
       "Draft JSON:",
-      "```json",
-      String(jsonText || "").slice(0, 4000),
-      "```"
+      fence + "json",
+      rawBody,
+      fence
     );
     return lines.filter((l) => l !== "").join("\n");
   }
@@ -406,10 +482,13 @@
     };
   }
 
-  function renderVexDraftBoxHtml(items) {
+  function renderVexDraftBoxHtml(items, scopeOverride) {
     const vd = getVexDraftState();
     const list = Array.isArray(items) && items.length ? items : vd.items;
     if (!vd.open || !list.length) return "";
+    const boxScope = scopeOverride === "batch" ? "batch" : (scopeOverride === "drawer" ? "drawer" : (vd.scope === "batch" ? "batch" : "drawer"));
+    const boxId = "fv-vex-box-" + boxScope;
+    const justSelId = "fv-vex-just-sel-" + boxScope;
     const jsonStr = buildVexDraftJson(list, vd.format, vd.justification);
     const impact = computeVexImpactPreview(list);
     const impactCls = impact.delta > 0 ? (impact.after === 0 ? " success" : "") : " warning";
@@ -426,20 +505,20 @@
       ["vulnerable_code_cannot_be_controlled_by_adversary", "Not adversary-controlled"],
       ["inline_mitigations_already_exist", "Inline mitigations exist"]
     ];
-    return "<div class='vex-box' id='fv-vex-box'>" +
+    return "<div class='vex-box' id='" + esc(boxId) + "' data-vex-scope='" + esc(boxScope) + "'>" +
       "<div class='flex-row flex-wrap items-center justify-between gap-6 mb-4'>" +
         "<strong class='text-sm'>OpenVEX / Baseline Triage Draft (" + esc(list.length) + ")</strong>" +
         "<div class='actions-row'>" +
           "<div class='seg-group'>" +
-            "<button type='button' class='chip-btn compact fv-vex-fmt-btn" + (vd.format === "openvex" ? " active" : "") + "' data-fmt='openvex' data-focus-key='drawer-vex-fmt-openvex'>OpenVEX</button>" +
-            "<button type='button' class='chip-btn compact fv-vex-fmt-btn" + (vd.format === "cdx" ? " active" : "") + "' data-fmt='cdx' data-focus-key='drawer-vex-fmt-cdx'>CycloneDX</button>" +
+            "<button type='button' class='chip-btn compact fv-vex-fmt-btn" + (vd.format === "openvex" ? " active" : "") + "' data-fmt='openvex' data-vex-scope='" + esc(boxScope) + "' data-focus-key='" + esc(boxScope + "-vex-fmt-openvex") + "'>OpenVEX</button>" +
+            "<button type='button' class='chip-btn compact fv-vex-fmt-btn" + (vd.format === "cdx" ? " active" : "") + "' data-fmt='cdx' data-vex-scope='" + esc(boxScope) + "' data-focus-key='" + esc(boxScope + "-vex-fmt-cdx") + "'>CycloneDX</button>" +
           "</div>" +
-          "<button type='button' class='compact fv-vex-close-btn' data-focus-key='drawer-vex-close' aria-label='Close VEX draft'>Close</button>" +
+          "<button type='button' class='compact fv-vex-close-btn' data-vex-scope='" + esc(boxScope) + "' data-focus-key='" + esc(boxScope + "-vex-close") + "' aria-label='Close VEX draft'>Close</button>" +
         "</div>" +
       "</div>" +
       "<div class='flex-row flex-wrap items-center gap-6 mb-6'>" +
-        "<label for='fv-vex-just-sel' class='text-xs muted fw-600'>Justification:</label>" +
-        selectWrapHtml("fv-vex-just-sel", "class='toolbar-select-compact' aria-label='VEX justification'",
+        "<label for='" + esc(justSelId) + "' class='text-xs muted fw-600'>Justification:</label>" +
+        selectWrapHtml(justSelId, "class='toolbar-select-compact fv-vex-just-sel' data-vex-scope='" + esc(boxScope) + "' aria-label='VEX justification'",
           justOpts.map(([val, lbl]) => "<option value='" + esc(val) + "'" + (vd.justification === val ? " selected" : "") + ">" + esc(lbl) + "</option>").join("")
         ) +
       "</div>" +
@@ -450,8 +529,8 @@
       "</div>" +
       "<pre class='vex-box-pre'>" + esc(jsonStr) + "</pre>" +
       "<div class='actions-row mt-6'>" +
-        "<button type='button' class='compact primary fv-vex-copy-btn' data-focus-key='drawer-vex-copy'>Copy VEX JSON</button>" +
-        (hasMsg ? "<button type='button' class='compact fv-vex-ai-btn' data-focus-key='drawer-vex-ai'>Request Four-Eyes AI Review</button>" : "") +
+        "<button type='button' class='compact primary fv-vex-copy-btn' data-vex-scope='" + esc(boxScope) + "' data-focus-key='" + esc(boxScope + "-vex-copy") + "'>Copy VEX JSON</button>" +
+        (hasMsg ? "<button type='button' class='compact fv-vex-ai-btn' data-vex-scope='" + esc(boxScope) + "' data-focus-key='" + esc(boxScope + "-vex-ai") + "'>Request Four-Eyes AI Review</button>" : "") +
       "</div>" +
     "</div>";
   }
@@ -504,7 +583,7 @@
   function getDrawerItemFid(item, absIdx, isSec) {
     if (!item || typeof item !== "object") return "";
     if (isSec) return secretReceiptStableId(item, absIdx);
-    return findingStableId(item) || ("__row_" + absIdx);
+    return findingRowKey(item, absIdx);
   }
 
   function getDrawerNavState(explicitSid, explicitSec) {
@@ -629,10 +708,11 @@
     "</aside>";
   }
 
-  function renderFindingDetailDrawerBodyHtml(f) {
+  function renderFindingDetailDrawerBodyHtml(f, explicitFid) {
     if (!f) return "";
     const fv = state.findingsView;
     const stableId = findingStableId(f);
+    const bodyFid = explicitFid || f.id || stableId || findingRowKey(f);
     const file = f.file || f.path || "";
     const line = f.line || f.start_line || "";
     const endLine = f.end_line && f.end_line !== line ? "-" + f.end_line : "";
@@ -642,7 +722,7 @@
     const epss = f.epss_score != null ? f.epss_score : f.epss;
     const sla = formatSlaPill(f);
     const vexLabel = typeof getFindingVexState === "function" ? getFindingVexState(f) : "";
-    const tagsExpanded = Boolean(fv._tagsExpandedFor && fv._tagsExpandedFor === (f.id || stableId));
+    const tagsExpanded = Boolean(fv._tagsExpandedFor && fv._tagsExpandedFor === bodyFid);
     const shownTags = tagsExpanded ? allTags : allTags.slice(0, 4);
     const extraTagCount = tagsExpanded ? 0 : Math.max(0, allTags.length - shownTags.length);
 
@@ -667,7 +747,7 @@
     }
 
     const vd = getVexDraftState();
-    const drawerVexHtml = (vd.open && vd.scope === "drawer") ? renderVexDraftBoxHtml([f]) : "";
+    const drawerVexHtml = (vd.open && vd.scope === "drawer") ? renderVexDraftBoxHtml([f], "drawer") : "";
     const fullIdVal = f.id || stableId || "";
     const sid = shortId(fullIdVal);
     const statusText = f.status
@@ -708,8 +788,8 @@
       (f.remediation_draft ? "<div class='card card-inset mt-6 mb-0'><div class='card-label'>Remediation Guidance</div><div class='mt-4'>" + esc(f.remediation_draft) + "</div></div>" : "") +
       (allTags.length ? "<div class='mt-8'><div class='card-label'>Compliance &amp; Standards</div><div class='badge-row'>" +
         shownTags.map((t, tIdx) => "<button type='button' class='pill neutral cursor-pointer fv-tag-jump' data-tag='" + esc(t) + "' data-focus-key='drawer-tag-" + tIdx + "' title='Filter findings by " + esc(t) + "'>" + esc(t) + "</button>").join("") +
-        (extraTagCount > 0 ? "<button type='button' class='pill neutral cursor-pointer fv-tags-toggle-btn' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-tags-toggle' title='Show all compliance tags'>+" + esc(extraTagCount) + "</button>" : "") +
-        (tagsExpanded && allTags.length > 4 ? "<button type='button' class='pill neutral cursor-pointer fv-tags-toggle-btn' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-tags-toggle'>Show less</button>" : "") +
+        (extraTagCount > 0 ? "<button type='button' class='pill neutral cursor-pointer fv-tags-toggle-btn' data-id='" + esc(bodyFid) + "' data-focus-key='drawer-tags-toggle' title='Show all compliance tags'>+" + esc(extraTagCount) + "</button>" : "") +
+        (tagsExpanded && allTags.length > 4 ? "<button type='button' class='pill neutral cursor-pointer fv-tags-toggle-btn' data-id='" + esc(bodyFid) + "' data-focus-key='drawer-tags-toggle'>Show less</button>" : "") +
         crosswalkTags.map((cq, cIdx) => "<button type='button' class='pill info cursor-pointer fv-crosswalk-jump' data-tag='" + esc(cq) + "' data-focus-key='drawer-cw-" + cIdx + "' title='Jump to ASVS & Crosswalk filtered by " + esc(cq) + "'>" + esc(cq) + " Crosswalk \u2192</button>").join("") +
       "</div></div>" : "") +
       drawerVexHtml;
@@ -718,7 +798,8 @@
   function renderFindingDetailDrawer(f, data, explicitFid) {
     if (!f) return "";
     const stableId = findingStableId(f);
-    const drawerFid = explicitFid || state.findingsView.selectedId || f.id || stableId || "";
+    const drawerFid = explicitFid || state.findingsView.selectedId || f.id || stableId || findingRowKey(f);
+    const actionFid = f.id || stableId || drawerFid;
     const file = f.file || f.path || "";
     const line = f.line || f.start_line || "";
     const endLine = f.end_line && f.end_line !== line ? "-" + f.end_line : "";
@@ -743,15 +824,15 @@
 
     const menuItems = [
       file ? "<button type='button' role='menuitem' class='open-file-btn' data-file='" + esc(file) + "' data-focus-key='drawer-open-file'>" + (state.auxPaneSupported !== false ? "Open File" : "Copy Path") + "</button>" : "",
-      hasMsg ? "<button type='button' role='menuitem' class='fv-ai-explain-btn' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-ai-explain'>Ask AI to Explain</button>" : "",
-      hasMsg ? "<button type='button' role='menuitem' class='fv-ai-fix-btn' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-ai-fix'>Ask AI to Fix</button>" : "",
+      hasMsg ? "<button type='button' role='menuitem' class='fv-ai-explain-btn' data-id='" + esc(actionFid) + "' data-focus-key='drawer-ai-explain'>Ask AI to Explain</button>" : "",
+      hasMsg ? "<button type='button' role='menuitem' class='fv-ai-fix-btn' data-id='" + esc(actionFid) + "' data-focus-key='drawer-ai-fix'>Ask AI to Fix</button>" : "",
       (f.id && hasCtx)
         ? "<button type='button' role='menuitem' class='ctx-btn' data-id='" + esc(f.id) + "' data-rule='" + esc(f.rule_id || "") + "' data-loc='" + esc(locPlain) + "' data-focus-key='drawer-ctx'>" + (pinned ? "Pinned \u2713" : "Pin to Context") + "</button>"
         : "",
-      "<button type='button' role='menuitem' class='fv-vex-draft-btn' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-vex-draft'>Draft OpenVEX / Baseline Triage</button>",
-      hasMsg ? "<button type='button' role='menuitem' class='fv-skill-btn' data-skill='variant-rule-author' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-skill-variant'>Skill: Variant Rule</button>" : "",
-      hasMsg ? "<button type='button' role='menuitem' class='fv-skill-btn' data-skill='authz-idor-matrix' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-skill-authz'>Skill: Authz Matrix</button>" : "",
-      hasMsg ? "<button type='button' role='menuitem' class='fv-skill-btn' data-skill='taint-sink-audit' data-id='" + esc(f.id || stableId) + "' data-focus-key='drawer-skill-taint'>Skill: Taint Audit</button>" : ""
+      "<button type='button' role='menuitem' class='fv-vex-draft-btn' data-id='" + esc(actionFid) + "' data-focus-key='drawer-vex-draft'>Draft OpenVEX / Baseline Triage</button>",
+      hasMsg ? "<button type='button' role='menuitem' class='fv-skill-btn' data-skill='variant-rule-author' data-id='" + esc(actionFid) + "' data-focus-key='drawer-skill-variant'>Skill: Variant Rule</button>" : "",
+      hasMsg ? "<button type='button' role='menuitem' class='fv-skill-btn' data-skill='authz-idor-matrix' data-id='" + esc(actionFid) + "' data-focus-key='drawer-skill-authz'>Skill: Authz Matrix</button>" : "",
+      hasMsg ? "<button type='button' role='menuitem' class='fv-skill-btn' data-skill='taint-sink-audit' data-id='" + esc(actionFid) + "' data-focus-key='drawer-skill-taint'>Skill: Taint Audit</button>" : ""
     ].filter(Boolean).join("");
 
     const actionsMenuHtml = menuItems
@@ -767,7 +848,7 @@
         "<span class='mono fw-600 min-w-0'>" + formatWithWbr(f.rule_id || shortId(f.id) || "Finding") + "</span>",
         navState
       ) +
-      "<div class='drawer-body'>" + renderFindingDetailDrawerBodyHtml(f) + "</div>" +
+      "<div class='drawer-body'>" + renderFindingDetailDrawerBodyHtml(f, actionFid) + "</div>" +
       ((primaryActionHtml || verifyActionHtml || actionsMenuHtml)
         ? "<div class='drawer-actions-sticky'>" + primaryActionHtml + verifyActionHtml + actionsMenuHtml + "</div>"
         : "") +
@@ -777,9 +858,15 @@
   function applyFindingsFilter() {
     const fv = state.findingsView;
     const data = state.tabData.scan;
+    const isSecMode = fv.kind === "secret_receipts";
+    clearIndexRowSelections(isSecMode);
     syncFindingsToolbarControls();
 
-    if (state.hostCapabilities.serverTools && (fv.pageResult || (data && (data.truncated || data.ui_page_available || data.summary_only)))) {
+    const receipts = (data && data.secret_audit && Array.isArray(data.secret_audit.receipts)) ? data.secret_audit.receipts : [];
+    const receiptsCount = (data && data.secret_audit && data.secret_audit.receipts_count != null)
+      ? Number(data.secret_audit.receipts_count)
+      : (data && data.receipts_count != null ? Number(data.receipts_count) : receipts.length);
+    if (state.hostCapabilities.serverTools && (fv.pageResult || (data && (data.truncated || data.ui_page_available || data.summary_only || (isSecMode && receipts.length < receiptsCount))))) {
       fetchFindingsPage(0);
     } else {
       fv.offset = 0;
@@ -880,9 +967,13 @@
   function collectCheckedFindings() {
     const fv = state.findingsView;
     const ids = Array.from(fv.checkedIds || []);
-    const visibleMap = new Map((fv._lastItems || []).map((it, idx) => [findingStableId(it) || ("__row_" + ((fv._lastStartIdx || 0) + idx)), it]));
+    const startIdx = fv._lastStartIdx || 0;
+    const visibleMap = new Map((fv._lastItems || []).map((it, idx) => [findingRowKey(it, startIdx + idx), it]));
     const recMap = fv.checkedRecords instanceof Map ? fv.checkedRecords : null;
-    return ids.map((id) => visibleMap.get(id) || (recMap && recMap.get(id)) || findFindingRecordById(id)).filter(Boolean);
+    return ids.map((id) => {
+      if (recMap && recMap.has(id)) return recMap.get(id);
+      return visibleMap.get(id) || resolveFindingByAnyId(id);
+    }).filter(Boolean);
   }
 
   function collectCheckedSecretEntries() {
@@ -892,9 +983,13 @@
     const visibleMap = new Map((fv._lastItems || []).map((it, idx) => [secretReceiptStableId(it, startIdx + idx), { record: it, index: startIdx + idx }]));
     const recMap = fv.checkedSecretRecords instanceof Map ? fv.checkedSecretRecords : null;
     return ids.map((sid) => {
+      const mapped = recMap ? recMap.get(sid) : null;
+      if (mapped && /^sec:__row_\d+$/.test(String(sid))) {
+        const m = String(sid).match(/^sec:__row_(\d+)$/);
+        return { record: mapped, sid, index: m ? Number(m[1]) : null };
+      }
       const vis = visibleMap.get(sid);
       if (vis && vis.record) return { record: vis.record, sid, index: vis.index };
-      const mapped = recMap ? recMap.get(sid) : null;
       if (mapped) {
         const m = String(sid).match(/^sec:__row_(\d+)$/);
         return { record: mapped, sid, index: m ? Number(m[1]) : null };
@@ -960,7 +1055,7 @@
         const checkedList = collectCheckedFindings();
         vd.items = checkedList;
         vexPanel.classList.toggle("hidden", checkedList.length === 0);
-        vexPanel.innerHTML = checkedList.length ? renderVexDraftBoxHtml(checkedList) : "";
+        vexPanel.innerHTML = checkedList.length ? renderVexDraftBoxHtml(checkedList, "batch") : "";
       } else {
         vexPanel.classList.add("hidden");
         vexPanel.innerHTML = "";
@@ -1108,9 +1203,11 @@
         fv.offset = 0;
         fv.pageResult = null;
         const curData = state.tabData.scan;
-        const hasInlineSec = Boolean(curData && curData.secret_audit && Array.isArray(curData.secret_audit.receipts) && curData.secret_audit.receipts.length > 0);
-        const secCount = (curData && curData.secret_audit && curData.secret_audit.receipts_count != null) ? Number(curData.secret_audit.receipts_count) : 0;
-        if (state.hostCapabilities.serverTools && curData && (curData.truncated || curData.ui_page_available || (k === "secret_receipts" && !hasInlineSec && secCount > 0))) {
+        const inlineSecLen = (curData && curData.secret_audit && Array.isArray(curData.secret_audit.receipts)) ? curData.secret_audit.receipts.length : 0;
+        const secCount = (curData && curData.secret_audit && curData.secret_audit.receipts_count != null)
+          ? Number(curData.secret_audit.receipts_count)
+          : (curData && curData.receipts_count != null ? Number(curData.receipts_count) : inlineSecLen);
+        if (state.hostCapabilities.serverTools && curData && (curData.truncated || curData.ui_page_available || (k === "secret_receipts" && inlineSecLen < secCount))) {
           fetchFindingsPage(0);
         } else {
           renderFindings();
@@ -1305,6 +1402,11 @@
         vd.scope = "batch";
         vd.items = list;
         syncFindingsBatchBar();
+        const resultsEl = document.getElementById("findings-results");
+        if (resultsEl && fv.selectedId && fv.kind !== "secret_receipts") {
+          const curF = resolveFindingByAnyId(fv.selectedId);
+          if (curF) refreshDrawerInPlace(resultsEl, curF, false, undefined, fv.selectedId);
+        }
         applyBusyState(true);
         requestNotifySize();
         return;
@@ -1537,10 +1639,10 @@
         } else {
           const rawFindings = data && Array.isArray(data.findings) ? data.findings : [];
           const selFinding =
-            items.find((item, idx) => item && (item.id === nextId || findingStableId(item) === nextId || ("__row_" + (startIdx + idx)) === nextId)) ||
-            rawFindings.find((item) => item && (item.id === nextId || findingStableId(item) === nextId)) ||
+            items.find((item, idx) => item && (item.id === nextId || findingRowKey(item, startIdx + idx) === nextId || ("__row_" + (startIdx + idx)) === nextId)) ||
+            rawFindings.find((item) => item && (item.id === nextId || findingRowKey(item) === nextId)) ||
             (fv.checkedRecords instanceof Map ? fv.checkedRecords.get(nextId) : null) ||
-            ((fv._inspectedRecord && (fv._inspectedRecord.id === nextId || findingStableId(fv._inspectedRecord) === nextId)) ? fv._inspectedRecord : null);
+            ((fv._inspectedRecord && (fv._inspectedRecord.id === nextId || findingRowKey(fv._inspectedRecord) === nextId)) ? fv._inspectedRecord : null);
           fv._inspectedRecord = selFinding || null;
           drawerHtml = selFinding
             ? renderFindingDetailDrawer(selFinding, data, nextId)
@@ -1665,26 +1767,47 @@
       requestNotifySize();
       return;
     }
-    syncDrawerNavHeaderInPlace(existing, fv.selectedId || findingStableId(f), false);
-    const body = existing.querySelector(".drawer-body");
-    if (body) {
-      const prevTop = body.scrollTop;
-      body.innerHTML = renderFindingDetailDrawerBodyHtml(f);
+    const useFid = explicitSid || fv.selectedId || findingRowKey(f, explicitIdx);
+    const freshHtml = renderFindingDetailDrawer(f, state.tabData.scan, useFid);
+    const tmp = document.createElement("template");
+    tmp.innerHTML = freshHtml;
+    const freshDrawer = tmp.content && tmp.content.firstElementChild;
+    const prevBody = existing.querySelector(".drawer-body");
+    const prevTop = prevBody ? prevBody.scrollTop : 0;
+    if (freshDrawer && prevBody) {
+      const curHdr = existing.querySelector(".drawer-header");
+      const newHdr = freshDrawer.querySelector(".drawer-header");
+      const newBody = freshDrawer.querySelector(".drawer-body");
+      const curActs = existing.querySelector(".drawer-actions-sticky");
+      const newActs = freshDrawer.querySelector(".drawer-actions-sticky");
+      if (curHdr && newHdr) curHdr.innerHTML = newHdr.innerHTML;
+      if (newBody) prevBody.innerHTML = newBody.innerHTML;
+      if (curActs && newActs) {
+        curActs.innerHTML = newActs.innerHTML;
+      } else if (!curActs && newActs) {
+        existing.appendChild(newActs);
+      } else if (curActs && !newActs) {
+        curActs.remove();
+      }
       if (scrollToVex) {
-        const vexBox = body.querySelector("#fv-vex-box");
+        const vexBox = prevBody.querySelector("#fv-vex-box-drawer, .vex-box");
         if (vexBox && typeof vexBox.scrollIntoView === "function") {
           vexBox.scrollIntoView({ block: "nearest" });
         }
-        const firstVexCtrl = body.querySelector("#fv-vex-box .fv-vex-fmt-btn, #fv-vex-box select, #fv-vex-box button");
+        const firstVexCtrl = prevBody.querySelector("#fv-vex-box-drawer .fv-vex-fmt-btn, .vex-box .fv-vex-fmt-btn, .vex-box select, .vex-box button");
         focusFindingsTargetSafely(firstVexCtrl);
       } else {
-        if (prevTop) body.scrollTop = prevTop;
-        restoreFocusAndScroll(body, drawerSnap);
+        if (prevTop) prevBody.scrollTop = prevTop;
+        restoreFocusAndScroll(existing, drawerSnap);
       }
     } else {
-      existing.outerHTML = renderFindingDetailDrawer(f, state.tabData.scan, fv.selectedId);
+      existing.outerHTML = freshHtml;
       const nextDrawer = layout.querySelector("aside.detail-drawer");
-      if (nextDrawer) restoreFocusAndScroll(nextDrawer, drawerSnap);
+      if (nextDrawer) {
+        const nb = nextDrawer.querySelector(".drawer-body");
+        if (nb && prevTop) nb.scrollTop = prevTop;
+        restoreFocusAndScroll(nextDrawer, drawerSnap);
+      }
     }
     applyBusyState(true);
     requestNotifySize();
@@ -1763,9 +1886,11 @@
         fv.pageResult = null;
         fv.offset = 0;
         const curData = state.tabData.scan;
-        const hasInlineSec = Boolean(curData && curData.secret_audit && Array.isArray(curData.secret_audit.receipts) && curData.secret_audit.receipts.length > 0);
-        const secCount = (curData && curData.secret_audit && curData.secret_audit.receipts_count != null) ? Number(curData.secret_audit.receipts_count) : 0;
-        if (state.hostCapabilities.serverTools && curData && (curData.truncated || curData.ui_page_available || (toSec && !hasInlineSec && secCount > 0))) {
+        const inlineSecLen = (curData && curData.secret_audit && Array.isArray(curData.secret_audit.receipts)) ? curData.secret_audit.receipts.length : 0;
+        const secCount = (curData && curData.secret_audit && curData.secret_audit.receipts_count != null)
+          ? Number(curData.secret_audit.receipts_count)
+          : (curData && curData.receipts_count != null ? Number(curData.receipts_count) : inlineSecLen);
+        if (state.hostCapabilities.serverTools && curData && (curData.truncated || curData.ui_page_available || (toSec && inlineSecLen < secCount))) {
           fetchFindingsPage(0);
         } else {
           renderFindings();
@@ -1781,26 +1906,28 @@
     resultsEl.dataset.wired = "true";
     const fv = state.findingsView;
 
-    const getVexTargetItems = () => {
+    const getVexTargetItems = (scopeHint) => {
       const vd = getVexDraftState();
-      if (vd.scope === "batch") return collectCheckedFindings();
+      const scope = scopeHint || vd.scope;
+      if (scope === "batch") return collectCheckedFindings();
       if (fv.selectedId) {
-        const found = findFindingRecordById(fv.selectedId);
+        const found = resolveFindingByAnyId(fv.selectedId);
         if (found) return [found];
       }
       return vd.items || [];
     };
 
-    const refreshActiveVexHost = () => {
+    const refreshActiveVexHost = (scopeHint) => {
       const vd = getVexDraftState();
-      if (vd.scope === "batch") {
+      const scope = scopeHint || vd.scope;
+      if (scope === "batch") {
         syncFindingsBatchBar();
         applyBusyState(true);
         requestNotifySize();
         return;
       }
-      const f = fv.selectedId ? findFindingRecordById(fv.selectedId) : (vd.items && vd.items[0]);
-      if (f) refreshDrawerInPlace(resultsEl, f);
+      const f = fv.selectedId ? resolveFindingByAnyId(fv.selectedId) : (vd.items && vd.items[0]);
+      if (f) refreshDrawerInPlace(resultsEl, f, false, undefined, fv.selectedId);
     };
 
     const handleResultsOrBatchClick = (ev) => {
@@ -1809,17 +1936,44 @@
       const data = state.tabData.scan;
 
       if (target.closest("#findings-prev-btn")) {
-        const curOff = (fv.pageResult && fv.pageResult.cached) ? (fv.pageResult.offset || 0) : fv.offset;
-        const nextOff = Math.max(0, curOff - fv.limit);
+        const usePage = fv.pageResult && fv.pageResult.cached;
+        const curOff = usePage ? (fv.pageResult.offset || 0) : fv.offset;
+        const curLim = (usePage && Number(fv.pageResult.limit) > 0) ? Number(fv.pageResult.limit) : Math.max(1, Number(fv.limit || 50));
+        const nextOff = Math.max(0, curOff - curLim);
         if (fv.pageResult && state.hostCapabilities.serverTools) fetchFindingsPage(nextOff);
         else { fv.offset = nextOff; renderFindings(); applyBusyState(true); requestNotifySize(); }
         return;
       }
 
       if (target.closest("#findings-next-btn")) {
-        const curOff = (fv.pageResult && fv.pageResult.cached) ? (fv.pageResult.offset || 0) : fv.offset;
-        const nextOff = curOff + fv.limit;
-        if (state.hostCapabilities.serverTools && (fv.pageResult || (data && (data.truncated || data.ui_page_available)))) {
+        const isSecMode = fv.kind === "secret_receipts";
+        const pageKind = isSecMode ? "secret_receipts" : "findings";
+        const usePage = fv.pageResult && fv.pageResult.cached && (fv.pageResult.kind || "findings") === pageKind;
+        const curOff = usePage ? (fv.pageResult.offset || 0) : fv.offset;
+        const rawItemsLen = usePage && Array.isArray(fv.pageResult.items)
+          ? fv.pageResult.items.length
+          : (Array.isArray(fv._lastItems) ? fv._lastItems.length : 0);
+        const retVal = usePage && fv.pageResult.returned != null ? Number(fv.pageResult.returned) : NaN;
+        const receipts = (data && data.secret_audit && Array.isArray(data.secret_audit.receipts)) ? data.secret_audit.receipts : [];
+        const receiptsCount = (data && data.secret_audit && data.secret_audit.receipts_count != null)
+          ? Number(data.secret_audit.receipts_count)
+          : (data && data.receipts_count != null ? Number(data.receipts_count) : receipts.length);
+        const hasServerBacking = Boolean(
+          state.hostCapabilities.serverTools &&
+          (fv.pageResult || (data && (data.truncated || data.ui_page_available || (isSecMode && receipts.length < receiptsCount))))
+        );
+        let step;
+        if (usePage) {
+          step = Number.isFinite(retVal) && retVal > 0
+            ? retVal
+            : (rawItemsLen > 0 ? rawItemsLen : Math.max(1, Number(fv.limit || 50)));
+        } else if (hasServerBacking) {
+          step = rawItemsLen;
+        } else {
+          step = Math.max(1, Number(fv.limit || 50));
+        }
+        const nextOff = curOff + step;
+        if (hasServerBacking) {
           fetchFindingsPage(nextOff);
         } else {
           fv.offset = nextOff;
@@ -1850,6 +2004,7 @@
         const defaultDir = (sortKey === "severity" || sortKey === "risk" || sortKey === "git") ? "desc" : "asc";
         const sortObj = ensureFindingsSortState(isSecMode);
         toggleSortState(sortObj, sortKey, defaultDir);
+        clearIndexRowSelections(isSecMode);
         fv._pendingSortFocusKey = sortKey;
         const data = state.tabData.scan;
         const pageKind = isSecMode ? "secret_receipts" : "findings";
@@ -1865,6 +2020,7 @@
           fetchFindingsPage(0);
           return;
         }
+        fv.offset = 0;
         renderFindings();
         applyBusyState(true);
         requestNotifySize();
@@ -1912,10 +2068,10 @@
 
       const tagsBtn = target.closest(".fv-tags-toggle-btn");
       if (tagsBtn) {
-        const fid = tagsBtn.getAttribute("data-id") || tagsBtn.getAttribute("data-fid") || "";
+        const fid = tagsBtn.getAttribute("data-id") || tagsBtn.getAttribute("data-fid") || fv.selectedId || "";
         fv._tagsExpandedFor = fv._tagsExpandedFor === fid ? "" : fid;
-        const f = findFindingRecordById(fid) || (fv.selectedId ? findFindingRecordById(fv.selectedId) : null);
-        if (f) refreshDrawerInPlace(resultsEl, f);
+        const f = resolveFindingByAnyId(fid) || (fv.selectedId ? resolveFindingByAnyId(fv.selectedId) : null);
+        if (f) refreshDrawerInPlace(resultsEl, f, false, undefined, fv.selectedId || fid);
         return;
       }
 
@@ -1937,42 +2093,55 @@
       if (vexDraftBtn) {
         closeOpenMenus(null);
         const fid = vexDraftBtn.getAttribute("data-id") || fv.selectedId || "";
-        const f = findFindingRecordById(fid);
+        const f = resolveFindingByAnyId(fid);
         if (!f) return;
         const vd = getVexDraftState();
         vd.open = true;
         vd.scope = "drawer";
         vd.items = [f];
-        refreshDrawerInPlace(resultsEl, f, true);
+        syncFindingsBatchBar();
+        refreshDrawerInPlace(resultsEl, f, true, undefined, fv.selectedId || fid);
         return;
       }
 
       const vexFmtBtn = target.closest(".fv-vex-fmt-btn");
       if (vexFmtBtn) {
         const fmt = vexFmtBtn.getAttribute("data-fmt") || "openvex";
-        getVexDraftState().format = fmt;
-        refreshActiveVexHost();
+        const box = vexFmtBtn.closest(".vex-box");
+        const scopeHint = vexFmtBtn.getAttribute("data-vex-scope") || (box && box.getAttribute("data-vex-scope")) || "";
+        const vd = getVexDraftState();
+        if (scopeHint) vd.scope = scopeHint;
+        vd.format = fmt;
+        refreshActiveVexHost(scopeHint);
         return;
       }
 
-      if (target.closest(".fv-vex-close-btn")) {
+      const vexCloseBtn = target.closest(".fv-vex-close-btn");
+      if (vexCloseBtn) {
+        const box = vexCloseBtn.closest(".vex-box");
+        const scopeHint = vexCloseBtn.getAttribute("data-vex-scope") || (box && box.getAttribute("data-vex-scope")) || "";
         getVexDraftState().open = false;
-        refreshActiveVexHost();
+        refreshActiveVexHost(scopeHint);
         return;
       }
 
       const vexCopyBtn = target.closest(".fv-vex-copy-btn");
       if (vexCopyBtn) {
+        const box = vexCopyBtn.closest(".vex-box");
+        const scopeHint = vexCopyBtn.getAttribute("data-vex-scope") || (box && box.getAttribute("data-vex-scope")) || "";
         const vd = getVexDraftState();
-        const items = getVexTargetItems();
+        const items = getVexTargetItems(scopeHint);
         const jsonStr = buildVexDraftJson(items, vd.format, vd.justification);
         copyTextWithFallback(jsonStr, vd.format === "cdx" ? "CycloneDX VEX JSON" : "OpenVEX JSON", vexCopyBtn);
         return;
       }
 
-      if (target.closest(".fv-vex-ai-btn")) {
+      const vexAiBtn = target.closest(".fv-vex-ai-btn");
+      if (vexAiBtn) {
+        const box = vexAiBtn.closest(".vex-box");
+        const scopeHint = vexAiBtn.getAttribute("data-vex-scope") || (box && box.getAttribute("data-vex-scope")) || "";
         const vd = getVexDraftState();
-        const items = getVexTargetItems();
+        const items = getVexTargetItems(scopeHint);
         const jsonStr = buildVexDraftJson(items, vd.format, vd.justification);
         sendAiMessage(buildVexFourEyesPrompt(items, vd.format, vd.justification, jsonStr));
         return;
@@ -1981,9 +2150,9 @@
       const skillBtn = target.closest(".fv-skill-btn");
       if (skillBtn) {
         closeOpenMenus(null);
-        const fid = skillBtn.getAttribute("data-id") || "";
+        const fid = skillBtn.getAttribute("data-id") || fv.selectedId || "";
         const skillName = skillBtn.getAttribute("data-skill") || "";
-        const f = findFindingRecordById(fid) || (fv.selectedId ? findFindingRecordById(fv.selectedId) : null);
+        const f = resolveFindingByAnyId(fid) || (fv.selectedId ? resolveFindingByAnyId(fv.selectedId) : null);
         if (f && skillName) sendAiMessage(buildCompanionSkillPrompt(skillName, f));
         return;
       }
@@ -2041,11 +2210,9 @@
 
       const aiBtn = target.closest(".fv-ai-explain-btn, .fv-ai-fix-btn");
       if (aiBtn) {
-        const fid = aiBtn.getAttribute("data-id") || "";
+        const fid = aiBtn.getAttribute("data-id") || fv.selectedId || "";
         closeOpenMenus(null);
-        const items = fv._lastItems || [];
-        const startIdx = fv._lastStartIdx || 0;
-        const f = findFindingRecordById(fid) || items.find((it, idx) => ("__row_" + (startIdx + idx)) === fid);
+        const f = resolveFindingByAnyId(fid);
         if (!f) return;
         const mode = aiBtn.classList.contains("fv-ai-explain-btn") ? "explain" : "fix";
         sendAiMessage(buildFindingAiPrompt(mode, f));
@@ -2058,7 +2225,7 @@
         const rule = ctxBtn.getAttribute("data-rule") || "";
         const loc = ctxBtn.getAttribute("data-loc") || "";
         closeOpenMenus(null);
-        attachFindingContext(fid, rule, loc, findFindingRecordById(fid));
+        attachFindingContext(fid, rule, loc, resolveFindingByAnyId(fid));
         return;
       }
 
@@ -2087,10 +2254,12 @@
         }
       });
       toolbarEl.addEventListener("change", (ev) => {
-        const sel = ev.target && ev.target.closest && ev.target.closest("#findings-batch-vex-panel #fv-vex-just-sel");
+        const sel = ev.target && ev.target.closest && ev.target.closest("#findings-batch-vex-panel .fv-vex-just-sel, #findings-batch-vex-panel #fv-vex-just-sel-batch");
         if (sel) {
-          getVexDraftState().justification = sel.value;
-          refreshActiveVexHost();
+          const vd = getVexDraftState();
+          vd.scope = "batch";
+          vd.justification = sel.value;
+          refreshActiveVexHost("batch");
         }
       });
     }
@@ -2106,7 +2275,12 @@
         const nextLimit = Math.max(25, Math.min(200, Number(target.value || 50)));
         fv.limit = nextLimit;
         fv.offset = 0;
-        if (state.hostCapabilities.serverTools && (fv.pageResult || (data && (data.truncated || data.ui_page_available)))) {
+        const isSecMode = fv.kind === "secret_receipts";
+        const receipts = (data && data.secret_audit && Array.isArray(data.secret_audit.receipts)) ? data.secret_audit.receipts : [];
+        const receiptsCount = (data && data.secret_audit && data.secret_audit.receipts_count != null)
+          ? Number(data.secret_audit.receipts_count)
+          : (data && data.receipts_count != null ? Number(data.receipts_count) : receipts.length);
+        if (state.hostCapabilities.serverTools && (fv.pageResult || (data && (data.truncated || data.ui_page_available || (isSecMode && receipts.length < receiptsCount))))) {
           fetchFindingsPage(0, nextLimit);
         } else {
           renderFindings();
@@ -2139,7 +2313,7 @@
           }
         } else {
           if (!(fv.checkedRecords instanceof Map)) fv.checkedRecords = new Map();
-          const findMap = new Map(items.map((it, idx) => [findingStableId(it) || ("__row_" + (startIdx + idx)), it]));
+          const findMap = new Map(items.map((it, idx) => [findingRowKey(it, startIdx + idx), it]));
           for (const cb of resultsEl.querySelectorAll("input.fv-row-check:not(.fv-sec-row-check)")) {
             cb.checked = checked;
             const id = cb.getAttribute("data-fid");
@@ -2187,7 +2361,7 @@
         if (id) {
           if (target.checked) {
             fv.checkedIds.add(id);
-            const rec = items.find((it, idx) => (findingStableId(it) || ("__row_" + (startIdx + idx))) === id);
+            const rec = items.find((it, idx) => findingRowKey(it, startIdx + idx) === id);
             if (rec) fv.checkedRecords.set(id, rec);
           } else {
             fv.checkedIds.delete(id);
@@ -2200,9 +2374,13 @@
         return;
       }
 
-      if (target.id === "fv-vex-just-sel") {
-        getVexDraftState().justification = target.value;
-        refreshActiveVexHost();
+      if (target.id === "fv-vex-just-sel-drawer" || (target.classList && target.classList.contains("fv-vex-just-sel"))) {
+        const box = target.closest ? target.closest(".vex-box") : null;
+        const scopeHint = target.getAttribute("data-vex-scope") || (box && box.getAttribute("data-vex-scope")) || "drawer";
+        const vd = getVexDraftState();
+        vd.scope = scopeHint;
+        vd.justification = target.value;
+        refreshActiveVexHost(scopeHint);
       }
     });
 
@@ -2367,9 +2545,12 @@
     if (!el) return;
     wireFindingsTabDelegation(el);
     const data = state.tabData.scan;
-    const receipts = (data && data.secret_audit && Array.isArray(data.secret_audit.receipts)) ? data.secret_audit.receipts : [];
-    const receiptsCount = (data && data.secret_audit && data.secret_audit.receipts_count != null) ? data.secret_audit.receipts_count : receipts.length;
-    const rawFindings = data && Array.isArray(data.findings) ? data.findings : [];
+    const secAudit = data && data.secret_audit && typeof data.secret_audit === "object" ? data.secret_audit : null;
+    const receipts = (secAudit && Array.isArray(secAudit.receipts)) ? secAudit.receipts.filter((r) => r && typeof r === "object") : [];
+    const receiptsCount = (secAudit && secAudit.receipts_count != null)
+      ? Number(secAudit.receipts_count)
+      : (data && data.receipts_count != null ? Number(data.receipts_count) : receipts.length);
+    const rawFindings = data && Array.isArray(data.findings) ? data.findings.filter((f) => f && typeof f === "object") : [];
 
     if (!data && !state.findingsView.pageResult) {
       if (state.isToolRunning) {
@@ -2382,6 +2563,50 @@
         "<div class='muted text-sm'>Run a security scan or policy gate evaluation to triage findings, EPSS/KEV signals, and redacted secret receipts.</div>" +
         "<div class='actions-row mt-8'>" +
           (canScanOrGate ? "<button type='button' id='fv-empty-run-scan-btn' class='cta busy-lock'>Run Scan</button>" : "") +
+          (canScanOrGate ? "<button type='button' id='fv-empty-run-gate-btn' class='busy-lock'>Run Gate</button>" : "") +
+          "<button type='button' id='fv-empty-overview-btn'>Go to Overview</button>" +
+        "</div>" +
+      "</div>";
+      applyBusyState(state.inFlightCount > 0);
+      return;
+    }
+
+    const hasStructuredScan = Boolean(
+      data && typeof data === "object" && (
+        Array.isArray(data.findings) ||
+        Boolean(data.counts && typeof data.counts === "object" && Object.keys(data.counts).length) ||
+        Boolean(data.severity_counts && typeof data.severity_counts === "object" && Object.keys(data.severity_counts).length) ||
+        data.total_findings != null ||
+        data.findings_count != null
+      )
+    );
+    const isLegitBlockedGate = Boolean(
+      data && typeof data === "object" && (
+        data.blocked === true ||
+        data.gate_passed === false ||
+        data.decision ||
+        (Array.isArray(data.violations) && data.violations.length)
+      )
+    );
+    const isMalformedScan = Boolean(
+      data && typeof data === "object" && !state.findingsView.pageResult && (
+        (data.raw_output != null && !hasStructuredScan) ||
+        (data.ok === false && !isLegitBlockedGate && (!hasStructuredScan || data.error != null))
+      )
+    );
+    if (isMalformedScan) {
+      const canScanOrGate = Boolean((state.hostCapabilities && state.hostCapabilities.serverTools) || (state.hostCapabilities && state.hostCapabilities.message));
+      const errDetail = String(
+        data.error ||
+        data.message ||
+        (data.raw_output != null ? data.raw_output : "Tool returned an error or unparsed output without structured findings.")
+      ).trim();
+      const snippet = errDetail.length > 500 ? (errDetail.slice(0, 500) + "\u2026") : errDetail;
+      el.innerHTML = "<div class='card danger-border' id='fv-payload-error-card'>" +
+        "<div class='card-title'><span>Scan / Gate Payload Error</span><span class='pill danger'>" + esc(data.raw_output != null ? "Malformed output" : "Failed") + "</span></div>" +
+        "<div class='banner danger mb-4'>" + esc(snippet || "Execution failed without structured findings.") + "</div>" +
+        "<div class='actions-row mt-8'>" +
+          (canScanOrGate ? "<button type='button' id='fv-empty-run-scan-btn' class='cta busy-lock'>Re-run Scan</button>" : "") +
           (canScanOrGate ? "<button type='button' id='fv-empty-run-gate-btn' class='busy-lock'>Run Gate</button>" : "") +
           "<button type='button' id='fv-empty-overview-btn'>Go to Overview</button>" +
         "</div>" +
@@ -2505,6 +2730,7 @@
     const isSecMode = activeKind === "secret_receipts";
     const activeSortObj = ensureFindingsSortState(isSecMode);
     const usePageResult = fv.pageResult && fv.pageResult.cached && (fv.pageResult.kind || "findings") === activeKind;
+    const canServerPage = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
     let items = [];
     let totalCount = 0;
     let filteredCount = 0;
@@ -2513,9 +2739,11 @@
     const pageLimit = Math.max(1, Math.min(200, Number(fv.limit || 50)));
 
     if (usePageResult) {
-      const pageItems = Array.isArray(fv.pageResult.items) ? fv.pageResult.items : [];
+      const pageItems = Array.isArray(fv.pageResult.items)
+        ? fv.pageResult.items.filter((it) => it && typeof it === "object")
+        : [];
       const filteredPageItems = activeKind === "findings"
-        ? pageItems.filter((f) => f && findingMatchesTriageFilters(f, fv))
+        ? pageItems.filter((f) => findingMatchesTriageFilters(f, fv))
         : pageItems;
       const serverSortMeta = (fv.pageResult.filters && typeof fv.pageResult.filters === "object")
         ? fv.pageResult.filters
@@ -2550,10 +2778,11 @@
         : filtered;
       totalCount = receiptsCount;
       filteredCount = ordered.length;
-      startIdx = Math.min(fv.offset, filteredCount);
+      const maxStart = filteredCount > 0 ? Math.floor((filteredCount - 1) / pageLimit) * pageLimit : 0;
+      startIdx = Math.min(fv.offset, maxStart);
       const endIdx = Math.min(startIdx + pageLimit, filteredCount);
       items = ordered.slice(startIdx, endIdx);
-      hasMore = endIdx < filteredCount;
+      hasMore = endIdx < filteredCount || Boolean(canServerPage && data && (data.truncated || data.ui_page_available || receipts.length < totalCount));
     } else {
       const needle = fv.search.trim().toLowerCase();
       const minR = (fv.severity === "all" && fv.triage === "crit_high") ? 4 : (fv.severity === "all" ? 0 : sevRank(fv.severity));
@@ -2569,10 +2798,11 @@
         : filtered;
       totalCount = fTotal;
       filteredCount = ordered.length;
-      startIdx = Math.min(fv.offset, filteredCount);
+      const maxStart = filteredCount > 0 ? Math.floor((filteredCount - 1) / pageLimit) * pageLimit : 0;
+      startIdx = Math.min(fv.offset, maxStart);
       const endIdx = Math.min(startIdx + pageLimit, filteredCount);
       items = ordered.slice(startIdx, endIdx);
-      hasMore = endIdx < filteredCount || Boolean(data && data.truncated);
+      hasMore = endIdx < filteredCount || Boolean(canServerPage && data && (data.truncated || data.ui_page_available));
     }
 
     fv._lastItems = items;
@@ -2627,11 +2857,12 @@
     if (isSecMode) {
       syncFindingsBatchBar();
       const secRows = items.map((r, idx) => {
+        if (!r || typeof r !== "object") return "";
         const sid = secretReceiptStableId(r, startIdx + idx);
         const fileRel = r.path || r.file || "";
         const line = r.line || r.start_line || "";
         const locPlain = fileRel ? (line ? fileRel + ":" + line : fileRel) : "";
-        const locHtml = formatWithWbr(r.path || r.file || "-") + (r.line ? "<span class='nowrap'>:" + esc(r.line) + "</span>" : "");
+        const locHtml = formatWithWbr(fileRel || "-") + (line ? "<span class='nowrap'>:" + esc(line) + "</span>" : "");
         const gitPill = r.git_tracked
           ? "<span class='pill danger'>git-tracked</span>"
           : "<span class='pill neutral'>untracked</span>";
@@ -2707,8 +2938,8 @@
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         if (!item) continue;
-        const rowFid = findingStableId(item) || ("__row_" + (startIdx + i));
-        if (item.id === fv.selectedId || rowFid === fv.selectedId) {
+        const rowFid = findingRowKey(item, startIdx + i);
+        if (item.id === fv.selectedId || rowFid === fv.selectedId || ("__row_" + (startIdx + i)) === fv.selectedId) {
           selectedFinding = item;
           selectedFid = rowFid;
           break;
@@ -2716,10 +2947,11 @@
       }
       if (!selectedFinding) {
         selectedFinding =
-          rawFindings.find((item) => item && (item.id === fv.selectedId || findingStableId(item) === fv.selectedId)) ||
+          rawFindings.find((item) => item && (item.id === fv.selectedId || findingRowKey(item) === fv.selectedId)) ||
           (fv.checkedRecords instanceof Map ? fv.checkedRecords.get(fv.selectedId) : null) ||
-          ((fv._inspectedRecord && (fv._inspectedRecord.id === fv.selectedId || findingStableId(fv._inspectedRecord) === fv.selectedId)) ? fv._inspectedRecord : null);
-        if (selectedFinding) selectedFid = findingStableId(selectedFinding) || fv.selectedId;
+          ((fv._inspectedRecord && (fv._inspectedRecord.id === fv.selectedId || findingRowKey(fv._inspectedRecord) === fv.selectedId)) ? fv._inspectedRecord : null) ||
+          resolveFindingByAnyId(fv.selectedId);
+        if (selectedFinding) selectedFid = findingRowKey(selectedFinding) || fv.selectedId;
       }
     }
 
@@ -2731,6 +2963,7 @@
     const hasTools = Boolean(state.hostCapabilities.serverTools && (state.projectPath || (data && data.project)));
 
     const rows = items.map((f, idx) => {
+      if (!f || typeof f !== "object") return "";
       const sev = f.severity || "info";
       const file = f.file || f.path || "";
       const line = f.line || f.start_line || "";
@@ -2741,7 +2974,7 @@
       const sla = formatSlaPill(f);
       const epss = f.epss_score != null ? f.epss_score : f.epss;
       const vexLabel = typeof getFindingVexState === "function" ? getFindingVexState(f) : "";
-      const rowSelId = findingStableId(f) || ("__row_" + (startIdx + idx));
+      const rowSelId = findingRowKey(f, startIdx + idx);
       const isSelected = Boolean(fv.selectedId && (f.id === fv.selectedId || rowSelId === fv.selectedId));
       const isChecked = fv.checkedIds.has(rowSelId);
       if (isChecked && !fv.checkedRecords.has(rowSelId)) fv.checkedRecords.set(rowSelId, f);
@@ -2803,7 +3036,7 @@
       "</tr>";
     }).join("");
 
-    const allVisibleChecked = items.length > 0 && items.every((f, idx) => fv.checkedIds.has(findingStableId(f) || ("__row_" + (startIdx + idx))));
+    const allVisibleChecked = items.length > 0 && items.every((f, idx) => fv.checkedIds.has(findingRowKey(f, startIdx + idx)));
     const findMobileSelectAll = items.length
       ? "<label class='mobile-only-select-all text-sm muted'><input type='checkbox' id='fv-mobile-select-all' class='fv-select-all-cb' aria-label='Select all visible findings'" + (allVisibleChecked ? " checked" : "") + " /><span>Select all visible</span></label>"
       : "";

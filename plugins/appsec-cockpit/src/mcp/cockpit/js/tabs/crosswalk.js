@@ -9,8 +9,16 @@
     ? new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
     : null;
   const cwControlsCache = new WeakMap();
+  const cwExtraHayCache = typeof WeakMap === "function" ? new WeakMap() : null;
   let cwDeltaCache = { v4: null, v5: null, fp4: "", fp5: "", result: null };
   let cwRenderedRowMeta = new Map();
+
+  function cwNumOrNull(val) {
+    if (typeof val !== "number" && typeof val !== "string") return null;
+    if (typeof val === "string" && val.trim() === "") return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
 
   function cwCmpText(a, b) {
     if (typeof compareText === "function") return compareText(a, b);
@@ -91,12 +99,21 @@
     return String(status || "").trim().toLowerCase().replace(/\s+/g, "_");
   }
 
-  function cwStatusRank(status) {
+  function canonicalCrosswalkStatus(status) {
     const s = normCrosswalkStatus(status);
-    if (s === "gap" || s === "fail" || s === "failed") return 0;
+    if (s === "satisfied" || s === "pass" || s === "passed") return "satisfied";
+    if (s === "partial" || s === "warn" || s === "warning") return "partial";
+    if (s === "gap" || s === "fail" || s === "failed" || s === "vulnerable" || s === "blocked") return "gap";
+    if (s === "not_tested" || s === "untested") return "not_tested";
+    return s;
+  }
+
+  function cwStatusRank(status) {
+    const s = canonicalCrosswalkStatus(status);
+    if (s === "gap") return 0;
     if (s === "partial") return 1;
-    if (s === "not_tested" || s === "untested") return 2;
-    if (s === "satisfied" || s === "pass" || s === "passed") return 3;
+    if (s === "not_tested") return 2;
+    if (s === "satisfied") return 3;
     return 2;
   }
 
@@ -129,6 +146,8 @@
         ambigCtrlIds: new Set(),
         improved: 0,
         regressed: 0,
+        newGaps: 0,
+        downgraded: 0,
         unchanged: 0,
         added: 0,
         removed: 0,
@@ -145,6 +164,8 @@
     const ambigCtrlIds = new Set();
     let improved = 0;
     let regressed = 0;
+    let newGaps = 0;
+    let downgraded = 0;
     let unchanged = 0;
     let added = 0;
     let removed = 0;
@@ -154,13 +175,13 @@
     const map5 = new Map();
     for (const c of c4) {
       const k = cwControlCompositeKey(c);
-      if (k) map4.set(k, normCrosswalkStatus(c.status));
+      if (k) map4.set(k, { raw: normCrosswalkStatus(c.status), canon: canonicalCrosswalkStatus(c.status) });
     }
     for (const c of c5) {
       const k = cwControlCompositeKey(c);
-      if (k) map5.set(k, normCrosswalkStatus(c.status));
+      if (k) map5.set(k, { raw: normCrosswalkStatus(c.status), canon: canonicalCrosswalkStatus(c.status) });
     }
-    const rank = (s) => (s === "satisfied" || s === "pass" || s === "passed") ? 3 : (s === "partial" ? 2 : (s === "not_tested" || s === "untested" ? 1 : 0));
+    const rank = (canon) => canon === "satisfied" ? 3 : (canon === "partial" ? 2 : (canon === "not_tested" ? 1 : (canon === "gap" ? 0 : 1)));
     const fmt = (s) => (s || "-").replace(/_/g, " ");
     const recordEntry = (key, info) => {
       deltaByKey.set(key, info);
@@ -177,22 +198,27 @@
     for (const k of allKeys) {
       const has4 = map4.has(k);
       const has5 = map5.has(k);
-      const s4 = map4.get(k);
-      const s5 = map5.get(k);
+      const e4 = map4.get(k);
+      const e5 = map5.get(k);
+      const s4 = e4 ? e4.raw : "";
+      const s5 = e5 ? e5.raw : "";
+      const c4st = e4 ? e4.canon : "";
+      const c5st = e5 ? e5.canon : "";
       if (has4 && has5) {
         if (s4 === s5) {
           unchanged++;
           continue;
         }
-        const r4 = rank(s4);
-        const r5 = rank(s5);
-        if (s5 === "gap" && s4 !== "gap") {
+        const r4 = rank(c4st);
+        const r5 = rank(c5st);
+        if (c5st === "gap" && c4st !== "gap") {
           regressed++;
+          newGaps++;
           recordEntry(k, {
             kind: "regressed",
             cls: "danger",
             label: "New gap in v5",
-            detail: "ASVS v4: " + fmt(s4) + " \u2192 v5: gap"
+            detail: "ASVS v4: " + fmt(s4) + " \u2192 v5: " + fmt(s5)
           });
         } else if (r5 > r4) {
           improved++;
@@ -203,7 +229,10 @@
             detail: "ASVS v4: " + fmt(s4) + " \u2192 v5: " + fmt(s5)
           });
         } else {
-          if (r5 < r4) regressed++;
+          if (r5 < r4) {
+            regressed++;
+            downgraded++;
+          }
           recordEntry(k, {
             kind: r5 < r4 ? "regressed" : "changed",
             cls: r5 < r4 ? "warning" : "info",
@@ -213,10 +242,11 @@
         }
       } else if (has5) {
         added++;
+        if (c5st === "gap") newGaps++;
         recordEntry(k, {
-          kind: s5 === "gap" ? "regressed" : "added",
-          cls: s5 === "gap" ? "danger" : "info",
-          label: s5 === "gap" ? "New gap in v5" : "New in v5",
+          kind: c5st === "gap" ? "regressed" : "added",
+          cls: c5st === "gap" ? "danger" : "info",
+          label: c5st === "gap" ? "New gap in v5" : "New in v5",
           detail: "Added in ASVS v5 (" + fmt(s5) + ")"
         });
       } else if (has4) {
@@ -235,6 +265,8 @@
       ambigCtrlIds,
       improved,
       regressed,
+      newGaps,
+      downgraded,
       unchanged,
       added,
       removed,
@@ -277,7 +309,7 @@
   function buildCrosswalkGapsMarkdown(data, controls) {
     const activeVer = normalizeAsvsVersion((data && (data.standard_version || data.asvs_version || data.standard)) || "") || "asvs_v4";
     const gaps = controls.filter((c) => {
-      const st = normCrosswalkStatus(c.status);
+      const st = canonicalCrosswalkStatus(c.status);
       return st === "gap" || st === "partial";
     });
     const lines = [
@@ -305,12 +337,36 @@
 
   function computeCrosswalkReadinessPct(cwData) {
     if (!cwData || typeof cwData !== "object") return null;
-    if (cwData.summary && Number.isFinite(Number(cwData.summary.readiness_pct))) return Number(cwData.summary.readiness_pct);
+    const sumPct = cwData.summary ? cwNumOrNull(cwData.summary.readiness_pct) : null;
+    if (sumPct !== null) return sumPct;
+    const fwSrc = cwData.frameworks || (cwData.crosswalk && !Array.isArray(cwData.crosswalk) ? cwData.crosswalk : null);
+    if (fwSrc && typeof fwSrc === "object") {
+      const vals = Array.isArray(fwSrc) ? fwSrc : Object.values(fwSrc);
+      let wSum = 0;
+      let wTot = 0;
+      let uSum = 0;
+      let uCnt = 0;
+      for (const info of vals) {
+        if (!info || typeof info !== "object") continue;
+        const r = cwNumOrNull(info.readiness_pct != null ? info.readiness_pct : info.pct);
+        if (r === null) continue;
+        const wt = cwNumOrNull(info.total_controls != null ? info.total_controls : info.total) ??
+          ((cwNumOrNull(info.satisfied) || 0) + (cwNumOrNull(info.partial) || 0) + (cwNumOrNull(info.gap) || 0) + (cwNumOrNull(info.not_tested) || 0));
+        uSum += r;
+        uCnt++;
+        if (wt > 0) {
+          wSum += r * wt;
+          wTot += wt;
+        }
+      }
+      if (wTot > 0) return wSum / wTot;
+      if (uCnt > 0) return uSum / uCnt;
+    }
     const ctrls = getCrosswalkControls(cwData);
     if (!ctrls.length) return null;
     let score = 0;
     for (const c of ctrls) {
-      const s = normCrosswalkStatus(c.status);
+      const s = canonicalCrosswalkStatus(c.status);
       if (s === "satisfied") score += 1;
       else if (s === "partial") score += 0.5;
     }
@@ -326,10 +382,17 @@
     const delta = (p4 != null && p5 != null) ? (p5 - p4) : null;
     const deltaText = delta != null ? ((delta >= 0 ? "+" : "") + delta.toFixed(1) + "%") : "";
     const deltaCls = delta == null ? "neutral" : (delta > 0 ? "success" : (delta < 0 ? "danger" : "neutral"));
+    const isPartialDelta = Boolean(
+      isCrosswalkDataTruncated(v4Data, getCrosswalkControls(v4Data)) ||
+      isCrosswalkDataTruncated(v5Data, getCrosswalkControls(v5Data))
+    );
+    const newGapCount = deltaInfo.newGaps != null ? deltaInfo.newGaps : deltaInfo.regressed;
+    const downgradedCount = deltaInfo.downgraded || 0;
     return "<div class='card mb-10 p-10'>" +
       "<div class='card-title mb-4'>" +
         "<div class='actions-row'><span>ASVS v4 vs v5 Delta</span>" +
           (deltaText ? "<span class='pill " + deltaCls + " tabular'>" + esc(deltaText) + "</span>" : "") +
+          (isPartialDelta ? "<span class='pill warning'>Partial slice</span>" : "") +
         "</div>" +
         "<div class='actions-row'>" +
           (deltaInfo.totalChanged > 0
@@ -344,9 +407,11 @@
       "</div>" +
       "<div class='badge-row mt-0'>" +
         "<span class='pill success tabular'>" + esc(deltaInfo.improved) + " improved in v5</span>" +
-        "<span class='pill danger tabular'>" + esc(deltaInfo.regressed) + " new gaps in v5</span>" +
+        "<span class='pill danger tabular'>" + esc(newGapCount) + " new gaps in v5</span>" +
+        (downgradedCount > 0 ? "<span class='pill warning tabular'>" + esc(downgradedCount) + " downgraded</span>" : "") +
         "<span class='pill neutral tabular'>" + esc(deltaInfo.unchanged) + " unchanged</span>" +
         (deltaInfo.added > 0 ? "<span class='pill info tabular'>" + esc(deltaInfo.added) + " new in v5</span>" : "") +
+        (deltaInfo.removed > 0 ? "<span class='pill neutral tabular'>" + esc(deltaInfo.removed) + " removed from v4</span>" : "") +
       "</div>" +
     "</div>";
   }
@@ -384,14 +449,15 @@
 
   function deriveCrosswalkDeclaredTotal(data, totCtrls) {
     if (!data || typeof data !== "object") return 0;
-    if (totCtrls != null && Number.isFinite(Number(totCtrls))) return Number(totCtrls);
-    if (data.total_controls != null && Number.isFinite(Number(data.total_controls))) return Number(data.total_controls);
+    const passedTot = cwNumOrNull(totCtrls);
+    if (passedTot !== null && passedTot > 0) return passedTot;
+    const dataTot = cwNumOrNull(data.total_controls);
+    if (dataTot !== null && dataTot > 0) return dataTot;
     if (data.summary && typeof data.summary === "object" && !Array.isArray(data.summary)) {
-      if (data.summary.total_controls != null && Number.isFinite(Number(data.summary.total_controls))) {
-        return Number(data.summary.total_controls);
-      }
-      const sSum = Number(data.summary.satisfied || 0) + Number(data.summary.partial || 0) +
-        Number(data.summary.gap || 0) + Number(data.summary.not_tested || 0);
+      const sumTot = cwNumOrNull(data.summary.total_controls);
+      if (sumTot !== null && sumTot > 0) return sumTot;
+      const sSum = (cwNumOrNull(data.summary.satisfied) || 0) + (cwNumOrNull(data.summary.partial) || 0) +
+        (cwNumOrNull(data.summary.gap) || 0) + (cwNumOrNull(data.summary.not_tested) || 0);
       if (sSum > 0) return sSum;
     }
     const fwSrc = data.frameworks || (data.summary && typeof data.summary === "object" ? data.summary : null) ||
@@ -401,7 +467,9 @@
       let sum = 0;
       for (const info of vals) {
         if (!info || typeof info !== "object") continue;
-        sum += Number(info.total_controls != null ? info.total_controls : (info.total || 0));
+        const n = cwNumOrNull(info.total_controls != null ? info.total_controls : info.total);
+        if (n !== null && n > 0) sum += n;
+        else sum += (cwNumOrNull(info.satisfied) || 0) + (cwNumOrNull(info.partial) || 0) + (cwNumOrNull(info.gap) || 0) + (cwNumOrNull(info.not_tested) || 0);
       }
       if (sum > 0) return sum;
     }
@@ -448,45 +516,59 @@
     else if (proj) args.project = proj;
 
     const reqSeq = ++cwPageSeq;
-    const targetProj = state.projectPath;
+    const reqEpoch = state.contextEpoch || 0;
+    const targetProj = state.projectPath || "";
     const useHelper = typeof pageFindingsKind === "function";
     if (!useHelper) {
       setStatus("Loading crosswalk page...", "info");
       setToolRunning(true);
     }
+    let shouldRender = false;
     try {
       const rawRes = useHelper
         ? await pageFindingsKind("crosswalk", args)
         : await callServerTool("appsec_ui_findings_page", args);
-      if (reqSeq !== cwPageSeq || (targetProj && state.projectPath && state.projectPath !== targetProj)) {
+      if (reqSeq !== cwPageSeq || reqEpoch !== (state.contextEpoch || 0) || (state.projectPath || "") !== targetProj) {
         if (!useHelper && state.inFlightCount === 0) setToolRunning(false);
         return null;
       }
       if (!useHelper) setToolRunning(false);
-      const parsed = (rawRes && (rawRes.structuredContent || Array.isArray(rawRes.content)))
+      if (!rawRes) {
+        return null;
+      }
+      const parsed = (rawRes.structuredContent || Array.isArray(rawRes.content))
         ? parsePayload(rawRes)
         : rawRes;
-      if (!useHelper && rawRes && rawRes.isError) {
-        setStatus("Error", "danger");
-        showBanner((rawRes.content && rawRes.content[0] && rawRes.content[0].text) || "Failed loading crosswalk page.", "danger");
-      } else if (parsed && parsed.cached) {
-        const items = Array.isArray(parsed.items) ? parsed.items : [];
+      if (rawRes.isError) {
+        if (!useHelper) {
+          setStatus("Error", "danger");
+          showBanner((rawRes.content && rawRes.content[0] && rawRes.content[0].text) || "Failed loading crosswalk page.", "danger");
+        }
+        return null;
+      }
+      if (parsed && parsed.cached) {
+        const items = Array.isArray(parsed.items) ? parsed.items.filter((it) => it && typeof it === "object") : [];
+        parsed.items = items;
         indexSearchHaystacks(items);
         cf.pageResult = parsed;
         cf.pageCacheMiss = false;
         if (!useHelper) restorePostureStatus();
+        shouldRender = true;
       } else if (parsed) {
         cf.pageCacheMiss = true;
         if (!useHelper) restorePostureStatus();
+        shouldRender = true;
       }
     } catch (err) {
-      if (reqSeq !== cwPageSeq) return null;
+      if (reqSeq !== cwPageSeq || reqEpoch !== (state.contextEpoch || 0)) return null;
       if (!useHelper) {
         setToolRunning(false);
         setStatus("Error", "danger");
         showBanner((err && err.message) || "Failed loading crosswalk page.", "danger");
       }
+      return null;
     }
+    if (!shouldRender) return null;
     if (state.activeTab === "crosswalk") {
       renderCrosswalk();
       applyBusyState(true);
@@ -499,15 +581,12 @@
 
   async function loadCrosswalkAsvsVersion(ver) {
     const data = state.tabData.crosswalk;
-    const proj = resolveActiveCrosswalkProject();
+    const proj = resolveActiveCrosswalkProject() || (data && data.project) || "";
     if (!ver || !proj) return;
     const cf = state.crosswalkFilter;
-    cf.pageResult = null;
-    cf.pageOffset = 0;
-    cf.pageCacheMiss = false;
-    cf._pageOmittedFramework = false;
     const reqSeq = ++cwReqSeq;
-    const targetProj = state.projectPath;
+    const reqEpoch = state.contextEpoch || 0;
+    const targetProj = state.projectPath || "";
     setStatus("Loading " + ver + "...", "info");
     setToolRunning(true);
     try {
@@ -515,14 +594,20 @@
       const sd = state.stateDir || (data && data.state_dir) || "";
       if (sd) cwArgs.state_dir = sd;
       const res = await callServerTool("appsec_crosswalk", cwArgs);
-      if (reqSeq !== cwReqSeq || (targetProj && state.projectPath && state.projectPath !== targetProj)) {
+      if (reqSeq !== cwReqSeq || reqEpoch !== (state.contextEpoch || 0) || (state.projectPath || "") !== targetProj) {
         if (state.inFlightCount === 0) setToolRunning(false);
         return;
+      }
+      if (!(res && res.isError)) {
+        cf.pageResult = null;
+        cf.pageOffset = 0;
+        cf.pageCacheMiss = false;
+        cf._pageOmittedFramework = false;
       }
       state.toolInput = cwArgs;
       applyToolResult(res, "appsec_crosswalk");
     } catch (err) {
-      if (reqSeq !== cwReqSeq) return;
+      if (reqSeq !== cwReqSeq || reqEpoch !== (state.contextEpoch || 0)) return;
       setToolRunning(false);
       setStatus("Error", "danger");
       showBanner((err && err.message) || "Failed loading crosswalk.", "danger");
@@ -540,25 +625,27 @@
     const data = state.tabData.crosswalk;
     if (!data) return;
     const activeAsvs = getActiveCrosswalkVersion(data);
-    if (state.hostCapabilities.serverTools && state.projectPath) {
+    const proj = resolveActiveCrosswalkProject() || data.project || "";
+    if (state.hostCapabilities.serverTools && proj) {
       if (!data.markdown) state._lastJsonCrosswalk = data;
       const reqSeq = ++cwReqSeq;
-      const targetProj = state.projectPath;
+      const reqEpoch = state.contextEpoch || 0;
+      const targetProj = state.projectPath || "";
       setStatus("Loading Markdown...", "info");
       setToolRunning(true);
       try {
-        const args = { project: state.projectPath, asvs_version: activeAsvs, format: "md" };
+        const args = { project: proj, asvs_version: activeAsvs, format: "md" };
         const sd = state.stateDir || data.state_dir || "";
         if (sd) args.state_dir = sd;
         const res = await callServerTool("appsec_crosswalk", args);
-        if (reqSeq !== cwReqSeq || (targetProj && state.projectPath && state.projectPath !== targetProj)) {
+        if (reqSeq !== cwReqSeq || reqEpoch !== (state.contextEpoch || 0) || (state.projectPath || "") !== targetProj) {
           if (state.inFlightCount === 0) setToolRunning(false);
           return;
         }
         state.toolInput = args;
         applyToolResult(res, "appsec_crosswalk");
       } catch (err) {
-        if (reqSeq !== cwReqSeq) return;
+        if (reqSeq !== cwReqSeq || reqEpoch !== (state.contextEpoch || 0)) return;
         setToolRunning(false);
         restorePostureStatus();
         showBanner((err && err.message) || "Failed loading Markdown report.", "warning");
@@ -583,24 +670,57 @@
     return inp ? inp.value.trim() : "";
   }
 
-  async function jumpToCrosswalk(tag) {
+  async function jumpToCrosswalk(tag, opts) {
     const cf = state.crosswalkFilter;
-    cf.search = String(tag || "").trim();
-    cf.framework = "all";
-    cf.status = "all";
-    cf.viewMode = "table";
-    cf.showAll = false;
-    cf.deltaOnly = false;
-    cf.pageOffset = 0;
-    cf.pageResult = null;
-    cf.pageCacheMiss = false;
-    if (!state.tabData.crosswalk && state.hostCapabilities && state.hostCapabilities.serverTools) {
-      const proj = resolveActiveCrosswalkProject();
-      if (proj) {
-        await runProjectTool("appsec_crosswalk", proj, state.stateDir, { asvs_version: "asvs_v5" });
-        cf.search = String(tag || "").trim();
+    const tagStr = String(tag || "").trim();
+    const jumpEpoch = state.contextEpoch || 0;
+    const jumpProj = resolveActiveCrosswalkProject() || "";
+    const curCw = state.tabData.crosswalk;
+    const targetVer = (opts && opts.asvsVersion) ||
+      (/^ASVS4-/i.test(tagStr) ? "asvs_v4" : "") ||
+      (curCw ? getActiveCrosswalkVersion(curCw) : "") ||
+      normalizeAsvsVersion(state.toolInput && (state.toolInput.asvs_version || state.toolInput.standard)) ||
+      "asvs_v5";
+
+    const applyJumpFilter = () => {
+      cf.search = tagStr;
+      cf.framework = "all";
+      cf.status = "all";
+      cf.viewMode = "table";
+      cf.showAll = false;
+      cf.deltaOnly = false;
+      cf.pageOffset = 0;
+      cf.pageResult = null;
+      cf.pageCacheMiss = false;
+      cf._pageOmittedFramework = false;
+    };
+    applyJumpFilter();
+
+    if (curCw && curCw.markdown) {
+      const pk = state.projectPath || curCw.project || "_default";
+      const cachedVers = (state.crosswalkVersions && state.crosswalkVersions[pk]) || {};
+      const lastJson = state._lastJsonCrosswalk && !state._lastJsonCrosswalk.markdown ? state._lastJsonCrosswalk : null;
+      const fallbackJson = (lastJson && getActiveCrosswalkVersion(lastJson) === targetVer ? lastJson : null) ||
+        cachedVers[targetVer] || lastJson || cachedVers.asvs_v5 || cachedVers.asvs_v4 || null;
+      if (fallbackJson && !fallbackJson.markdown) {
+        state.tabData.crosswalk = fallbackJson;
+      } else if (state.hostCapabilities && state.hostCapabilities.serverTools && jumpProj) {
+        const res = await runProjectTool("appsec_crosswalk", jumpProj, state.stateDir || curCw.state_dir || "", { asvs_version: targetVer });
+        if (jumpEpoch !== (state.contextEpoch || 0) || (resolveActiveCrosswalkProject() || "") !== jumpProj) return;
+        if (res && res.isError) return;
+        applyJumpFilter();
+      } else {
+        delete curCw.markdown;
+      }
+    } else if (!curCw && state.hostCapabilities && state.hostCapabilities.serverTools) {
+      if (jumpProj) {
+        const res = await runProjectTool("appsec_crosswalk", jumpProj, state.stateDir, { asvs_version: targetVer });
+        if (jumpEpoch !== (state.contextEpoch || 0) || (resolveActiveCrosswalkProject() || "") !== jumpProj) return;
+        if (res && res.isError) return;
+        applyJumpFilter();
       }
     }
+
     selectTab("crosswalk", { skipRender: true });
     renderCrosswalk();
     applyBusyState(true);
@@ -608,14 +728,42 @@
     const cwData = state.tabData.crosswalk;
     if (cwData && isCrosswalkDataTruncated(cwData, getCrosswalkControls(cwData)) && state.hostCapabilities && state.hostCapabilities.serverTools) {
       await fetchCrosswalkPage(0);
+      if (jumpEpoch !== (state.contextEpoch || 0) || (resolveActiveCrosswalkProject() || "") !== jumpProj) return;
     }
+  }
+
+  function flattenCwSearchVal(val, out) {
+    if (val == null) return;
+    if (Array.isArray(val)) {
+      for (const it of val) flattenCwSearchVal(it, out);
+    } else if (typeof val === "object") {
+      for (const sub of Object.values(val)) flattenCwSearchVal(sub, out);
+    } else {
+      const s = String(val).trim();
+      if (s) out.push(s);
+    }
+  }
+
+  function getCrosswalkControlSearchText(c) {
+    if (!c || typeof c !== "object") return "";
+    const base = ensureSearchHaystack(c);
+    let extra = cwExtraHayCache ? cwExtraHayCache.get(c) : null;
+    if (extra == null) {
+      const parts = [];
+      for (const k of ["description", "linked_asvs_ids", "top10_2021", "api_top10_2023", "closed_finding_ids", "linked_finding_ids", "finding_ids", "evidence"]) {
+        if (c[k] != null) flattenCwSearchVal(c[k], parts);
+      }
+      extra = parts.join(" ").toLowerCase();
+      if (cwExtraHayCache) cwExtraHayCache.set(c, extra);
+    }
+    return extra ? (base + " " + extra) : base;
   }
 
   function matchesCrosswalkSearch(c, needle) {
     if (!needle) return true;
-    const hay = ensureSearchHaystack(c);
+    const hay = getCrosswalkControlSearchText(c);
     if (hay.includes(needle)) return true;
-    const stripped = needle.replace(/^(?:asvs[-_ ]?v?[45]?[-:_ ]?|v(?=\d))/i, "").trim();
+    const stripped = needle.replace(/^(?:asvs[-_ ]?v?[45]?[-:_ ]?v?(?=\d)|v(?=\d))/i, "").trim();
     if (stripped && stripped !== needle && hay.includes(stripped)) return true;
     return false;
   }
@@ -814,7 +962,7 @@
       if (cmpBtn) {
         const data = state.tabData.crosswalk;
         const pk = state.projectPath || (data && data.project) || "_default";
-        if (state.staleTabs && state.staleTabs.crosswalk === "scan" && state.crosswalkVersions && state.crosswalkVersions[pk]) {
+        if (state.staleTabs && state.staleTabs.crosswalk && state.crosswalkVersions && state.crosswalkVersions[pk]) {
           delete state.crosswalkVersions[pk];
           cwDeltaCache = { v4: null, v5: null, fp4: "", fp5: "", result: null };
         }
@@ -1053,9 +1201,14 @@
       }
 
       if (target.closest("#cw-page-next-btn")) {
-        const curOff = Number((cf.pageResult && cf.pageResult.offset) || 0);
-        const curLim = Number((cf.pageResult && cf.pageResult.limit) || cf.pageLimit || cf.limit || 100);
-        fetchCrosswalkPage(curOff + curLim);
+        const pr = cf.pageResult || {};
+        const curOff = Number(pr.offset || 0);
+        const retNum = cwNumOrNull(pr.returned);
+        const itemsLen = Array.isArray(pr.items) ? pr.items.length : 0;
+        const step = (retNum !== null && retNum > 0)
+          ? retNum
+          : (itemsLen > 0 ? itemsLen : Number(pr.limit || cf.pageLimit || cf.limit || 100));
+        fetchCrosswalkPage(curOff + step);
         return;
       }
 
@@ -1102,7 +1255,8 @@
       (!cf.pageResult.standard_version || normalizeAsvsVersion(cf.pageResult.standard_version) === activeAsvs)
     );
     const usePageResult = Boolean(pageMatchesActive && !cf.deltaOnly && Array.isArray(cf.pageResult.items));
-    const controls = usePageResult ? cf.pageResult.items : getCrosswalkControls(data);
+    const rawControls = usePageResult ? cf.pageResult.items : getCrosswalkControls(data);
+    const controls = Array.isArray(rawControls) ? rawControls.filter((c) => c && typeof c === "object") : [];
 
     if (!controls.length && !usePageResult) {
       const hasFwCards = Boolean(document.querySelector("#cw-hero .cw-fw-card"));
@@ -1126,7 +1280,8 @@
       ? controls.slice()
       : controls.filter((c) => {
           const stNorm = normCrosswalkStatus(c.status);
-          if (!usePageResult && cf.status !== "all" && stNorm !== cf.status) return false;
+          const stCanon = canonicalCrosswalkStatus(c.status);
+          if (!usePageResult && cf.status !== "all" && stNorm !== cf.status && stCanon !== cf.status) return false;
           const cFwKey = c._fwKey || c.framework || "";
           const cFwTitle = c._fwTitle || c.framework_title || "";
           if (filterByFwClient && cf.framework !== "all" && cFwKey !== cf.framework && cFwTitle !== cf.framework) return false;
@@ -1151,8 +1306,8 @@
 
     const rows = visible.map((c) => {
       const stRaw = String(c.status || "-");
-      const stLower = normCrosswalkStatus(stRaw);
-      const stCls = stLower === "satisfied" ? "success" : (stLower === "partial" ? "warning" : (stLower === "gap" ? "danger" : "neutral"));
+      const stCanon = canonicalCrosswalkStatus(stRaw);
+      const stCls = stCanon === "satisfied" ? "success" : (stCanon === "partial" ? "warning" : (stCanon === "gap" ? "danger" : "neutral"));
       const fwLabel = c._fwTitle || c.framework_title || c.framework || "";
       const ctrlId = c.control_id || c.id || "-";
       const origIdx = ctrlIndexMap.get(c);
@@ -1295,9 +1450,14 @@
       "<th scope='col' class='cw-col-ev'>ASVS &amp; Evidence</th>" +
     "</tr></thead>";
 
+    const emptyMsgHtml = (usePageResult && cf._pageOmittedFramework && (cf.pageResult.has_more || Number(cf.pageResult.offset || 0) > 0))
+      ? "<div class='card muted'>No controls on this server page match framework <strong>" + esc(cf.framework) + "</strong>. Use Prev/Next below to scan remaining cached pages.</div>" + overflowPager
+      : "<div class='card muted'>No controls match the selected filter.</div>" +
+        (usePageResult && (cf.pageResult.has_more || Number(cf.pageResult.offset || 0) > 0) ? overflowPager : "");
+
     resultsEl.innerHTML = sorted.length
       ? "<div class='table-wrap'><table class='crosswalk-table' aria-label='Compliance Crosswalk Controls'>" + headHtml + "<tbody>" + rows + "</tbody></table></div>" + overflowPager
-      : "<div class='card muted'>No controls match the selected filter.</div>";
+      : emptyMsgHtml;
 
     restoreFocusAndScroll(resultsEl, snap);
     applyBusyState(true);
@@ -1351,12 +1511,16 @@
 
     const cf = state.crosswalkFilter;
     const pk = state.projectPath || data.project || "_default";
-    const scanTs = (state.tabTimestamps && state.tabTimestamps.scan) || 0;
+    const latestMutTs = Math.max(
+      (state.tabTimestamps && state.tabTimestamps.scan) || 0,
+      (state.tabTimestamps && state.tabTimestamps.verifyFix) || 0,
+      (state.tabTimestamps && state.tabTimestamps.remediation) || 0
+    );
     const cachedVers = (state.crosswalkVersions && state.crosswalkVersions[pk]) || {};
-    if (scanTs > 0 && state.crosswalkVersions && state.crosswalkVersions[pk]) {
+    if (latestMutTs > 0 && state.crosswalkVersions && state.crosswalkVersions[pk]) {
       for (const vk of Object.keys(cachedVers)) {
         const cv = cachedVers[vk];
-        if (cv && cv._cwScanTs != null && cv._cwScanTs < scanTs) {
+        if (cv && cv !== data && cv._cwScanTs != null && cv._cwScanTs < latestMutTs) {
           delete cachedVers[vk];
         }
       }
@@ -1364,7 +1528,7 @@
     if (!data.markdown) {
       state._lastJsonCrosswalk = data;
       try {
-        Object.defineProperty(data, "_cwScanTs", { value: scanTs, writable: true, enumerable: false, configurable: true });
+        Object.defineProperty(data, "_cwScanTs", { value: Math.max(latestMutTs, Date.now()), writable: true, enumerable: false, configurable: true });
       } catch (_) {}
     }
 
@@ -1427,9 +1591,10 @@
 
     const activeAsvs = getActiveCrosswalkVersion(data);
     const otherAsvs = activeAsvs === "asvs_v5" ? "asvs_v4" : "asvs_v5";
+    const cwProj = resolveActiveCrosswalkProject() || data.project || "";
     const hasBothVers = Boolean(cachedVers.asvs_v4 && cachedVers.asvs_v5);
     const showDelta = hasBothVers && cf.showDelta !== false;
-    const canCompare = Boolean(hasBothVers || (state.hostCapabilities && state.hostCapabilities.serverTools && state.projectPath));
+    const canCompare = Boolean(hasBothVers || (state.hostCapabilities && state.hostCapabilities.serverTools && cwProj));
     const compareBtnHtml = canCompare
       ? (hasBothVers
           ? "<button type='button' id='cw-compare-ver-btn' aria-pressed='" + (showDelta ? "true" : "false") + "'>" + (showDelta ? "Hide v4/v5 Delta" : "Compare v4 vs v5") + "</button>"
@@ -1449,7 +1614,7 @@
     const cwStalePill = (state.staleTabs && state.staleTabs.crosswalk)
       ? "<span class='stale-pill' title='Workspace changed after fix/remediation; refresh crosswalk'>Stale</span>"
       : "";
-    const versionControl = state.hostCapabilities.serverTools && state.projectPath
+    const versionControl = state.hostCapabilities.serverTools && cwProj
       ? "<div class='actions-row'>" +
           cwStalePill +
           renderFreshnessHtml("crosswalk", "appsec_crosswalk", " data-refresh-asvs='" + esc(activeAsvs) + "'") +
@@ -1495,33 +1660,59 @@
           k
         ]) : []);
 
-    let overallPct = rawSummaryObj && Number.isFinite(Number(rawSummaryObj.readiness_pct)) ? Number(rawSummaryObj.readiness_pct) : null;
-    let totSat = rawSummaryObj && rawSummaryObj.satisfied != null ? Number(rawSummaryObj.satisfied) : 0;
-    let totPart = rawSummaryObj && rawSummaryObj.partial != null ? Number(rawSummaryObj.partial) : 0;
-    let totGap = rawSummaryObj && rawSummaryObj.gap != null ? Number(rawSummaryObj.gap) : 0;
-    let totNt = rawSummaryObj && rawSummaryObj.not_tested != null ? Number(rawSummaryObj.not_tested) : 0;
-    let totCtrls = rawSummaryObj && rawSummaryObj.total_controls != null
-      ? Number(rawSummaryObj.total_controls)
-      : (rawSummaryObj ? (totSat + totPart + totGap + totNt) : 0);
+    let overallPct = rawSummaryObj ? cwNumOrNull(rawSummaryObj.readiness_pct) : null;
+    const hasSummaryCounts = Boolean(rawSummaryObj && (
+      cwNumOrNull(rawSummaryObj.satisfied) !== null ||
+      cwNumOrNull(rawSummaryObj.partial) !== null ||
+      cwNumOrNull(rawSummaryObj.gap) !== null ||
+      cwNumOrNull(rawSummaryObj.not_tested) !== null
+    ));
+    let totSat = rawSummaryObj ? (cwNumOrNull(rawSummaryObj.satisfied) || 0) : 0;
+    let totPart = rawSummaryObj ? (cwNumOrNull(rawSummaryObj.partial) || 0) : 0;
+    let totGap = rawSummaryObj ? (cwNumOrNull(rawSummaryObj.gap) || 0) : 0;
+    let totNt = rawSummaryObj ? (cwNumOrNull(rawSummaryObj.not_tested) || 0) : 0;
+    let totCtrls = (rawSummaryObj && cwNumOrNull(rawSummaryObj.total_controls) !== null)
+      ? cwNumOrNull(rawSummaryObj.total_controls)
+      : (hasSummaryCounts ? (totSat + totPart + totGap + totNt) : null);
 
-    if (!rawSummaryObj && fwEntries.length) {
+    if ((!hasSummaryCounts || overallPct === null) && fwEntries.length) {
+      let wSum = 0;
+      let wTotal = 0;
       let pctSum = 0;
       let pctCount = 0;
       for (const [, info] of fwEntries) {
         if (!info || typeof info !== "object") continue;
-        totSat += Number(info.satisfied || 0);
-        totPart += Number(info.partial || 0);
-        totGap += Number(info.gap || 0);
-        totNt += Number(info.not_tested || 0);
-        totCtrls += Number(info.total_controls != null ? info.total_controls : (info.total || 0));
-        const r = info.readiness_pct != null ? Number(info.readiness_pct) : Number(info.pct);
-        if (Number.isFinite(r)) { pctSum += r; pctCount++; }
+        const fwSat = cwNumOrNull(info.satisfied) || 0;
+        const fwPart = cwNumOrNull(info.partial) || 0;
+        const fwGap = cwNumOrNull(info.gap) || 0;
+        const fwNt = cwNumOrNull(info.not_tested) || 0;
+        const fwTot = cwNumOrNull(info.total_controls != null ? info.total_controls : info.total) ?? (fwSat + fwPart + fwGap + fwNt);
+        if (!hasSummaryCounts) {
+          totSat += fwSat;
+          totPart += fwPart;
+          totGap += fwGap;
+          totNt += fwNt;
+          if (fwTot > 0) totCtrls = (totCtrls || 0) + fwTot;
+        }
+        const r = cwNumOrNull(info.readiness_pct != null ? info.readiness_pct : info.pct);
+        if (r !== null) {
+          pctSum += r;
+          pctCount++;
+          if (fwTot > 0) {
+            wSum += r * fwTot;
+            wTotal += fwTot;
+          }
+        }
       }
-      if (pctCount > 0) overallPct = pctSum / pctCount;
+      if (overallPct === null) {
+        if (wTotal > 0) overallPct = wSum / wTotal;
+        else if (pctCount > 0) overallPct = pctSum / pctCount;
+      }
     }
 
     const controls = getCrosswalkControls(data);
     const isTruncated = isCrosswalkDataTruncated(data, controls, totCtrls);
+    const isReadinessPartial = Boolean(isTruncated && !(rawSummaryObj && cwNumOrNull(rawSummaryObj.readiness_pct) !== null) && !fwEntries.length);
     const truncEl = document.getElementById("cw-trunc-banner");
     if (truncEl) {
       if (isTruncated) {
@@ -1532,10 +1723,10 @@
           "<span>" + (usingPaged
             ? "Initial crosswalk payload truncated (" + esc(controls.length) + " of " + esc(declaredTot) + " controls); viewing server-paged cache."
             : "Crosswalk payload truncated (" + esc(controls.length) + " of " + esc(declaredTot) + " controls shown).") + "</span>" +
-          (state.hostCapabilities.serverTools && (state.projectPath || state.stateDir)
+          (state.hostCapabilities.serverTools && (cwProj || state.stateDir)
             ? "<div class='actions-row'>" +
                 (!usingPaged && !cf.pageCacheMiss ? "<button type='button' id='cw-page-load-btn' class='compact primary busy-lock'>Page Cached Controls</button>" : "") +
-                (state.projectPath ? "<button type='button' id='cw-refetch-full-btn' class='compact busy-lock' data-fw='" + esc(refetchFw) + "'>Reload " + (refetchFw === "all" ? "Full (500)" : refetchFw) + "</button>" : "") +
+                (cwProj ? "<button type='button' id='cw-refetch-full-btn' class='compact busy-lock' data-fw='" + esc(refetchFw) + "'>Reload " + (refetchFw === "all" ? "Full (500)" : refetchFw) + "</button>" : "") +
               "</div>"
             : "") +
         "</div>";
@@ -1549,7 +1740,7 @@
           (overallPct != null ? renderReadinessGaugeSvg(overallPct) : "") +
           "<div class='hero-copy-col'>" +
             "<div class='card-title mb-4'>" +
-              "<span>Compliance Crosswalk Readiness</span>" +
+              "<span>Compliance Crosswalk Readiness" + (isReadinessPartial ? " <span class='pill warning'>Loaded slice</span>" : "") + "</span>" +
               versionControl +
             "</div>" +
             "<div class='badge-row'>" +
@@ -1557,7 +1748,7 @@
               "<span class='pill warning'>" + esc(totPart) + " partial</span>" +
               "<span class='pill danger'>" + esc(totGap) + " gap</span>" +
               (totNt > 0 ? "<span class='pill neutral'>" + esc(totNt) + " not tested</span>" : "") +
-              (totCtrls > 0 ? "<span class='muted mono ml-4'>" + esc(totCtrls) + " total controls</span>" : "") +
+              ((totCtrls || 0) > 0 ? "<span class='muted mono ml-4'>" + esc(totCtrls) + " total controls</span>" : "") +
             "</div>" +
           "</div>" +
         "</div>"

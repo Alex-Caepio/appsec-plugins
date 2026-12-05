@@ -1,3 +1,10 @@
+  function numOrNull(val) {
+    if (typeof val !== "number" && typeof val !== "string") return null;
+    if (typeof val === "string" && val.trim() === "") return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
   function normalizeGatePolicyObject(raw) {
     const def = typeof createDefaultGatePolicy === "function" ? createDefaultGatePolicy() : {};
     const gp = Object.assign({
@@ -15,7 +22,10 @@
       ignore_vex_not_affected: false
     }, def);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return gp;
-    if ("fail_on" in raw) gp.fail_on = raw.fail_on != null ? String(raw.fail_on).trim().toLowerCase() : "";
+    if ("fail_on" in raw) {
+      const fo = raw.fail_on != null ? String(raw.fail_on).trim().toLowerCase() : "";
+      gp.fail_on = ["", "critical", "high", "medium", "low"].includes(fo) ? fo : (gp.fail_on || "high");
+    }
     if (raw.fail_on_kev != null) gp.fail_on_kev = Boolean(raw.fail_on_kev);
     if (raw.fail_on_sla_breach != null) gp.fail_on_sla_breach = Boolean(raw.fail_on_sla_breach);
     if (raw.fail_on_epss != null && raw.fail_on_epss !== "") gp.fail_on_epss = String(raw.fail_on_epss);
@@ -241,15 +251,19 @@
   }
 
   function renderSeveritySvgBar(counts, total) {
+    const safeCount = (k) => {
+      const n = numOrNull(counts && counts[k]);
+      return n !== null && n >= 0 ? n : 0;
+    };
     const parts = [
-      { key: "critical", label: "Critical", val: counts.critical, color: "var(--sev-critical)", dotCls: "sev-dot-crit" },
-      { key: "high", label: "High", val: counts.high, color: "var(--sev-high)", dotCls: "sev-dot-high" },
-      { key: "medium", label: "Medium", val: counts.medium, color: "var(--sev-medium)", dotCls: "sev-dot-med" },
-      { key: "low", label: "Low", val: counts.low, color: "var(--sev-low)", dotCls: "sev-dot-low" },
-      { key: "info", label: "Info", val: counts.info, color: "var(--sev-info)", dotCls: "sev-dot-info" }
+      { key: "critical", label: "Critical", val: safeCount("critical"), color: "var(--sev-critical)", dotCls: "sev-dot-crit" },
+      { key: "high", label: "High", val: safeCount("high"), color: "var(--sev-high)", dotCls: "sev-dot-high" },
+      { key: "medium", label: "Medium", val: safeCount("medium"), color: "var(--sev-medium)", dotCls: "sev-dot-med" },
+      { key: "low", label: "Low", val: safeCount("low"), color: "var(--sev-low)", dotCls: "sev-dot-low" },
+      { key: "info", label: "Info", val: safeCount("info"), color: "var(--sev-info)", dotCls: "sev-dot-info" }
     ];
     const sum = parts.reduce((acc, p) => acc + p.val, 0);
-    if (!counts.known || sum <= 0) return "";
+    if (!counts || !counts.known || !Number.isFinite(sum) || sum <= 0) return "";
 
     const W = 600;
     const H = 14;
@@ -259,7 +273,7 @@
       if (p.val <= 0) continue;
       const w = Math.max(4, (p.val / sum) * W);
       const drawW = Math.min(w, W - x);
-      if (drawW <= 0) break;
+      if (!Number.isFinite(drawW) || drawW <= 0) break;
       rects.push("<rect x='" + x.toFixed(1) + "' y='0' width='" + drawW.toFixed(1) + "' height='" + H + "' fill='" + p.color + "'><title>" + esc(p.label + ": " + p.val) + "</title></rect>");
       x += drawW;
     }
@@ -272,8 +286,9 @@
       "</a>"
     ).join("");
 
+    const totalNum = numOrNull(total);
     return "<div class='card'>" +
-      "<div class='card-title'><span>Severity Distribution</span><span class='muted mono'>" + esc(total || sum) + " findings</span></div>" +
+      "<div class='card-title'><span>Severity Distribution</span><span class='muted mono'>" + esc(totalNum !== null ? totalNum : sum) + " findings</span></div>" +
       "<svg class='sev-bar-svg' viewBox='0 0 " + W + " " + H + "' width='100%' height='14' preserveAspectRatio='none' role='img' aria-label='Severity distribution chart'>" +
         rects.join("") +
       "</svg>" +
@@ -314,11 +329,11 @@
       addDiff("fail_on_sla_breach", "\u2192 " + (gp.fail_on_sla_breach ? "on" : "off"), gp.fail_on_sla_breach ? "0 breaches allowed" : "disabled");
     }
 
-    const evalEpss = evalPolicy.fail_on_epss != null && evalPolicy.fail_on_epss !== "" ? Number(evalPolicy.fail_on_epss) : null;
+    const evalEpss = numOrNull(evalPolicy.fail_on_epss);
     const editEpssStr = gp.fail_on_epss != null ? String(gp.fail_on_epss).trim() : "";
-    const editEpss = editEpssStr !== "" ? Number(editEpssStr) : null;
-    if ((editEpss == null || Number.isFinite(editEpss)) && evalEpss !== editEpss) {
-      addDiff("fail_on_epss", "\u2192 " + (editEpss != null ? editEpss : "off"), editEpss != null ? ("EPSS >= " + editEpss) : "disabled");
+    const editEpss = numOrNull(editEpssStr);
+    if ((editEpssStr === "" || editEpss !== null) && evalEpss !== editEpss) {
+      addDiff("fail_on_epss", "\u2192 " + (editEpss !== null ? editEpss : "off"), editEpss !== null ? ("EPSS >= " + editEpss) : "disabled");
     }
 
     const normLic = (v) => Array.isArray(v)
@@ -330,20 +345,24 @@
       addDiff("deny_license", "\u2192 " + (editLic.length ? editLic.join(", ") : "none"), editLic.length ? editLic.join(", ") : "none");
     }
 
-    const evalMax = evalPolicy.max_open != null && evalPolicy.max_open !== "" ? Number(evalPolicy.max_open) : null;
+    const evalMax = numOrNull(evalPolicy.max_open);
     const editMaxStr = gp.max_open != null ? String(gp.max_open).trim() : "";
-    const editMax = /^\d+$/.test(editMaxStr) ? Number(editMaxStr) : null;
-    if ((editMaxStr === "" || editMax != null) && evalMax !== editMax) {
-      addDiff("max_open", "\u2192 " + (editMax != null ? ("<= " + editMax) : "unlimited"), editMax != null ? ("<= " + editMax) : "unlimited");
+    const editMax = /^\d+$/.test(editMaxStr) ? numOrNull(editMaxStr) : null;
+    if ((editMaxStr === "" || editMax !== null) && evalMax !== editMax) {
+      addDiff("max_open", "\u2192 " + (editMax !== null ? ("<= " + editMax) : "unlimited"), editMax !== null ? ("<= " + editMax) : "unlimited");
     }
 
     const evalBasePath = evalPolicy.baseline ? String(evalPolicy.baseline).trim() : "";
     const editBasePath = gp.baseline ? String(gp.baseline).trim() : "";
-    const evalBaseActive = Boolean(evalPolicy.new_only === true || evalBasePath);
-    const editBaseActive = Boolean(gp.new_only === true || editBasePath);
-    const evalBaseDesc = [evalPolicy.new_only === true ? "new_only" : "", evalBasePath ? basenamePath(evalBasePath) : ""].filter(Boolean).join(" \u00b7 ");
-    const editBaseDesc = [gp.new_only === true ? "new_only" : "", editBasePath ? basenamePath(editBasePath) : ""].filter(Boolean).join(" \u00b7 ");
-    if (evalBaseActive !== editBaseActive || (editBaseActive && evalBaseDesc !== editBaseDesc)) {
+    const evalNewOnly = evalPolicy.new_only === true;
+    const editNewOnly = gp.new_only === true;
+    const evalBaseActive = Boolean(evalNewOnly || evalBasePath);
+    const editBaseActive = Boolean(editNewOnly || editBasePath);
+    const baseDisplayPath = (editBasePath && evalBasePath && editBasePath !== evalBasePath && basenamePath(editBasePath) === basenamePath(evalBasePath))
+      ? editBasePath
+      : basenamePath(editBasePath);
+    const editBaseDesc = [editNewOnly ? "new_only" : "", baseDisplayPath].filter(Boolean).join(" \u00b7 ");
+    if (evalBaseActive !== editBaseActive || evalNewOnly !== editNewOnly || evalBasePath !== editBasePath) {
       addDiff("baseline_diff", "\u2192 " + (editBaseActive ? (editBaseDesc || "active") : "off"), editBaseDesc || "off");
     }
 
@@ -353,17 +372,21 @@
     const editGitTarget = gp.target ? String(gp.target).trim() : "";
     const evalGitDesc = [evalGitBase, evalGitTarget ? ("\u2192 " + evalGitTarget) : ""].filter(Boolean).join(" ");
     const editGitDesc = [editGitBase, editGitTarget ? ("\u2192 " + editGitTarget) : ""].filter(Boolean).join(" ");
-    if (evalGitDesc !== editGitDesc) {
+    if (evalGitBase !== editGitBase || evalGitTarget !== editGitTarget) {
       addDiff("diff_gate", "\u2192 " + (editGitDesc || "off"), editGitDesc || "off");
     }
 
     const evalVexPath = evalPolicy.vex ? String(evalPolicy.vex).trim() : "";
     const editVexPath = gp.vex ? String(gp.vex).trim() : "";
-    const evalVexActive = Boolean(evalPolicy.ignore_vex_not_affected === true || evalVexPath);
-    const editVexActive = Boolean(gp.ignore_vex_not_affected === true || editVexPath);
-    const evalVexDesc = [evalVexPath ? basenamePath(evalVexPath) : "", evalPolicy.ignore_vex_not_affected === true ? "ignore_not_affected" : ""].filter(Boolean).join(" \u00b7 ");
-    const editVexDesc = [editVexPath ? basenamePath(editVexPath) : "", gp.ignore_vex_not_affected === true ? "ignore_not_affected" : ""].filter(Boolean).join(" \u00b7 ");
-    if (evalVexActive !== editVexActive || (editVexActive && evalVexDesc !== editVexDesc)) {
+    const evalIgnoreVex = evalPolicy.ignore_vex_not_affected === true;
+    const editIgnoreVex = gp.ignore_vex_not_affected === true;
+    const evalVexActive = Boolean(evalIgnoreVex || evalVexPath);
+    const editVexActive = Boolean(editIgnoreVex || editVexPath);
+    const vexDisplayPath = (editVexPath && evalVexPath && editVexPath !== evalVexPath && basenamePath(editVexPath) === basenamePath(evalVexPath))
+      ? editVexPath
+      : basenamePath(editVexPath);
+    const editVexDesc = [vexDisplayPath, editIgnoreVex ? "ignore_not_affected" : ""].filter(Boolean).join(" \u00b7 ");
+    if (evalVexActive !== editVexActive || evalIgnoreVex !== editIgnoreVex || evalVexPath !== editVexPath) {
       addDiff("vex_policy", "\u2192 " + (editVexActive ? (editVexDesc || "active") : "off"), editVexDesc || "off");
     }
 
@@ -810,45 +833,46 @@
   function renderAttackSurfaceCard(surface, opts) {
     if (!surface || typeof surface !== "object") return "";
     const o = opts || {};
-    const entrypoints = surface.entrypoints != null ? Number(surface.entrypoints) : null;
-    const routes = surface.routes != null ? Number(surface.routes) : null;
-    const unguarded = surface.unguarded_routes != null ? Number(surface.unguarded_routes) : null;
-    const reached = surface.reached_unguarded != null ? Number(surface.reached_unguarded) : null;
-    const missingAuthz = surface.missing_authz_paths != null ? Number(surface.missing_authz_paths) : null;
-    const taint = surface.taint_paths != null ? Number(surface.taint_paths) : null;
-    const reachCve = surface.reachable_cves != null ? Number(surface.reachable_cves) : null;
-    const vulnPkg = surface.vulnerable_packages != null ? Number(surface.vulnerable_packages) : null;
-    const guards = surface.guards != null ? Number(surface.guards) : null;
-    const sanitizers = surface.sanitizers != null ? Number(surface.sanitizers) : null;
+    const entrypoints = numOrNull(surface.entrypoints);
+    const routes = numOrNull(surface.routes);
+    const unguarded = numOrNull(surface.unguarded_routes);
+    const reached = numOrNull(surface.reached_unguarded);
+    const missingAuthz = numOrNull(surface.missing_authz_paths);
+    const taint = numOrNull(surface.taint_paths);
+    const reachCve = numOrNull(surface.reachable_cves);
+    const vulnPkg = numOrNull(surface.vulnerable_packages);
+    const guards = numOrNull(surface.guards);
+    const sanitizers = numOrNull(surface.sanitizers);
 
     const anyVal = [entrypoints, routes, unguarded, reached, missingAuthz, taint, reachCve, vulnPkg, guards, sanitizers].some((v) => v != null);
     if (!anyVal) return "";
 
     const hasFunnel = routes != null || entrypoints != null || unguarded != null || reached != null;
-    const baseTotal = Math.max(1, Number(routes || entrypoints || 0), Number(unguarded || 0), Number(reached || 0));
+    const baseTotal = Math.max(1, routes || entrypoints || 0, unguarded || 0, reached || 0);
     const funnelStages = [
-      { label: routes != null ? "Routes" : "Entrypoints", val: routes != null ? routes : Number(entrypoints || 0), cls: "info" },
-      { label: "Unguarded", val: Number(unguarded || 0), cls: "warn" },
-      { label: "Reached", val: Number(reached || 0), cls: "bad" }
+      { label: routes != null ? "Routes" : "Entrypoints", val: routes != null ? routes : (entrypoints || 0), cls: "info" },
+      { label: "Unguarded", val: unguarded || 0, cls: "warn" },
+      { label: "Reached", val: reached || 0, cls: "bad" }
     ];
     const funnelHtml = hasFunnel
       ? "<div class='att-funnel-list' role='group' aria-label='Exposure funnel from routes to reached unguarded endpoints'>" +
           funnelStages.map((st, idx) => {
-            const pct = baseTotal > 0 ? Math.max(0, Math.min(100, (st.val / baseTotal) * 100)) : 0;
-            const barW = st.val > 0 ? Math.max(3, pct) : 0;
-            const pctStr = baseTotal > 0 && st.val > 0 && idx > 0 ? " (" + Math.round(pct) + "%)" : "";
+            const safeVal = Number.isFinite(st.val) && st.val >= 0 ? st.val : 0;
+            const pct = baseTotal > 0 ? Math.max(0, Math.min(100, (safeVal / baseTotal) * 100)) : 0;
+            const barW = safeVal > 0 ? Math.max(3, pct) : 0;
+            const pctStr = baseTotal > 0 && safeVal > 0 && idx > 0 ? " (" + Math.round(pct) + "%)" : "";
             return "<div class='att-funnel-row'>" +
               "<span class='att-funnel-label'>" + esc(st.label) + "</span>" +
-              "<svg class='att-funnel-track' viewBox='0 0 100 16' preserveAspectRatio='none' role='img' aria-label='" + esc(st.label + ": " + st.val + pctStr) + "'>" +
-                (barW > 0 ? "<rect class='att-funnel-fill " + st.cls + "' x='0' y='0' width='" + barW.toFixed(1) + "' height='16' rx='2'><title>" + esc(st.label + ": " + st.val + pctStr) + "</title></rect>" : "") +
+              "<svg class='att-funnel-track' viewBox='0 0 100 16' preserveAspectRatio='none' role='img' aria-label='" + esc(st.label + ": " + safeVal + pctStr) + "'>" +
+                (barW > 0 ? "<rect class='att-funnel-fill " + st.cls + "' x='0' y='0' width='" + barW.toFixed(1) + "' height='16' rx='2'><title>" + esc(st.label + ": " + safeVal + pctStr) + "</title></rect>" : "") +
               "</svg>" +
-              "<span class='att-funnel-val'>" + esc(st.val) + esc(pctStr) + "</span>" +
+              "<span class='att-funnel-val'>" + esc(safeVal) + esc(pctStr) + "</span>" +
             "</div>";
           }).join("") +
         "</div>"
       : "";
 
-    const guardSub = (guards != null || sanitizers != null) ? ("Guards/Sanitizers: " + (guards || 0) + " / " + (sanitizers || 0)) : "";
+    const guardSub = (guards != null || sanitizers != null) ? ("Guards/Sanitizers: " + (guards != null ? guards : 0) + " / " + (sanitizers != null ? sanitizers : 0)) : "";
     const taintSub = taint != null ? ("Taint paths: " + taint) : "";
     const card1Sub = [taintSub, guardSub].filter(Boolean).join(" \u00b7 ");
     const card1Val = (entrypoints != null && routes != null) ? (entrypoints + " / " + routes) : (routes != null ? routes : (entrypoints != null ? entrypoints : (taint != null ? taint : "\u2014")));
@@ -900,6 +924,8 @@
 
   function orderSnapshotsChronologically(rawSnaps) {
     if (!Array.isArray(rawSnaps) || !rawSnaps.length) return [];
+    const validSnaps = rawSnaps.filter((s) => s && typeof s === "object" && !Array.isArray(s));
+    if (!validSnaps.length) return [];
     const parseTs = (s) => {
       if (!s || typeof s !== "object") return NaN;
       const v = s.captured_at || s.timestamp || s.created_at || s.date || "";
@@ -910,32 +936,31 @@
       }
       return NaN;
     };
-    const firstTs = parseTs(rawSnaps[0]);
-    const lastTs = parseTs(rawSnaps[rawSnaps.length - 1]);
+    const firstTs = parseTs(validSnaps[0]);
+    const lastTs = parseTs(validSnaps[validSnaps.length - 1]);
     if (Number.isFinite(firstTs) && Number.isFinite(lastTs)) {
-      if (firstTs > lastTs) return rawSnaps.slice().reverse();
-      return rawSnaps.slice();
+      if (firstTs > lastTs) return validSnaps.slice().reverse();
+      return validSnaps.slice();
     }
-    return rawSnaps.slice().reverse();
+    return validSnaps.slice().reverse();
   }
 
   function renderPostureTrendSparklineCard() {
     const rawSnaps = Array.isArray(state.historySnapshots) ? state.historySnapshots : [];
-    if (rawSnaps.length < 2) return "";
-    const ordered = orderSnapshotsChronologically(rawSnaps).slice(-20);
+    const ordered = orderSnapshotsChronologically(rawSnaps)
+      .filter((s) => s && typeof s === "object" && !Array.isArray(s))
+      .slice(-20);
+    if (ordered.length < 2) return "";
 
     const pickMetric = () => {
       const specs = [
-        { key: "risk_score", label: "Risk Score", lowerBetter: true, suffix: "", pick: (s) => s.risk_score != null ? s.risk_score : s.risk },
-        { key: "open_findings", label: "Open Findings", lowerBetter: true, suffix: "", pick: (s) => s.open_findings != null ? s.open_findings : (s.findings_count != null ? s.findings_count : s.total_findings) },
-        { key: "posture_score", label: "Posture Score", lowerBetter: false, suffix: "", pick: (s) => s.posture_score },
-        { key: "asvs_pct", label: "ASVS Readiness", lowerBetter: false, suffix: "%", pick: (s) => s.asvs_readiness_pct != null ? s.asvs_readiness_pct : s.asvs_pct }
+        { key: "risk_score", label: "Risk Score", lowerBetter: true, suffix: "", pick: (s) => s && (s.risk_score != null ? s.risk_score : s.risk) },
+        { key: "open_findings", label: "Open Findings", lowerBetter: true, suffix: "", pick: (s) => s && (s.open_findings != null ? s.open_findings : (s.findings_count != null ? s.findings_count : s.total_findings)) },
+        { key: "posture_score", label: "Posture Score", lowerBetter: false, suffix: "", pick: (s) => s && s.posture_score },
+        { key: "asvs_pct", label: "ASVS Readiness", lowerBetter: false, suffix: "%", pick: (s) => s && (s.asvs_readiness_pct != null ? s.asvs_readiness_pct : s.asvs_pct) }
       ];
       for (const spec of specs) {
-        const vals = ordered.map((s) => {
-          const v = spec.pick(s);
-          return (v != null && v !== "" && Number.isFinite(Number(v))) ? Number(v) : null;
-        });
+        const vals = ordered.map((s) => (s && typeof s === "object") ? numOrNull(spec.pick(s)) : null);
         if (vals.filter((v) => v !== null).length >= 2) {
           return { spec, vals };
         }
@@ -987,9 +1012,9 @@
     const deltaCls = delta === 0 ? "neutral" : (improved ? "success" : (regressed ? "danger" : "neutral"));
 
     const latestSnap = pts[pts.length - 1].snap || {};
-    const openVal = latestSnap.open_findings != null ? latestSnap.open_findings : (latestSnap.findings_count != null ? latestSnap.findings_count : null);
-    const critVal = latestSnap.critical_open != null ? latestSnap.critical_open : (latestSnap.critical != null ? latestSnap.critical : null);
-    const asvsVal = latestSnap.asvs_readiness_pct != null ? latestSnap.asvs_readiness_pct : (latestSnap.asvs_pct != null ? latestSnap.asvs_pct : null);
+    const openVal = numOrNull(latestSnap.open_findings != null ? latestSnap.open_findings : latestSnap.findings_count);
+    const critVal = numOrNull(latestSnap.critical_open != null ? latestSnap.critical_open : latestSnap.critical);
+    const asvsVal = numOrNull(latestSnap.asvs_readiness_pct != null ? latestSnap.asvs_readiness_pct : latestSnap.asvs_pct);
 
     const svgHtml = "<svg class='trend-sparkline' viewBox='0 0 " + W + " " + H + "' width='260' height='44' role='img' aria-label='" + esc(chosen.spec.label + " trend across " + pts.length + " snapshots: " + firstVal + " to " + latestVal) + "'>" +
       "<polygon class='trend-sparkline-area' points='" + areaPoints + "'></polygon>" +
@@ -1004,9 +1029,9 @@
     const chips = [
       "<span class='kv-chip'><span class='kv-chip-label'>Latest</span><span class='kv-chip-val'>" + esc(latestVal + chosen.spec.suffix) + "</span></span>",
       "<span class='kv-chip'><span class='kv-chip-label'>Range</span><span class='kv-chip-val'>" + esc(minV + "\u2013" + maxV + chosen.spec.suffix) + "</span></span>",
-      (openVal != null && chosen.spec.key !== "open_findings") ? "<span class='kv-chip'><span class='kv-chip-label'>Open</span><span class='kv-chip-val'>" + esc(openVal) + "</span></span>" : "",
-      (critVal != null) ? "<span class='kv-chip'><span class='kv-chip-label'>Crit</span><span class='kv-chip-val" + (Number(critVal) > 0 ? " text-danger" : "") + "'>" + esc(critVal) + "</span></span>" : "",
-      (asvsVal != null && chosen.spec.key !== "asvs_pct") ? "<span class='kv-chip'><span class='kv-chip-label'>ASVS</span><span class='kv-chip-val'>" + esc(Math.round(Number(asvsVal)) + "%") + "</span></span>" : ""
+      (openVal !== null && chosen.spec.key !== "open_findings") ? "<span class='kv-chip'><span class='kv-chip-label'>Open</span><span class='kv-chip-val'>" + esc(openVal) + "</span></span>" : "",
+      (critVal !== null) ? "<span class='kv-chip'><span class='kv-chip-label'>Crit</span><span class='kv-chip-val" + (critVal > 0 ? " text-danger" : "") + "'>" + esc(critVal) + "</span></span>" : "",
+      (asvsVal !== null && chosen.spec.key !== "asvs_pct") ? "<span class='kv-chip'><span class='kv-chip-label'>ASVS</span><span class='kv-chip-val'>" + esc(Math.round(asvsVal) + "%") + "</span></span>" : ""
     ].filter(Boolean).join("");
 
     return "<div class='card' id='ov-trend-card'>" +
@@ -1089,7 +1114,8 @@
     if (rawStrideObj && typeof rawStrideObj === "object") {
       for (const [k, v] of Object.entries(rawStrideObj)) {
         const nk = normStrideKey(k);
-        if (nk && Number.isFinite(Number(v))) strideCounts[nk] = (strideCounts[nk] || 0) + Number(v);
+        const nv = numOrNull(v);
+        if (nk && nv !== null) strideCounts[nk] = (strideCounts[nk] || 0) + nv;
       }
     }
     if (!Object.keys(strideCounts).length && rawThreats.length) {
@@ -1135,10 +1161,13 @@
           const sev = String((t && t.severity) || "medium").toLowerCase();
           const title = (t && (t.title || t.name || t.summary || t.abuse_case || t.description)) || "Threat scenario";
           const strideTag = (t && (t.stride || t.stride_category || t.category || t.type)) || "";
-          const cweTag = (t && t.cwe != null) ? (typeof formatTagVal === "function" ? formatTagVal(t.cwe) : String(t.cwe)) : "";
+          const cweList = (t && t.cwe != null)
+            ? (typeof formatTagVal === "function" ? formatTagVal(t.cwe) : [String(t.cwe).trim()].filter(Boolean))
+            : [];
+          const cweTag = cweList.join(", ");
           const loc = (t && (t.location || t.file || t.path || t.entrypoint)) || "";
           const sub = [strideTag, cweTag, loc].filter(Boolean).join(" \u00b7 ");
-          const q = cweTag || loc || title;
+          const q = (cweList[0] || "") || loc || title;
           return "<div class='blocker-row ov-surface-jump' role='button' tabindex='0' data-search='" + esc(q) + "' aria-label='" + esc("Inspect findings for " + title) + "'>" +
             "<div class='blocker-main'>" +
               "<span class='pill " + sevClass(sev) + "'>" + esc(sev) + "</span>" +
@@ -1154,7 +1183,7 @@
 
     const actionsHtml =
       ((o.hasTools && o.projDisplay)
-        ? "<button type='button' id='ov-run-threat-model-btn' class='compact busy-lock'>Refresh Threat Model</button>"
+        ? "<button type='button' id='ov-run-threat-model-btn' data-refresh='1' class='compact busy-lock'>Refresh Threat Model</button>"
         : "") +
       (o.canMsg
         ? "<button type='button' id='ov-ai-threat-model-btn' class='compact'>Ask AI: STRIDE</button>"
@@ -1186,10 +1215,10 @@
       : (d && d.baseline && typeof d.baseline === "object" ? d.baseline : null);
     if (!d && !baseObj) return "";
 
-    const newVal = d ? (d.new_count != null ? d.new_count : d.added) : null;
-    const fixedVal = d ? (d.fixed_count != null ? d.fixed_count : d.resolved) : null;
-    const unchangedVal = d ? (d.unchanged_count != null ? d.unchanged_count : d.unchanged) : null;
-    const reintroVal = d ? (d.reintroduced_count != null ? d.reintroduced_count : d.reintroduced) : null;
+    const newVal = d ? numOrNull(d.new_count != null ? d.new_count : d.added) : null;
+    const fixedVal = d ? numOrNull(d.fixed_count != null ? d.fixed_count : d.resolved) : null;
+    const unchangedVal = d ? numOrNull(d.unchanged_count != null ? d.unchanged_count : d.unchanged) : null;
+    const reintroVal = d ? numOrNull(d.reintroduced_count != null ? d.reintroduced_count : d.reintroduced) : null;
     const hasMockDelta = newVal != null || fixedVal != null || unchangedVal != null;
 
     const diffState = d && typeof d.state === "string" ? d.state.trim() : "";
@@ -1204,9 +1233,9 @@
     ] : [];
     const hasRealSecDiff = Boolean(d && (diffState || realMetrics.some((m) => m.val != null)));
 
-    const entriesCount = baseObj && baseObj.entries_count != null ? Number(baseObj.entries_count) : null;
-    const matchedCount = baseObj && baseObj.matched_count != null ? Number(baseObj.matched_count) : null;
-    const regressedCount = baseObj && baseObj.regressed_retained_count != null ? Number(baseObj.regressed_retained_count) : null;
+    const entriesCount = baseObj ? numOrNull(baseObj.entries_count) : null;
+    const matchedCount = baseObj ? numOrNull(baseObj.matched_count) : null;
+    const regressedCount = baseObj ? numOrNull(baseObj.regressed_retained_count) : null;
     const hasBaseline = Boolean(baseObj && (entriesCount != null || matchedCount != null || regressedCount != null));
 
     const baseRef = (d && d.base) || (sourceScan && sourceScan.base) || "";
@@ -1216,10 +1245,10 @@
     let mockHtml = "";
     let headerPillHtml = "";
     if (hasMockDelta) {
-      const newNum = Number(newVal || 0);
-      const fixedNum = Number(fixedVal || 0);
-      const reintroNum = Number(reintroVal || 0);
-      const unchNum = Number(unchangedVal || 0);
+      const newNum = Math.max(0, newVal != null ? newVal : 0);
+      const fixedNum = Math.max(0, fixedVal != null ? fixedVal : 0);
+      const reintroNum = Math.max(0, reintroVal != null ? reintroVal : 0);
+      const unchNum = Math.max(0, unchangedVal != null ? unchangedVal : 0);
       const net = newNum + reintroNum - fixedNum;
       const netCls = net > 0 ? "danger" : (net < 0 ? "success" : "neutral");
       const netText = net > 0 ? ("Net +" + net) : (net < 0 ? ("Net " + net) : "Net 0");
@@ -1234,13 +1263,13 @@
       const sum = parts.reduce((acc, p) => acc + p.val, 0);
       let x = 0;
       const W = 600;
-      const barSvg = sum > 0
+      const barSvg = Number.isFinite(sum) && sum > 0
         ? "<svg class='sev-bar-svg mb-8' viewBox='0 0 " + W + " 12' width='100%' height='12' preserveAspectRatio='none' role='img' aria-label='Security diff delta bar'>" +
             parts.map((p) => {
               if (p.val <= 0) return "";
               const w = Math.max(4, (p.val / sum) * W);
               const drawW = Math.min(w, W - x);
-              if (drawW <= 0) return "";
+              if (!Number.isFinite(drawW) || drawW <= 0) return "";
               const rect = "<rect x='" + x.toFixed(1) + "' y='0' width='" + drawW.toFixed(1) + "' height='12' fill='" + p.color + "'" + (p.label === "Unchanged" ? " fill-opacity='0.4'" : "") + "><title>" + esc(p.label + ": " + p.val) + "</title></rect>";
               x += drawW;
               return rect;
@@ -1635,36 +1664,69 @@
       (status.portfolio.open_findings_unique != null ? status.portfolio : null)
     );
 
-    const findings = sourceScan && Array.isArray(sourceScan.findings) ? sourceScan.findings : [];
-    const sevCounts = deriveSeverityCounts(sourceScan, findings);
-    const hasScan = Boolean(sourceScan);
+    const isMalformedPayloadObj = (obj) => {
+      if (!obj || typeof obj !== "object") return false;
+      const hasStructuredScan = Array.isArray(obj.findings) ||
+        Boolean(obj.counts && typeof obj.counts === "object" && Object.keys(obj.counts).length) ||
+        Boolean(obj.severity_counts && typeof obj.severity_counts === "object" && Object.keys(obj.severity_counts).length) ||
+        numOrNull(obj.total_findings) !== null ||
+        numOrNull(obj.findings_count) !== null;
+      const isLegitBlockedGate = Boolean(
+        obj.blocked === true ||
+        obj.gate_passed === false ||
+        obj.decision ||
+        (Array.isArray(obj.violations) && obj.violations.length)
+      );
+      if (obj.raw_output != null && !hasStructuredScan) return true;
+      if (obj.ok === false && !isLegitBlockedGate && (!hasStructuredScan || obj.error != null)) return true;
+      return false;
+    };
+
+    const malformedPayload = isMalformedPayloadObj(sourceScan)
+      ? sourceScan
+      : (!sourceScan && isMalformedPayloadObj(data) ? data : null);
+    const hasValidScan = Boolean(sourceScan && !isMalformedPayloadObj(sourceScan));
+
+    const findings = hasValidScan && Array.isArray(sourceScan.findings) ? sourceScan.findings : [];
+    const sevCounts = hasValidScan ? deriveSeverityCounts(sourceScan, findings) : { known: false, critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+    const hasScan = hasValidScan;
 
     const total = hasScan
-      ? (sourceScan.total_findings != null ? sourceScan.total_findings : (sourceScan.findings_count != null ? sourceScan.findings_count : findings.length))
-      : (statusPortfolioSummary && statusPortfolioSummary.open_findings_unique != null ? statusPortfolioSummary.open_findings_unique : (statusPortfolioSummary && statusPortfolioSummary.open_findings != null ? statusPortfolioSummary.open_findings : null));
+      ? (numOrNull(sourceScan.total_findings) ?? numOrNull(sourceScan.findings_count) ?? (Array.isArray(sourceScan.findings) ? findings.length : null))
+      : (statusPortfolioSummary ? (numOrNull(statusPortfolioSummary.open_findings_unique) ?? numOrNull(statusPortfolioSummary.open_findings)) : null);
 
-    const critHighVal = sevCounts.known
-      ? (sevCounts.critical + sevCounts.high)
-      : (statusPortfolioSummary && (statusPortfolioSummary.critical_open != null || statusPortfolioSummary.critical_open_unique != null)
-          ? Number(statusPortfolioSummary.critical_open_unique ?? statusPortfolioSummary.critical_open ?? 0) + Number(statusPortfolioSummary.high_open_unique ?? statusPortfolioSummary.high_open ?? 0)
-          : null);
+    let critHighVal = null;
+    if (sevCounts.known) {
+      const ch = (numOrNull(sevCounts.critical) ?? 0) + (numOrNull(sevCounts.high) ?? 0);
+      critHighVal = ch;
+    } else if (!hasScan && !malformedPayload && statusPortfolioSummary && (statusPortfolioSummary.critical_open != null || statusPortfolioSummary.critical_open_unique != null)) {
+      const cVal = numOrNull(statusPortfolioSummary.critical_open_unique) ?? numOrNull(statusPortfolioSummary.critical_open);
+      const hVal = numOrNull(statusPortfolioSummary.high_open_unique) ?? numOrNull(statusPortfolioSummary.high_open);
+      if (cVal !== null || hVal !== null) critHighVal = (cVal ?? 0) + (hVal ?? 0);
+    }
 
-    const medLowVal = sevCounts.known
-      ? (sevCounts.medium + sevCounts.low + sevCounts.info)
-      : (statusPortfolioSummary && statusPortfolioSummary.medium_open != null
-          ? Number(statusPortfolioSummary.medium_open || 0) + Number(statusPortfolioSummary.low_open || 0)
-          : null);
+    let medLowVal = null;
+    if (sevCounts.known) {
+      medLowVal = (numOrNull(sevCounts.medium) ?? 0) + (numOrNull(sevCounts.low) ?? 0) + (numOrNull(sevCounts.info) ?? 0);
+    } else if (!hasScan && !malformedPayload && statusPortfolioSummary && statusPortfolioSummary.medium_open != null) {
+      const mVal = numOrNull(statusPortfolioSummary.medium_open);
+      const lVal = numOrNull(statusPortfolioSummary.low_open);
+      if (mVal !== null || lVal !== null) medLowVal = (mVal ?? 0) + (lVal ?? 0);
+    }
 
-    const secrets = hasScan
-      ? ((sourceScan.secret_audit && (sourceScan.secret_audit.receipts_count != null ? sourceScan.secret_audit.receipts_count : (Array.isArray(sourceScan.secret_audit.receipts) ? sourceScan.secret_audit.receipts.length : 0))) ?? (sourceScan.receipts_count != null ? Number(sourceScan.receipts_count) : 0))
+    const secAudit = hasScan && sourceScan.secret_audit && typeof sourceScan.secret_audit === "object" ? sourceScan.secret_audit : null;
+    const secAuditCount = secAudit
+      ? (numOrNull(secAudit.receipts_count) ?? (Array.isArray(secAudit.receipts) ? secAudit.receipts.length : null))
       : null;
+    const topReceiptsCount = hasScan ? numOrNull(sourceScan.receipts_count) : null;
+    const secrets = hasScan ? (secAuditCount ?? topReceiptsCount ?? 0) : null;
 
-    const gateObj = resolveOverviewGateObj(gate, sourceScan);
+    const gateObj = resolveOverviewGateObj(gate, hasScan ? sourceScan : null);
     ensureOverviewGatePolicyHydrated(gateObj);
     const gateBlocked = isGateBlockedObj(gateObj);
     const gatePassed = isGatePassed(gateObj);
     let gateDecisionText = "<span class='pill neutral'>NOT RUN</span>";
-    if (gateObj) {
+    if (gateObj && !isMalformedPayloadObj(gateObj)) {
       const decCls = gateBlocked ? "danger" : (gatePassed ? "success" : gateDecisionClass(gateObj.decision));
       const decLbl = gateBlocked
         ? "BLOCKED"
@@ -1672,6 +1734,8 @@
             ? "PASSED"
             : (gateObj.decision ? String(gateObj.decision).replace(/_/g, " ").toUpperCase() : "NOTICE"));
       gateDecisionText = "<span class='pill " + decCls + "'>" + esc(decLbl) + "</span>";
+    } else if (malformedPayload) {
+      gateDecisionText = "<span class='pill danger'>ERROR</span>";
     } else if (statusPortfolioSummary && statusPortfolioSummary.gate_decision) {
       const pDec = String(statusPortfolioSummary.gate_decision);
       gateDecisionText = "<span class='pill " + gateDecisionClass(pDec) + "'>" + esc(pDec.replace(/_/g, " ").toUpperCase()) + "</span>";
@@ -1684,9 +1748,26 @@
     const hasTools = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
     const canMsg = Boolean(state.hostCapabilities && state.hostCapabilities.message);
     const tiForOnboarding = state.tabData.threatIntel || (status && status.threat_intel) || (sourceScan && sourceScan.threat_intel) || null;
-    const unscannedBanner = !hasScan
+    const unscannedBanner = (!hasScan && !malformedPayload)
       ? renderOnboardingCardHtml(hasTools, status, false, gateObj, tiForOnboarding)
       : "";
+
+    let payloadErrHtml = "";
+    if (malformedPayload) {
+      const errDetail = String(
+        malformedPayload.error ||
+        malformedPayload.message ||
+        (malformedPayload.raw_output != null ? malformedPayload.raw_output : "Tool returned an error or unparsed output without structured scan counts.")
+      ).trim();
+      const snippet = errDetail.length > 500 ? (errDetail.slice(0, 500) + "\u2026") : errDetail;
+      payloadErrHtml = "<div class='card danger-border' id='ov-payload-error-card'>" +
+        "<div class='card-title'>" +
+          "<span>Scan / Gate Payload Error</span>" +
+          "<span class='pill danger'>" + esc(malformedPayload.raw_output != null ? "Malformed output" : "Failed") + "</span>" +
+        "</div>" +
+        "<div class='banner danger mb-0'>" + esc(snippet || "Execution failed without structured findings.") + "</div>" +
+      "</div>";
+    }
 
     const secCardAttrs = secrets > 0
       ? " role='button' tabindex='0' aria-label='Inspect " + esc(secrets) + " secret receipts'"
@@ -1695,13 +1776,13 @@
     const kpiHtml =
       "<div class='grid-5'>" +
         "<div class='card'><div class='card-label'>Total Findings" + partialBadge + "</div><div class='card-val'>" + (total != null ? esc(total) : "\u2014") + "</div>" +
-          (!hasScan && statusPortfolioSummary ? "<div class='card-sub'>Portfolio cache</div>" : "") +
+          (!hasScan && !malformedPayload && statusPortfolioSummary ? "<div class='card-sub'>Portfolio cache</div>" : "") +
         "</div>" +
         "<div class='card'><div class='card-label'>Critical / High</div><div class='card-val" + (critHighVal > 0 ? " text-danger" : "") + "'>" + (critHighVal != null ? esc(critHighVal) : "\u2014") + "</div>" +
-          (sevCounts.known ? "<div class='card-sub tabular'>Crit " + sevCounts.critical + " \u00b7 High " + sevCounts.high + "</div>" : "") +
+          (sevCounts.known ? "<div class='card-sub tabular'>Crit " + esc(numOrNull(sevCounts.critical) ?? 0) + " \u00b7 High " + esc(numOrNull(sevCounts.high) ?? 0) + "</div>" : "") +
         "</div>" +
         "<div class='card'><div class='card-label'>Medium / Low / Info</div><div class='card-val'>" + (medLowVal != null ? esc(medLowVal) : "\u2014") + "</div>" +
-          (sevCounts.known ? "<div class='card-sub tabular'>Med " + sevCounts.medium + " \u00b7 Low " + sevCounts.low + (sevCounts.info ? " \u00b7 Info " + sevCounts.info : "") + "</div>" : "") +
+          (sevCounts.known ? "<div class='card-sub tabular'>Med " + esc(numOrNull(sevCounts.medium) ?? 0) + " \u00b7 Low " + esc(numOrNull(sevCounts.low) ?? 0) + (numOrNull(sevCounts.info) ? " \u00b7 Info " + esc(numOrNull(sevCounts.info)) : "") + "</div>" : "") +
         "</div>" +
         "<div class='card" + (secrets > 0 ? " clickable-card ov-open-secrets" : "") + "'" + secCardAttrs + "><div class='card-label'>Secret Receipts</div><div class='card-val" + (secrets > 0 ? " text-warning" : "") + "'>" + (secrets != null ? esc(secrets) : "\u2014") + "</div>" +
           (secrets > 0 ? "<div class='card-sub'>Click to inspect receipts</div>" : "") +
@@ -1711,16 +1792,16 @@
 
     const projDisplay = getOverviewProjectPath() || data.project || "";
     const sevChartHtml = hasScan ? renderSeveritySvgBar(sevCounts, total) : "";
-    const blockersHtml = buildGateBlockersPanel(gateObj, findings, total, sevCounts, { hasTools, projDisplay });
-    const surfaceObj = (sourceScan && sourceScan.attack_surface_summary) || (tm && tm.attack_surface_summary) || null;
+    const blockersHtml = !malformedPayload ? buildGateBlockersPanel(gateObj, findings, total, sevCounts, { hasTools, projDisplay }) : "";
+    const surfaceObj = (hasScan && sourceScan.attack_surface_summary) || (tm && tm.attack_surface_summary) || null;
     const threatModelHtml = renderThreatModelCard(tm, surfaceObj, { hasTools, canMsg, projDisplay });
     const surfaceHtml = surfaceObj ? renderAttackSurfaceCard(surfaceObj, { hasTools, canMsg, projDisplay, hasThreatModel: Boolean(threatModelHtml) }) : "";
-    const diffHtml = (sourceScan && (sourceScan.security_diff || sourceScan.baseline))
+    const diffHtml = (hasScan && (sourceScan.security_diff || sourceScan.baseline))
       ? renderSecurityDiffCard(sourceScan.security_diff, sourceScan.baseline, sourceScan)
       : "";
-    const envHtml = renderEnvironmentCard(data, status, sourceScan, hasScan);
+    const envHtml = renderEnvironmentCard(data, status, hasScan ? sourceScan : null, hasScan);
 
-    el.innerHTML = unscannedBanner + kpiHtml + trendHtml + sevChartHtml + blockersHtml + surfaceHtml + threatModelHtml + diffHtml + envHtml;
+    el.innerHTML = payloadErrHtml + unscannedBanner + kpiHtml + trendHtml + sevChartHtml + blockersHtml + surfaceHtml + threatModelHtml + diffHtml + envHtml;
     wireOverviewEvents(el);
     restoreFocusAndScroll(el, snap);
   }
@@ -2012,14 +2093,18 @@
 
       const runTmBtn = ev.target.closest("#ov-run-threat-model-btn");
       if (runTmBtn) {
+        const wantsRefresh = runTmBtn.getAttribute("data-refresh") === "1" ||
+          Boolean(state.tabData.threatModel) ||
+          Boolean(state.staleTabs && state.staleTabs.overview);
         const proj = syncOverviewProjectFromInput();
         if (!proj) {
           showBanner("Enter a target project directory path first.", "warning");
           return;
         }
         const args = { project: proj };
+        if (wantsRefresh) args.refresh = true;
         if (state.stateDir) args.state_dir = state.stateDir;
-        await invokeOverviewTool("appsec_threat_model", args, "Building Threat Model...");
+        await invokeOverviewTool("appsec_threat_model", args, wantsRefresh ? "Refreshing Threat Model..." : "Building Threat Model...");
         return;
       }
 
@@ -2048,8 +2133,11 @@
       const gpRunBtn = ev.target.closest("#ov-gp-run-btn, #ov-quick-gate-btn, #ov-onb-gate-btn");
       if (gpRunBtn) {
         syncGatePolicyFromInputs(false);
-        if (state._gatePolicyUserModified && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["gatePolicy"] });
-        const valRes = validateGatePolicyState(getGatePolicyState());
+        const savedPolicy = Object.assign({}, getGatePolicyState());
+        const hadUserMod = Boolean(state._gatePolicyUserModified);
+        const isExplicitPolicyRun = gpRunBtn.id === "ov-gp-run-btn";
+        const policyEdited = hadUserMod || !isGatePolicyAtDefault(savedPolicy);
+        const valRes = validateGatePolicyState(savedPolicy);
         if (!valRes.ok) {
           showBanner(valRes.message, "warning");
           const menuEl = document.getElementById("ov-gate-policy-menu");
@@ -2062,11 +2150,21 @@
         }
         closeOpenMenus(null);
         const proj = syncOverviewProjectFromInput();
+        if (policyEdited || isExplicitPolicyRun) {
+          state.gatePolicy = savedPolicy;
+          if (policyEdited) {
+            state._gatePolicyUserModified = true;
+            if (typeof markPrefDirty === "function") markPrefDirty("gatePolicy");
+          }
+        }
         if (!proj) {
           showBanner("Enter a target project directory path first.", "warning");
           const inp = document.getElementById("project-input");
           if (inp && typeof inp.focus === "function") inp.focus();
           return;
+        }
+        if (state._gatePolicyUserModified && typeof saveUiPrefs === "function") {
+          saveUiPrefs({ fields: ["gatePolicy"] });
         }
         const args = Object.assign({ project: proj }, buildGatePolicyArgsFromState());
         if (state.stateDir) args.state_dir = state.stateDir;
@@ -2077,8 +2175,16 @@
       const tiRunBtn = ev.target.closest("#ov-ti-run-btn");
       if (tiRunBtn) {
         syncTiFromInputs();
+        const savedTi = Object.assign({}, getThreatIntelState());
+        const savedPolicy = state._gatePolicyUserModified ? Object.assign({}, getGatePolicyState()) : null;
         closeOpenMenus(null);
         const proj = syncOverviewProjectFromInput();
+        state.threatIntelUi = savedTi;
+        if (savedPolicy) {
+          state.gatePolicy = savedPolicy;
+          state._gatePolicyUserModified = true;
+          if (typeof markPrefDirty === "function") markPrefDirty("gatePolicy");
+        }
         await triggerOverviewThreatIntelSync(proj);
         return;
       }
@@ -2136,6 +2242,8 @@
           }
         }
 
+        const savedPolicy = state._gatePolicyUserModified ? Object.assign({}, getGatePolicyState()) : null;
+        const proj = syncOverviewProjectFromInput();
         state.ovCiPlatform = platform;
         state.ovCiFailOn = ciFailOn;
         state.ovCiEpss = epssRaw;
@@ -2144,8 +2252,13 @@
         state.ovCiKev = kevOn;
         state.ovCiSla = slaOn;
         state.ovCiOpen = true;
+        state._ovCiProj = proj || getOverviewProjectPath();
+        if (savedPolicy) {
+          state.gatePolicy = savedPolicy;
+          state._gatePolicyUserModified = true;
+          if (typeof markPrefDirty === "function") markPrefDirty("gatePolicy");
+        }
 
-        const proj = syncOverviewProjectFromInput();
         const args = Object.assign({}, buildCiInitArgsFromState(platform, ciFailOn), {
           fail_on_kev: kevOn,
           fail_on_sla_breach: slaOn

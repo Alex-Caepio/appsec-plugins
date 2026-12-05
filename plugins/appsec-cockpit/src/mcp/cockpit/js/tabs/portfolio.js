@@ -5,6 +5,13 @@
     : null;
   let portScatterCache = { key: "", html: "" };
 
+  function portNumOrNull(val) {
+    if (typeof val !== "number" && typeof val !== "string") return null;
+    if (typeof val === "string" && val.trim() === "") return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
   function portCmpText(a, b) {
     if (typeof compareText === "function") return compareText(a, b);
     const sa = String(a == null ? "" : a);
@@ -25,15 +32,18 @@
   }
 
   function getPortfolioProjectFields(p) {
+    if (!p || typeof p !== "object") {
+      return { path: "", name: "-", open: null, asvs: null, gate: "", sla: 0, kev: 0, risk: null, riskLevel: "" };
+    }
     const path = p.path || p.project || "";
     const name = p.name || basenamePath(path) || "-";
-    const open = p.open_findings_unique != null ? p.open_findings_unique : (p.open_findings != null ? p.open_findings : (p.findings_count != null ? p.findings_count : null));
-    const asvs = p.asvs_readiness_pct != null ? p.asvs_readiness_pct : (p.asvs_readiness != null ? p.asvs_readiness : p.owasp_readiness_pct);
+    const open = portNumOrNull(p.open_findings_unique) ?? portNumOrNull(p.open_findings) ?? portNumOrNull(p.findings_count);
+    const asvs = portNumOrNull(p.asvs_readiness_pct) ?? portNumOrNull(p.asvs_readiness) ?? portNumOrNull(p.owasp_readiness_pct);
     const gate = p.gate_decision || p.gate_status || p.gate || (p.gate_blocked === true ? "blocked" : (p.gate_blocked === false ? "passed" : ""));
-    const sla = p.sla_breached_count != null ? p.sla_breached_count : (p.sla_breaches != null ? p.sla_breaches : (p.sla_overdue != null ? p.sla_overdue : 0));
-    const kev = p.kev_open_count != null ? p.kev_open_count : (p.kev_count != null ? p.kev_count : (p.kev === true ? 1 : 0));
-    const risk = p.risk_score;
-    const riskLevel = p.risk_level || (risk != null ? (Number(risk) >= 75 ? "critical" : Number(risk) >= 50 ? "high" : Number(risk) >= 25 ? "medium" : "low") : "");
+    const sla = portNumOrNull(p.sla_breached_count) ?? portNumOrNull(p.sla_breaches) ?? portNumOrNull(p.sla_overdue) ?? 0;
+    const kev = portNumOrNull(p.kev_open_count) ?? portNumOrNull(p.kev_count) ?? (p.kev === true ? 1 : 0);
+    const risk = portNumOrNull(p.risk_score);
+    const riskLevel = p.risk_level || (risk !== null ? (risk >= 75 ? "critical" : risk >= 50 ? "high" : risk >= 25 ? "medium" : "low") : "");
     return { path, name, open, asvs, gate, sla, kev, risk, riskLevel };
   }
 
@@ -53,7 +63,7 @@
   }
 
   function sortPortfolioRows(rows, sortKey) {
-    const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : 0);
+    const num = (v) => portNumOrNull(v) ?? 0;
     const sortObj = parsePortfolioSortObj(sortKey);
     const comparators = {
       risk: (a, b) => num(getPortfolioProjectFields(a).risk) - num(getPortfolioProjectFields(b).risk),
@@ -165,10 +175,10 @@
       "<div class='card-title'><span>Cross-Repository Compliance &amp; ASVS Rollup</span></div>" +
       "<div class='" + gridCls + "'>" + entries.map(([name, info]) => {
         const obj = info && typeof info === "object" ? info : { readiness_pct: info };
-        const pctNum = Number(obj.readiness_pct != null ? obj.readiness_pct : obj.pct);
-        const pct = Number.isFinite(pctNum) ? pctNum : null;
+        const pct = portNumOrNull(obj.readiness_pct != null ? obj.readiness_pct : obj.pct);
         const pillCls = pct == null ? "neutral" : (pct >= 80 ? "success" : (pct >= 40 ? "warning" : "danger"));
-        const ntPart = (obj.not_tested != null && Number(obj.not_tested) > 0) ? (" \u00b7 " + esc(obj.not_tested) + " n/t") : "";
+        const ntVal = portNumOrNull(obj.not_tested);
+        const ntPart = (ntVal !== null && ntVal > 0) ? (" \u00b7 " + esc(ntVal) + " n/t") : "";
         return "<div class='card card-nested fw-card'>" +
           "<div class='fw-card-head'><span class='fw-card-title'>" + esc(name) + "</span>" +
             "<span class='pill " + pillCls + " tabular'>" + (pct != null ? esc(pct.toFixed(1) + "%") : "-") + "</span></div>" +
@@ -187,17 +197,18 @@
     const pts = [];
     let maxRisk = 100;
     for (const p of projects) {
+      if (!p || typeof p !== "object") continue;
       const f = getPortfolioProjectFields(p);
-      const asvs = f.asvs != null && String(f.asvs).trim() !== "" && Number.isFinite(Number(f.asvs)) ? Math.max(0, Math.min(100, Number(f.asvs))) : null;
-      const risk = f.risk != null && String(f.risk).trim() !== "" && Number.isFinite(Number(f.risk)) ? Math.max(0, Number(f.risk)) : null;
-      if (asvs == null && risk == null) continue;
-      if (risk != null && risk > maxRisk) maxRisk = risk;
+      const asvs = f.asvs !== null ? Math.max(0, Math.min(100, f.asvs)) : null;
+      const risk = f.risk !== null ? Math.max(0, f.risk) : null;
+      if (asvs === null || risk === null) continue;
+      if (risk > maxRisk) maxRisk = risk;
       pts.push({
         name: f.name,
         proj: p.path || p.project || "",
         sd: p.state_dir || "",
-        asvs: asvs != null ? asvs : 50,
-        risk: risk != null ? risk : 0,
+        asvs,
+        risk,
         gate: String(f.gate || "").toLowerCase(),
         riskLevel: f.riskLevel,
         open: f.open
@@ -554,22 +565,24 @@
     const raw = (data && (data.history_snapshots || data.posture_snapshots || data.snapshots)) ||
       (Array.isArray(state.historySnapshots) ? state.historySnapshots : []);
     if (!Array.isArray(raw) || raw.length < 2) return [];
-    const list = raw.filter((s) => s && typeof s === "object").slice();
+    const list = raw.filter((s) => s && typeof s === "object" && !Array.isArray(s)).slice();
+    if (list.length < 2) return [];
     const getTs = (s) => {
       const rawTs = s.timestamp || s.captured_at || s.created_at || s.recorded_at || s.date || "";
+      if (typeof rawTs === "number" && Number.isFinite(rawTs)) return rawTs;
       const ms = rawTs ? Date.parse(String(rawTs)) : NaN;
       return Number.isFinite(ms) ? ms : null;
     };
-    const hasAnyTs = list.some((s) => getTs(s) != null);
+    const tagged = list.map((snap, idx) => ({ snap, idx, ts: getTs(snap) }));
+    const hasAnyTs = tagged.some((it) => it.ts != null);
     if (hasAnyTs) {
-      list.sort((a, b) => {
-        const ta = getTs(a);
-        const tb = getTs(b);
-        if (ta != null && tb != null) return ta - tb;
-        return 0;
+      tagged.sort((a, b) => {
+        if (a.ts != null && b.ts != null) return a.ts !== b.ts ? (a.ts - b.ts) : (a.idx - b.idx);
+        if (a.ts == null && b.ts == null) return a.idx - b.idx;
+        return a.ts == null ? -1 : 1;
       });
     }
-    return list;
+    return tagged.map((it) => it.snap);
   }
 
   function buildSparklineSvg(values, label) {
@@ -599,16 +612,17 @@
   function renderPortfolioSparklineHtml(data) {
     const snaps = getPortfolioHistorySnapshots(data);
     if (snaps.length < 2) return "";
-    const pickMetric = (s) => {
-      for (const k of ["risk_score", "avg_risk_score", "open_findings_unique", "open_findings", "posture_score"]) {
-        if (s[k] != null && Number.isFinite(Number(s[k]))) return { key: k, val: Number(s[k]) };
+    let primaryKey = "";
+    let values = [];
+    for (const k of ["risk_score", "avg_risk_score", "open_findings_unique", "open_findings", "posture_score"]) {
+      const vals = snaps.map((s) => portNumOrNull(s[k])).filter((v) => v !== null);
+      if (vals.length >= 2) {
+        primaryKey = k;
+        values = vals;
+        break;
       }
-      return null;
-    };
-    const metricEntries = snaps.map(pickMetric).filter(Boolean);
-    if (metricEntries.length < 2) return "";
-    const primaryKey = metricEntries[metricEntries.length - 1].key;
-    const values = metricEntries.map((m) => m.val);
+    }
+    if (!primaryKey || values.length < 2) return "";
     const firstVal = values[0];
     const lastVal = values[values.length - 1];
     const delta = lastVal - firstVal;
@@ -620,8 +634,8 @@
     const deltaCls = delta === 0 ? "neutral" : ((isScore ? delta > 0 : delta < 0) ? "success" : "danger");
 
     const asvsVals = snaps
-      .map((s) => s.asvs_readiness_pct != null ? Number(s.asvs_readiness_pct) : (s.asvs_pct != null ? Number(s.asvs_pct) : (s.owasp_readiness_pct != null ? Number(s.owasp_readiness_pct) : NaN)))
-      .filter((n) => Number.isFinite(n));
+      .map((s) => portNumOrNull(s.asvs_readiness_pct) ?? portNumOrNull(s.asvs_pct) ?? portNumOrNull(s.owasp_readiness_pct))
+      .filter((n) => n !== null);
     const asvsDelta = asvsVals.length >= 2 ? (asvsVals[asvsVals.length - 1] - asvsVals[0]) : null;
     const asvsPart = asvsVals.length >= 2
       ? "<span class='pill " + (asvsDelta > 0 ? "success" : (asvsDelta < 0 ? "danger" : "neutral")) + " tabular'>ASVS " + esc(asvsVals[asvsVals.length - 1].toFixed(1)) + "% (" + (asvsDelta >= 0 ? "+" : "") + esc(asvsDelta.toFixed(1)) + "%)</span>"
@@ -765,17 +779,18 @@
           ? m.projects.map((rp) => renderRepoJumpPill(rp.project_id, rp.name, rp.version || ""))
           : (Array.isArray(m.project_names) ? m.project_names.map((rn, rIdx) => renderRepoJumpPill(Array.isArray(m.project_ids) ? m.project_ids[rIdx] : "", rn, "")) : []);
         const pkgQuery = m.package || m.name || m.purl || "";
+        const maxEpss = portNumOrNull(m.max_epss);
         return "<tr>" +
           "<td data-label='Package'><div class='mono fw-600'>" + esc(pkgName) + (versions ? " <span class='muted text-xs'>(" + esc(versions) + ")</span>" : "") + "</div>" +
             (m.purl || m.ecosystem ? "<div class='muted mono text-xs'>" + esc([m.ecosystem, m.purl].filter(Boolean).join(" \u00b7 ")) + "</div>" : "") +
           "</td>" +
           "<td data-label='Exposure'><div class='badge-row mt-0'>" +
             (m.kev ? "<span class='pill danger'>KEV</span>" : "") +
-            (m.max_epss != null ? "<span class='pill warning tabular'>EPSS " + esc(Number(m.max_epss).toFixed(2)) + "</span>" : "") +
+            (maxEpss !== null ? "<span class='pill warning tabular'>EPSS " + esc(maxEpss.toFixed(2)) + "</span>" : "") +
             (licenses ? "<span class='pill neutral'>" + esc(licenses) + "</span>" : "") +
             cves.slice(0, 3).map((cId) => "<button type='button' class='pill danger cursor-pointer port-sbom-cve-btn' data-cve='" + esc(cId) + "' title='Filter portfolio by " + esc(cId) + "'>" + esc(cId) + "</button>").join("") +
             (cves.length > 3 ? "<span class='muted mono text-xs'>+" + esc(cves.length - 3) + "</span>" : "") +
-            (!m.kev && m.max_epss == null && !licenses && !cves.length ? "<span class='muted'>-</span>" : "") +
+            (!m.kev && maxEpss === null && !licenses && !cves.length ? "<span class='muted'>-</span>" : "") +
           "</div></td>" +
           "<td data-label='Repositories'><div class='actions-row'>" +
             repoItems.join("") +
@@ -879,19 +894,24 @@
       if (withDsse) args.dsse = true;
       if (pf.scan) args.scan = true;
       const reqSeq = ++portReqSeq;
-      const targetProj = state.projectPath;
+      const reqEpoch = state.contextEpoch || 0;
+      const targetProj = state.projectPath || "";
       setStatus("Updating portfolio...", "info");
       setToolRunning(true);
       try {
         const res = await callServerTool("appsec_portfolio", args);
-        if (reqSeq !== portReqSeq || (targetProj && state.projectPath && state.projectPath !== targetProj)) {
+        if (reqSeq !== portReqSeq || reqEpoch !== (state.contextEpoch || 0) || (state.projectPath || "") !== targetProj) {
           if (state.inFlightCount === 0) setToolRunning(false);
           return;
         }
-        state.toolInput = args;
+        const isErr = !res || Boolean(res.isError);
+        const parsed = !isErr && typeof parsePayload === "function" ? parsePayload(res) : null;
+        if (!isErr) state.toolInput = args;
         applyToolResult(res, "appsec_portfolio");
         const nextPort = state.tabData.portfolio;
-        if (nextPort && typeof nextPort === "object") {
+        const curPf = state.portfolioFilter || pf;
+        if (!isErr && (!parsed || parsed.ok !== false) && nextPort && typeof nextPort === "object") {
+          nextPort._pageOffset = null;
           nextPort._serverFiltered = Boolean(searchQ || cveQ || pkgQ || licQ);
           nextPort._serverAppliedFilters = {
             search: searchQ,
@@ -899,15 +919,15 @@
             pkg: pkgQ,
             denyLicense: licQ
           };
-          if ((isPortfolioDataTruncated(nextPort) || nextPort._serverFiltered) && args.sort && pf.sort !== args.sort) {
-            pf.sort = args.sort;
+          if ((isPortfolioDataTruncated(nextPort) || nextPort._serverFiltered) && args.sort && curPf.sort !== args.sort && curPf.sort !== "gate_desc" && curPf.sort !== "gate_asc") {
+            curPf.sort = args.sort;
             const postSortEl = document.getElementById("port-sort");
-            if (postSortEl) postSortEl.value = pf.sort;
+            if (postSortEl) postSortEl.value = curPf.sort;
           }
         }
         return;
       } catch (err) {
-        if (reqSeq !== portReqSeq) return;
+        if (reqSeq !== portReqSeq || reqEpoch !== (state.contextEpoch || 0)) return;
         setToolRunning(false);
         setStatus("Error", "danger");
         showBanner((err && err.message) || "Portfolio query failed.", "danger");
@@ -935,18 +955,28 @@
     const data = state.tabData.portfolio;
     if (!data || !state.hostCapabilities || !state.hostCapabilities.serverTools) return;
     const projects = Array.isArray(data.projects) ? data.projects : [];
+    const reqOffset = data._pageOffset != null && Number.isFinite(Number(data._pageOffset))
+      ? Math.max(0, Number(data._pageOffset))
+      : projects.length;
     const args = {
       kind: "portfolio",
-      offset: projects.length,
+      offset: reqOffset,
       limit: 50
     };
+    const sortObj = parsePortfolioSortObj(state.portfolioFilter && state.portfolioFilter.sort);
+    const allowedPortPageSorts = new Set(["risk", "open", "asvs", "name", "sla", "kev"]);
+    if (sortObj.key && allowedPortPageSorts.has(sortObj.key)) {
+      args.sort = sortObj.key;
+      args.sort_dir = sortObj.dir === "asc" ? "asc" : "desc";
+    }
     const sd = state.stateDir || data.state_dir || "";
     if (sd) args.state_dir = sd;
     else if (state.projectPath) args.project = state.projectPath;
     if (state.portfolioFilter.search.trim()) args.search = state.portfolioFilter.search.trim();
 
     const reqSeq = ++portReqSeq;
-    const targetProj = state.projectPath;
+    const reqEpoch = state.contextEpoch || 0;
+    const targetProj = state.projectPath || "";
     const useHelper = typeof pageFindingsKind === "function";
     if (!useHelper) {
       setStatus("Loading more repositories...", "info");
@@ -956,38 +986,53 @@
       const rawRes = useHelper
         ? await pageFindingsKind("portfolio", args)
         : await callServerTool("appsec_ui_findings_page", args);
-      if (reqSeq !== portReqSeq || (targetProj && state.projectPath && state.projectPath !== targetProj)) {
+      if (reqSeq !== portReqSeq || reqEpoch !== (state.contextEpoch || 0) || (state.projectPath || "") !== targetProj) {
         if (!useHelper && state.inFlightCount === 0) setToolRunning(false);
         return;
       }
       if (!useHelper) setToolRunning(false);
-      const parsed = (rawRes && (rawRes.structuredContent || Array.isArray(rawRes.content)))
+      if (!rawRes) return;
+      const parsed = (rawRes.structuredContent || Array.isArray(rawRes.content))
         ? parsePayload(rawRes)
         : rawRes;
-      if (!useHelper && rawRes && rawRes.isError) {
-        setStatus("Error", "danger");
-        showBanner((rawRes.content && rawRes.content[0] && rawRes.content[0].text) || "Failed loading more repositories.", "danger");
+      if (rawRes.isError) {
+        if (!useHelper) {
+          setStatus("Error", "danger");
+          showBanner((rawRes.content && rawRes.content[0] && rawRes.content[0].text) || "Failed loading more repositories.", "danger");
+        }
+        return;
       } else if (parsed && parsed.cached && Array.isArray(parsed.items)) {
-        indexSearchHaystacks(parsed.items);
+        const pageItems = parsed.items.filter((it) => it && typeof it === "object");
+        indexSearchHaystacks(pageItems);
         const existingKeys = new Set(projects.map((p) => String((p && (p.path || p.project || p.name)) || "")).filter(Boolean));
         let added = 0;
-        for (const item of parsed.items) {
-          const k = String((item && (item.path || item.project || item.name)) || "");
+        for (const item of pageItems) {
+          const k = String((item.path || item.project || item.name) || "");
           if (k && existingKeys.has(k)) continue;
           if (k) existingKeys.add(k);
           projects.push(item);
           added++;
         }
         data.projects = projects;
-        const exhausted = !parsed.has_more || parsed.items.length === 0 || added === 0;
-        if (exhausted) {
+        const retLen = portNumOrNull(parsed.returned) ?? pageItems.length;
+        const baseOff = portNumOrNull(parsed.offset) ?? reqOffset;
+        data._pageOffset = baseOff + retLen;
+        const trueExhausted = !parsed.has_more || pageItems.length === 0;
+        if (trueExhausted) {
           data.truncated = false;
-          data.total_projects = projects.length;
-          if (data.projects_total != null) data.projects_total = projects.length;
+          if (!data._serverFiltered && parsed.total != null) {
+            data.total_projects = parsed.total;
+          } else if (!data._serverFiltered && (data.total_projects == null || projects.length >= Number(data.total_projects))) {
+            data.total_projects = projects.length;
+          }
+          if (data.projects_total != null && !data._serverFiltered) data.projects_total = projects.length;
           if (data.returned_projects != null) data.returned_projects = projects.length;
         } else {
           data.truncated = Boolean(parsed.has_more);
           if (parsed.total != null && data.total_projects == null) data.total_projects = parsed.total;
+          if (added === 0 && typeof showToast === "function") {
+            showToast("Loaded page overlapped existing repositories; click Load more to advance.", "info");
+          }
         }
         if (!useHelper) restorePostureStatus();
       } else if (parsed) {
@@ -995,7 +1040,7 @@
         if (!useHelper) restorePostureStatus();
       }
     } catch (err) {
-      if (reqSeq !== portReqSeq) return;
+      if (reqSeq !== portReqSeq || reqEpoch !== (state.contextEpoch || 0)) return;
       if (!useHelper) {
         setToolRunning(false);
         setStatus("Error", "danger");
@@ -1255,14 +1300,20 @@
           const nextObj = toggleSortState({ key: cur.key, dir: cur.dir }, nextKey, defaultDir);
           let nextSort = nextObj.key + "_" + nextObj.dir;
           const serverPagedOrFiltered = Boolean(d && (isPortfolioDataTruncated(d) || d._serverFiltered));
+          let localOnlyGateSort = false;
           if (serverPagedOrFiltered && state.hostCapabilities && state.hostCapabilities.serverTools) {
-            const srvSort = toServerPortfolioSort(nextSort);
-            if (srvSort !== nextSort) {
-              if (pf.sort === srvSort) {
-                showToast("Truncated portfolio supports '" + srvSort + "' server order; load all repositories to reverse sort.", "info");
-                return;
+            if (nextKey === "gate") {
+              localOnlyGateSort = true;
+              showToast("Server-side Gate sort is not supported by appsec_portfolio; sorting currently loaded repositories by Gate.", "info");
+            } else {
+              const srvSort = toServerPortfolioSort(nextSort);
+              if (srvSort !== nextSort) {
+                if (pf.sort === srvSort) {
+                  showToast("Truncated portfolio supports '" + srvSort + "' server order; load all repositories to reverse sort.", "info");
+                  return;
+                }
+                nextSort = srvSort;
               }
-              nextSort = srvSort;
             }
           }
           pf.sort = nextSort;
@@ -1274,7 +1325,7 @@
             }
             sortSel.value = pf.sort;
           }
-          if (d && !serverPagedOrFiltered) {
+          if ((d && !serverPagedOrFiltered) || localOnlyGateSort) {
             renderPortfolioResults();
             applyBusyState(true);
             requestNotifySize();
@@ -1314,9 +1365,18 @@
           state.portfolioFilter.search = rName;
           const sInp = document.getElementById("port-search");
           if (sInp) sInp.value = rName;
-          renderPortfolioResults();
-          applyBusyState(true);
-          requestNotifySize();
+          const d = state.tabData.portfolio;
+          if (d && !isPortfolioDataTruncated(d) && !d._serverFiltered) {
+            renderPortfolioResults();
+            applyBusyState(true);
+            requestNotifySize();
+          } else if (state.hostCapabilities && state.hostCapabilities.serverTools) {
+            runPortfolioQuery(false);
+          } else {
+            renderPortfolioResults();
+            applyBusyState(true);
+            requestNotifySize();
+          }
         }
         return;
       }
@@ -1347,7 +1407,19 @@
         }
         syncPortfolioFilterBadge();
         const d = state.tabData.portfolio;
-        if (d && !isPortfolioDataTruncated(d) && !d._serverFiltered) {
+        const loadedProjs = (d && Array.isArray(d.projects)) ? d.projects : [];
+        const hasEmbeddedForFilter = loadedProjs.some((p) => {
+          if (!p || typeof p !== "object") return false;
+          if (pkg) return extractProjectPackages(p).length > 0;
+          if (cve) return extractProjectCves(p).length > 0;
+          if (lic) return extractProjectLicenses(p).length > 0;
+          return true;
+        });
+        const useLocal = Boolean(
+          d && !isPortfolioDataTruncated(d) && !d._serverFiltered &&
+          (hasEmbeddedForFilter || !(state.hostCapabilities && state.hostCapabilities.serverTools))
+        );
+        if (useLocal) {
           renderPortfolioResults();
           applyBusyState(true);
           requestNotifySize();
@@ -1391,10 +1463,15 @@
         const triage = badgeJump.getAttribute("data-triage") || "all";
         const q = badgeJump.getAttribute("data-search") || "";
         const safeSd = resolveSafeRowStateDir(proj, rowSd);
-        if (proj && proj !== state.projectPath && state.hostCapabilities.serverTools) {
-          if (!safeSd) state.stateDir = "";
-          await runProjectTool("appsec_scan", proj, safeSd);
+        const jumpEpoch = state.contextEpoch || 0;
+        if (proj && (proj !== state.projectPath || !state.tabData.scan) && state.hostCapabilities && state.hostCapabilities.serverTools) {
+          if (!safeSd && (!state.projectPath || proj !== state.projectPath)) state.stateDir = "";
+          const scanRes = await runProjectTool("appsec_scan", proj, safeSd);
+          if ((state.projectPath || "") !== proj || !scanRes || scanRes.isError) return;
+        } else if (proj && proj !== state.projectPath) {
+          syncProjectContext(proj, safeSd);
         }
+        if (!proj && jumpEpoch !== (state.contextEpoch || 0)) return;
         await jumpToFinding(null, q, { triage });
         return;
       }
@@ -1510,7 +1587,7 @@
     const snap = typeof captureFocusAndScroll === "function" ? captureFocusAndScroll(focusRoot) : null;
 
     const pf = state.portfolioFilter;
-    const projects = Array.isArray(data.projects) ? data.projects : [];
+    const projects = Array.isArray(data.projects) ? data.projects.filter((p) => p && typeof p === "object") : [];
     const activeProj = resolvePortfolioProjectInput();
 
     const syncChartToggleBtn = (hasAnyChartSource) => {
@@ -1572,8 +1649,7 @@
     const scatterHtml = !pf.hideChart ? renderPortfolioScatterSvg(filtered) : "";
     const hasChartData = filtered.some((p) => {
       const f = getPortfolioProjectFields(p);
-      return (f.asvs != null && String(f.asvs).trim() !== "" && Number.isFinite(Number(f.asvs))) ||
-        (f.risk != null && String(f.risk).trim() !== "" && Number.isFinite(Number(f.risk)));
+      return f.asvs !== null && f.risk !== null;
     });
     syncChartToggleBtn(hasChartData);
     if (analyticsEl) {
@@ -1620,7 +1696,7 @@
           "</details>"
         : "";
 
-      const asvsNum = f.asvs != null && String(f.asvs).trim() !== "" && Number.isFinite(Number(f.asvs)) ? Number(f.asvs) : null;
+      const asvsNum = f.asvs;
       const asvsBarCls = asvsNum == null ? "" : (asvsNum >= 80 ? "good" : asvsNum >= 40 ? "warn" : "bad");
       const gateCls = gateDecisionClass(f.gate);
       const riskCls = f.riskLevel === "critical" || f.riskLevel === "high" ? "danger" : (f.riskLevel === "medium" ? "warning" : "neutral");
@@ -1743,7 +1819,7 @@
     }
 
     const pf = state.portfolioFilter;
-    const projects = Array.isArray(data.projects) ? data.projects : [];
+    const projects = Array.isArray(data.projects) ? data.projects.filter((p) => p && typeof p === "object") : [];
     const toolbarEl = document.getElementById("port-toolbar");
     if (toolbarEl) toolbarEl.classList.toggle("hidden", projects.length === 0);
 
@@ -1788,30 +1864,44 @@
         let asvsCount = 0;
         for (const p of projects) {
           const f = getPortfolioProjectFields(p);
-          aggOpen += Number(f.open || 0);
+          aggOpen += f.open !== null ? f.open : 0;
           if (gateDecisionClass(f.gate) === "danger") aggBlocked++;
-          aggSla += Number(f.sla || 0);
-          aggKev += Number(f.kev || 0);
-          if (f.asvs != null && Number.isFinite(Number(f.asvs))) { asvsSum += Number(f.asvs); asvsCount++; }
+          aggSla += f.sla !== null ? f.sla : 0;
+          aggKev += f.kev !== null ? f.kev : 0;
+          if (f.asvs !== null) { asvsSum += f.asvs; asvsCount++; }
         }
 
-        const totalRepos = data.total_projects != null
-          ? Number(data.total_projects)
-          : (data.projects_total != null ? Number(data.projects_total) : projects.length);
-        const totalOpen = data.open_findings_unique != null ? data.open_findings_unique : (data.open_findings_raw != null ? data.open_findings_raw : aggOpen);
-        const avgAsvs = data.owasp_avg_readiness_pct != null ? Number(data.owasp_avg_readiness_pct) : (asvsCount > 0 ? asvsSum / asvsCount : null);
-        const blockedGates = data.gate_blocked_projects != null ? data.gate_blocked_projects : aggBlocked;
-        const slaTot = data.sla_breached_count != null ? data.sla_breached_count : aggSla;
-        const kevTot = data.kev_open_count != null ? data.kev_open_count : aggKev;
+        const isTruncated = isPortfolioDataTruncated(data);
+        const totalRepos = portNumOrNull(data.total_projects) ?? portNumOrNull(data.projects_total) ?? projects.length;
+        const srvOpen = portNumOrNull(data.open_findings_unique) ?? portNumOrNull(data.open_findings_raw);
+        const totalOpen = srvOpen !== null ? srvOpen : aggOpen;
+        const openFromSlice = isTruncated && srvOpen === null;
+        const srvAsvs = portNumOrNull(data.owasp_avg_readiness_pct);
+        const avgAsvs = srvAsvs !== null ? srvAsvs : (asvsCount > 0 ? asvsSum / asvsCount : null);
+        const asvsFromSlice = isTruncated && srvAsvs === null && avgAsvs !== null;
+        const srvBlocked = portNumOrNull(data.gate_blocked_projects);
+        const blockedGates = srvBlocked !== null ? srvBlocked : aggBlocked;
+        const blockedFromSlice = isTruncated && srvBlocked === null;
+        const srvSla = portNumOrNull(data.sla_breached_count);
+        const slaTot = srvSla !== null ? srvSla : aggSla;
+        const srvKev = portNumOrNull(data.kev_open_count);
+        const kevTot = srvKev !== null ? srvKev : aggKev;
+        const slaKevFromSlice = isTruncated && (srvSla === null || srvKev === null);
 
         summaryEl.innerHTML = "<div class='grid-5'>" +
           "<div class='card'><div class='card-label'>Repositories</div><div class='card-val'>" + esc(totalRepos) + "</div>" +
             (totalRepos > projects.length ? "<div class='card-sub'>" + esc(projects.length) + " loaded</div>" : "") +
           "</div>" +
-          "<div class='card'><div class='card-label'>Open Findings</div><div class='card-val'>" + esc(totalOpen) + "</div></div>" +
-          "<div class='card'><div class='card-label'>Avg ASVS Readiness</div><div class='card-val'>" + (avgAsvs != null && Number.isFinite(avgAsvs) ? esc(avgAsvs.toFixed(1) + "%") : "\u2014") + "</div></div>" +
-          "<div class='card'><div class='card-label'>Blocked Gates</div><div class='card-val" + (blockedGates > 0 ? " text-danger" : "") + "'>" + esc(blockedGates) + "</div></div>" +
-          "<div class='card'><div class='card-label'>SLA / KEV</div><div class='card-val'>" + esc(slaTot) + " / " + esc(kevTot) + "</div><div class='card-sub'>Breaches \u00b7 KEV</div></div>" +
+          "<div class='card'><div class='card-label'>Open Findings</div><div class='card-val'>" + esc(totalOpen) + "</div>" +
+            (openFromSlice ? "<div class='card-sub'>Loaded slice (" + esc(projects.length) + ")</div>" : "") +
+          "</div>" +
+          "<div class='card'><div class='card-label'>Avg ASVS Readiness</div><div class='card-val'>" + (avgAsvs !== null ? esc(avgAsvs.toFixed(1) + "%") : "\u2014") + "</div>" +
+            (asvsFromSlice ? "<div class='card-sub'>Loaded slice (" + esc(asvsCount) + ")</div>" : "") +
+          "</div>" +
+          "<div class='card'><div class='card-label'>Blocked Gates</div><div class='card-val" + (blockedGates > 0 ? " text-danger" : "") + "'>" + esc(blockedGates) + "</div>" +
+            (blockedFromSlice ? "<div class='card-sub'>Loaded slice (" + esc(projects.length) + ")</div>" : "") +
+          "</div>" +
+          "<div class='card'><div class='card-label'>SLA / KEV</div><div class='card-val'>" + esc(slaTot) + " / " + esc(kevTot) + "</div><div class='card-sub'>Breaches \u00b7 KEV" + (slaKevFromSlice ? " \u00b7 loaded slice" : "") + "</div></div>" +
         "</div>" +
         renderPortfolioSparklineHtml(data);
       }
