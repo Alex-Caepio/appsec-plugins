@@ -7,6 +7,10 @@ pub trait Env {
     fn current_dir(&self) -> Result<PathBuf, String>;
     fn current_exe(&self) -> Result<PathBuf, String>;
 
+    fn temp_dir(&self) -> PathBuf {
+        env::temp_dir()
+    }
+
     fn non_empty(&self, key: &str) -> Option<String> {
         self.var_os(key)
             .and_then(|v| v.into_string().ok())
@@ -14,20 +18,15 @@ pub trait Env {
             .filter(|s| !s.is_empty())
     }
 
-    /// Return a non-empty `OsString` value, preserving non-UTF-8 OS strings while
-    /// treating empty or whitespace-only UTF-8 strings as unset.
+    /// Return a non-empty `OsString` value, preserving non-UTF-8 OS strings and exact
+    /// path bytes while treating empty or whitespace-only UTF-8 strings as unset.
     fn non_empty_os(&self, key: &str) -> Option<OsString> {
         let val = self.var_os(key)?;
         if val.is_empty() {
             return None;
         }
         if let Some(s) = val.to_str() {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(OsString::from(trimmed))
-            }
+            if s.trim().is_empty() { None } else { Some(val) }
         } else {
             Some(val)
         }
@@ -58,6 +57,7 @@ pub mod mock {
         collections::BTreeMap,
         ffi::{OsStr, OsString},
         path::{Path, PathBuf},
+        sync::Arc,
     };
 
     #[derive(Clone, Debug)]
@@ -65,6 +65,8 @@ pub mod mock {
         pub vars: BTreeMap<String, OsString>,
         pub cwd: PathBuf,
         pub exe: PathBuf,
+        temp_dir_override: Option<PathBuf>,
+        _temp_dir: Option<Arc<tempfile::TempDir>>,
     }
 
     impl MockEnv {
@@ -73,12 +75,18 @@ pub mod mock {
                 vars: BTreeMap::new(),
                 cwd: cwd.to_path_buf(),
                 exe: exe.to_path_buf(),
+                temp_dir_override: None,
+                _temp_dir: tempfile::TempDir::new().ok().map(Arc::new),
             }
         }
 
         pub fn set(&mut self, key: &str, val: impl AsRef<OsStr>) {
             self.vars
                 .insert(key.to_string(), val.as_ref().to_os_string());
+        }
+
+        pub fn set_temp_dir(&mut self, dir: &Path) {
+            self.temp_dir_override = Some(dir.to_path_buf());
         }
     }
 
@@ -94,6 +102,13 @@ pub mod mock {
         fn current_exe(&self) -> Result<PathBuf, String> {
             Ok(self.exe.clone())
         }
+
+        fn temp_dir(&self) -> PathBuf {
+            self.temp_dir_override
+                .clone()
+                .or_else(|| self._temp_dir.as_ref().map(|t| t.path().to_path_buf()))
+                .unwrap_or_else(std::env::temp_dir)
+        }
     }
 
     #[test]
@@ -104,7 +119,7 @@ pub mod mock {
         assert!(env.non_empty_os("EMPTY").is_none());
         assert_eq!(
             env.non_empty_os("VALID").as_deref(),
-            Some(OsStr::new("/tmp/a"))
+            Some(OsStr::new(" /tmp/a "))
         );
         #[cfg(unix)]
         {
@@ -114,5 +129,6 @@ pub mod mock {
             assert!(env.non_empty("RAW").is_none());
             assert_eq!(env.non_empty_os("RAW").as_deref(), Some(raw));
         }
+        assert!(env.temp_dir().is_dir());
     }
 }

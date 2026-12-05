@@ -3,7 +3,9 @@
 use super::env::{Env, SystemEnv};
 use super::sha256::{sha256_file_hex, verify_file_sha256};
 use super::state::{
-    create_private_single_dir, create_private_state_dir, home_dir_with_env, is_pid_alive,
+    create_private_single_dir, create_private_state_dir_with_env, has_plugin_markers,
+    home_dir_with_env, is_allowed_system_symlink_prefix_with_env, open_private_file_rw_nofollow,
+    paths_equal_or_inside, probe_pid_alive, verify_safe_existing_ancestor_dir,
     verify_safe_existing_private_dir, write_private_file,
 };
 use std::{
@@ -160,31 +162,52 @@ pub fn engine_filename() -> &'static str {
     }
 }
 
+fn validate_cache_base_path(raw: std::ffi::OsString, var_name: &str) -> Result<PathBuf, String> {
+    if raw.as_encoded_bytes().contains(&0) {
+        return Err(format!("Invalid NUL byte in {var_name}."));
+    }
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        return Err(format!("{var_name} must be an absolute path."));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("{var_name} must not contain `..` components."));
+    }
+    Ok(p)
+}
+
 pub fn cache_bin_dir_with_env(env: &dyn Env) -> Result<PathBuf, String> {
     let base = if let Some(xdg) = env.non_empty_os("XDG_DATA_HOME") {
-        let p = PathBuf::from(xdg);
-        if !p.is_absolute() {
-            return Err("XDG_DATA_HOME must be an absolute path.".to_string());
-        }
-        p
-    } else if let Some(home) = home_dir_with_env(env) {
-        if !home.is_absolute() {
-            return Err("HOME / USERPROFILE must be an absolute path.".to_string());
-        }
-        home.join(".local/share")
+        validate_cache_base_path(xdg, "XDG_DATA_HOME")?
     } else {
         #[cfg(windows)]
-        if let Some(local_app_data) = env.non_empty_os("LOCALAPPDATA") {
-            let p = PathBuf::from(local_app_data);
-            if !p.is_absolute() {
-                return Err("LOCALAPPDATA must be an absolute path.".to_string());
+        {
+            if let Some(local_app_data) = env.non_empty_os("LOCALAPPDATA") {
+                validate_cache_base_path(local_app_data, "LOCALAPPDATA")?
+            } else if let Some(home) = home_dir_with_env(env) {
+                validate_cache_base_path(home.into_os_string(), "HOME / USERPROFILE")?
+                    .join(".local/share")
+            } else if env.non_empty_os("HOME").is_some()
+                || env.non_empty_os("USERPROFILE").is_some()
+            {
+                return Err("HOME / USERPROFILE must be an absolute path.".to_string());
+            } else {
+                return Err("Neither XDG_DATA_HOME, LOCALAPPDATA, nor HOME is set.".to_string());
             }
-            p
-        } else {
-            return Err("Neither XDG_DATA_HOME, HOME, nor LOCALAPPDATA is set.".to_string());
         }
         #[cfg(not(windows))]
-        return Err("Neither XDG_DATA_HOME nor HOME is set.".to_string());
+        {
+            if let Some(home) = home_dir_with_env(env) {
+                validate_cache_base_path(home.into_os_string(), "HOME / USERPROFILE")?
+                    .join(".local/share")
+            } else if env.non_empty_os("HOME").is_some()
+                || env.non_empty_os("USERPROFILE").is_some()
+            {
+                return Err("HOME / USERPROFILE must be an absolute path.".to_string());
+            } else {
+                return Err("Neither XDG_DATA_HOME nor HOME is set.".to_string());
+            }
+        }
     };
     Ok(base
         .join("appsec-cockpit")
@@ -214,7 +237,7 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() == 0 {
         return false;
     }
     #[cfg(unix)]
@@ -224,9 +247,6 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        if meta.len() == 0 {
-            return false;
-        }
         let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
@@ -244,7 +264,7 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        meta.len() > 0
+        true
     }
 }
 
@@ -298,14 +318,29 @@ fn sanitize_stage_hint_line(raw: &str) -> Option<String> {
     last_line
 }
 
+fn update_live_hint(live_hint: &Arc<Mutex<Option<String>>>, line_bytes: &[u8]) {
+    if line_bytes.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(line_bytes);
+    if let Some(clean) = sanitize_stage_hint_line(&text) {
+        let mut guard = live_hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(clean);
+    }
+}
+
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_keep: Option<usize>,
     live_hint: Option<Arc<Mutex<Option<String>>>>,
 ) -> mpsc::Receiver<Vec<u8>> {
+    const MAX_HINT_LINE_BYTES: usize = 4096;
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut out = Vec::new();
+        let mut line_buf: Vec<u8> = Vec::new();
         if let Some(mut reader) = pipe {
             let mut buf = [0u8; 8192];
             loop {
@@ -315,12 +350,13 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
                     Err(_) => break,
                     Ok(n) => {
                         if let Some(ref hint_slot) = live_hint {
-                            let text = String::from_utf8_lossy(&buf[..n]);
-                            if let Some(clean) = sanitize_stage_hint_line(&text) {
-                                let mut guard = hint_slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                *guard = Some(clean);
+                            for &b in &buf[..n] {
+                                if b == b'\n' || b == b'\r' {
+                                    update_live_hint(hint_slot, &line_buf);
+                                    line_buf.clear();
+                                } else if line_buf.len() < MAX_HINT_LINE_BYTES {
+                                    line_buf.push(b);
+                                }
                             }
                         }
                         match max_keep {
@@ -333,6 +369,9 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
                         }
                     }
                 }
+            }
+            if let Some(ref hint_slot) = live_hint {
+                update_live_hint(hint_slot, &line_buf);
             }
         }
         let _ = tx.send(out);
@@ -347,7 +386,7 @@ fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         let pgid_arg = format!("-{pid}");
-        for bin in ["/bin/kill", "/usr/bin/kill", "kill"] {
+        for bin in ["/bin/kill", "/usr/bin/kill"] {
             match Command::new(bin)
                 .args(["-9", &pgid_arg])
                 .stdin(Stdio::null())
@@ -364,7 +403,11 @@ fn kill_process_group(pid: u32) {
     #[cfg(windows)]
     {
         let pid_str = pid.to_string();
-        let _ = Command::new("taskkill")
+        let taskkill_bin = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32\\taskkill.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("taskkill"));
+        let _ = Command::new(taskkill_bin)
             .args(["/PID", &pid_str, "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -548,24 +591,40 @@ fn run_child_with_control_and_progress(
         }
     };
 
-    // Wait boundedly for pipe readers; if a background grandchild holds pipes past the grace window,
-    // terminate the child's process group so callers never hang indefinitely.
+    // Drain stdout and stderr concurrently up to `drain_deadline`; if a background grandchild
+    // holds pipes past the grace window, terminate the child's process group so callers never hang.
     let drain_deadline = Instant::now() + Duration::from_secs(2);
-    let stdout_bytes = match out_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            kill_process_group(child_pid);
-            recv_pipe_bounded(&out_rx, Instant::now() + Duration::from_millis(200))
+    let mut out_opt: Option<Vec<u8>> = None;
+    let mut err_opt: Option<Vec<u8>> = None;
+    loop {
+        if out_opt.is_none()
+            && let Ok(bytes) = out_rx.try_recv()
+        {
+            out_opt = Some(bytes);
         }
-    };
-    let stderr_bytes =
-        match err_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                kill_process_group(child_pid);
-                recv_pipe_bounded(&err_rx, Instant::now() + Duration::from_millis(200))
+        if err_opt.is_none()
+            && let Ok(bytes) = err_rx.try_recv()
+        {
+            err_opt = Some(bytes);
+        }
+        if out_opt.is_some() && err_opt.is_some() {
+            break;
+        }
+        if Instant::now() >= drain_deadline {
+            kill_process_group(child_pid);
+            let grace = Instant::now() + Duration::from_millis(200);
+            if out_opt.is_none() {
+                out_opt = Some(recv_pipe_bounded(&out_rx, grace));
             }
-        };
+            if err_opt.is_none() {
+                err_opt = Some(recv_pipe_bounded(&err_rx, grace));
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stdout_bytes = out_opt.unwrap_or_default();
+    let stderr_bytes = err_opt.unwrap_or_default();
     #[cfg(unix)]
     let exit_code = {
         use std::os::unix::process::ExitStatusExt;
@@ -658,7 +717,7 @@ pub fn check_engine_version_hint(bin: &Path) -> Option<String> {
 }
 
 fn path_platform_tags(clean_name: &str) -> (Option<&'static str>, Option<&'static str>) {
-    let lower = clean_name.to_ascii_lowercase();
+    let lower = clean_name.to_ascii_lowercase().replace("x86-64", "x86_64");
     let tokens: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
@@ -695,7 +754,7 @@ fn norm_os_tag(os: &str) -> &str {
 fn norm_arch_tag(arch: &str) -> &str {
     match arch.to_ascii_lowercase().as_str() {
         "arm64" | "aarch64" => "aarch64",
-        "amd64" | "x86_64" | "x64" => "x86_64",
+        "amd64" | "x86_64" | "x86-64" | "x64" => "x86_64",
         _ => arch,
     }
 }
@@ -729,38 +788,55 @@ pub(crate) fn parse_checksum_entry_for_target(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // GNU `sha256sum` prefixes lines with `\` when the path contained escaped characters.
+        let body = trimmed.strip_prefix('\\').unwrap_or(trimmed);
+        if body.len() < 64 {
             continue;
         }
+        let hash = &body[..64];
+        if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = &body[64..];
         let hash_lc = hash.to_ascii_lowercase();
-        match parts.next() {
-            None if target_names.is_empty() => return Some(hash_lc),
-            None => {}
-            Some(raw_name) => {
-                let clean_name = normalize_checksum_filename(raw_name);
-                let matches_name = target_names.is_empty()
-                    || target_names
-                        .iter()
-                        .any(|t| clean_name == *t || clean_name.ends_with(&format!("/{t}")));
-                if !matches_name {
-                    continue;
-                }
-                let (entry_os, entry_arch) = path_platform_tags(&clean_name);
-                if entry_os.is_some() || entry_arch.is_some() {
-                    saw_platform_qualified = true;
-                    let os_ok = entry_os.is_none_or(|o| o == want_os);
-                    let arch_ok = entry_arch.is_none_or(|a| a == want_arch);
-                    if os_ok && arch_ok {
-                        return Some(hash_lc);
-                    }
-                } else if fallback.is_none() {
-                    fallback = Some(hash_lc);
-                }
+        if rest.is_empty() {
+            if target_names.is_empty() {
+                return Some(hash_lc);
             }
+            continue;
+        }
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let raw_name = rest.trim_start_matches([' ', '\t', '*']).trim_end();
+        if raw_name.is_empty() {
+            continue;
+        }
+        let clean_name = normalize_checksum_filename(raw_name);
+        let matches_name = target_names.is_empty()
+            || target_names.iter().any(|t| {
+                if cfg!(windows) {
+                    clean_name.eq_ignore_ascii_case(t)
+                        || clean_name
+                            .to_ascii_lowercase()
+                            .ends_with(&format!("/{}", t.to_ascii_lowercase()))
+                } else {
+                    clean_name == *t || clean_name.ends_with(&format!("/{t}"))
+                }
+            });
+        if !matches_name {
+            continue;
+        }
+        let (entry_os, entry_arch) = path_platform_tags(&clean_name);
+        if entry_os.is_some() || entry_arch.is_some() {
+            saw_platform_qualified = true;
+            let os_ok = entry_os.is_none_or(|o| o == want_os);
+            let arch_ok = entry_arch.is_none_or(|a| a == want_arch);
+            if os_ok && arch_ok {
+                return Some(hash_lc);
+            }
+        } else if fallback.is_none() {
+            fallback = Some(hash_lc);
         }
     }
     if saw_platform_qualified {
@@ -868,14 +944,18 @@ fn read_regular_checksum_file(path: &Path) -> Result<Option<String>, String> {
         .map_err(|e| format!("Invalid UTF-8 in checksum file `{}`: {e}", path.display()))
 }
 
-fn expected_binary_sha256(candidate: &Path) -> Result<Option<String>, String> {
-    if let Some(spec) = current_release_spec()
-        && let Some(pinned) = spec.bin_sha256
-    {
-        return Ok(Some(pinned.to_ascii_lowercase()));
-    }
+fn expected_sidecar_sha256(candidate: &Path) -> Result<Option<String>, String> {
     let fname = engine_filename();
-    let targets = [fname];
+    let cand_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty());
+    let mut targets: Vec<&str> = vec![fname];
+    if let Some(cn) = cand_name
+        && cn != fname
+    {
+        targets.push(cn);
+    }
     let sidecar = sidecar_sha256_path(candidate);
     if let Some(raw) = read_regular_checksum_file(&sidecar)? {
         if let Some(hash) = parse_checksum_entry(&raw, &targets) {
@@ -889,10 +969,29 @@ fn expected_binary_sha256(candidate: &Path) -> Result<Option<String>, String> {
             sidecar.display()
         ));
     }
+    Ok(None)
+}
+
+fn expected_binary_sha256(candidate: &Path) -> Result<Option<String>, String> {
+    if let Some(spec) = current_release_spec()
+        && let Some(pinned) = spec.bin_sha256
+    {
+        return Ok(Some(pinned.to_ascii_lowercase()));
+    }
+    if let Some(hash) = expected_sidecar_sha256(candidate)? {
+        return Ok(Some(hash));
+    }
+    let fname = engine_filename();
+    let targets = [fname];
     let mut manifest_dirs = Vec::new();
     if let Some(p) = candidate.parent() {
         manifest_dirs.push(p.to_path_buf());
-        if let Some(gp) = p.parent() {
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(gp) = p.parent()
+            && has_appsec_plugin_root_markers(gp)
+        {
             manifest_dirs.push(gp.to_path_buf());
         }
     }
@@ -913,31 +1012,133 @@ fn expected_binary_sha256(candidate: &Path) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-fn manifest_is_appsec_cockpit_root(manifest: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(manifest) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(manifest) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    val.get("name").and_then(serde_json::Value::as_str) == Some("appsec-cockpit")
+fn has_appsec_plugin_root_markers(dir: &Path) -> bool {
+    has_plugin_markers(dir)
 }
 
-fn has_appsec_plugin_root_markers(dir: &Path) -> bool {
-    let launcher = dir.join("scripts/run-appsec-cockpit");
-    let launcher_ok = fs::symlink_metadata(&launcher)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    launcher_ok
-        || manifest_is_appsec_cockpit_root(&dir.join(".claude-plugin/plugin.json"))
-        || manifest_is_appsec_cockpit_root(&dir.join(".codex-plugin/plugin.json"))
-        || manifest_is_appsec_cockpit_root(&dir.join("plugin.json"))
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn is_temp_dir_root(dir: &Path, env: &dyn Env) -> bool {
+    let mut roots = vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("/private/var/tmp"),
+        std::env::temp_dir(),
+        env.temp_dir(),
+    ];
+    for r in roots.drain(..) {
+        if r.as_os_str().is_empty() {
+            continue;
+        }
+        if paths_equal_or_inside(dir, &r) && paths_equal_or_inside(&r, dir) {
+            return true;
+        }
+        if let Ok(rc) = fs::canonicalize(&r)
+            && paths_equal_or_inside(dir, &rc)
+            && paths_equal_or_inside(&rc, dir)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_system_symlink_ancestor(dir: &Path, env: &dyn Env) -> bool {
+    for anc in dir.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        if anc == dir {
+            if fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink()) {
+                return true;
+            }
+            continue;
+        }
+        if fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink())
+            && !is_allowed_system_symlink_prefix_with_env(anc, env)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_sibling_parent_dir(dir: &Path, env: &dyn Env) -> bool {
+    if dir.as_os_str().is_empty()
+        || dir.parent().is_none()
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+        || is_temp_dir_root(dir, env)
+        || has_non_system_symlink_ancestor(dir, env)
+    {
+        return false;
+    }
+    verify_safe_existing_ancestor_dir(dir, "sibling engine directory", false, env).is_ok()
+}
+
+fn verify_cache_dir_hierarchy(
+    bin_dir: &Path,
+    env: &dyn Env,
+    create_missing: bool,
+) -> Result<(), String> {
+    let ver_dir = bin_dir
+        .parent()
+        .ok_or_else(|| "Invalid cache version directory structure.".to_string())?;
+    let app_dir = ver_dir
+        .parent()
+        .ok_or_else(|| "Invalid cache app directory structure.".to_string())?;
+    let base_dir = app_dir
+        .parent()
+        .ok_or_else(|| "Invalid cache base directory structure.".to_string())?;
+
+    for anc in base_dir.ancestors() {
+        if anc.as_os_str().is_empty() || anc == base_dir {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(anc)
+            && meta.file_type().is_symlink()
+            && !is_allowed_system_symlink_prefix_with_env(anc, env)
+        {
+            return Err(format!(
+                "Refusing symlinked cache ancestor directory `{}`.",
+                anc.display()
+            ));
+        }
+    }
+
+    if fs::symlink_metadata(base_dir).is_ok() {
+        verify_safe_existing_ancestor_dir(base_dir, "cache base directory", false, env)?;
+    }
+
+    if create_missing {
+        create_private_state_dir_with_env(bin_dir, "cache bin directory", env)?;
+        verify_safe_existing_ancestor_dir(base_dir, "cache base directory", false, env)?;
+    } else if fs::symlink_metadata(bin_dir).is_err() {
+        return Err(format!(
+            "Cache bin directory `{}` does not exist.",
+            bin_dir.display()
+        ));
+    }
+
+    verify_safe_existing_private_dir(app_dir, "cache app directory", true)?;
+    verify_safe_existing_private_dir(ver_dir, "cache version directory", true)?;
+    verify_safe_existing_private_dir(bin_dir, "cache bin directory", true)?;
+    Ok(())
 }
 
 /// Trusted sibling candidate locations derived strictly from `current_exe` and explicit plugin root env vars.
@@ -945,40 +1146,89 @@ fn has_appsec_plugin_root_markers(dir: &Path) -> bool {
 pub fn sibling_candidates_with_env(env: &dyn Env) -> Vec<PathBuf> {
     let name = engine_filename();
     let mut out = Vec::new();
-    if let Ok(exe) = env.current_exe()
-        && exe.is_absolute()
-        && let Some(exe_dir) = exe.parent()
+    if let Ok(raw_exe) = env.current_exe()
+        && raw_exe.is_absolute()
+        && !raw_exe.as_os_str().as_encoded_bytes().contains(&0)
+        && !raw_exe
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
     {
-        out.push(exe_dir.join(name));
-        out.push(exe_dir.join("bin").join(name));
-        if let Some(parent) = exe_dir.parent() {
-            out.push(parent.join("bin").join(name));
+        let mut exe_paths = Vec::with_capacity(2);
+        if fs::symlink_metadata(&raw_exe).is_ok_and(|m| m.file_type().is_symlink())
+            && let Ok(canon_exe) = fs::canonicalize(&raw_exe)
+        {
+            exe_paths.push(canon_exe);
+        }
+        exe_paths.push(raw_exe);
+        for exe in exe_paths {
+            if let Some(exe_dir) = exe.parent()
+                && !is_temp_dir_root(exe_dir, env)
+                && exe_dir.parent().is_some()
+            {
+                for cand in [exe_dir.join(name), exe_dir.join("bin").join(name)] {
+                    if !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                }
+                if let Some(parent) = exe_dir.parent()
+                    && !is_temp_dir_root(parent, env)
+                    && parent.parent().is_some()
+                {
+                    let cand = parent.join("bin").join(name);
+                    if !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                }
+            }
         }
     }
     for var in [
         "APPSEC_PLUGIN_ROOT",
         "PLUGIN_ROOT",
         "CLAUDE_PLUGIN_ROOT",
+        "CODEX_PLUGIN_ROOT",
         "ANTIGRAVITY_PLUGIN_ROOT",
     ] {
         if let Some(root) = env.non_empty_os(var) {
+            if root.as_encoded_bytes().contains(&0) {
+                continue;
+            }
             let root_path = PathBuf::from(root);
-            if !root_path.is_absolute() {
+            if !root_path.is_absolute()
+                || root_path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                || is_temp_dir_root(&root_path, env)
+                || has_non_system_symlink_ancestor(&root_path, env)
+            {
                 continue;
             }
-            if var == "PLUGIN_ROOT" && !has_appsec_plugin_root_markers(&root_path) {
+            if !has_appsec_plugin_root_markers(&root_path) {
                 continue;
             }
-            out.push(root_path.join("bin").join(name));
-            out.push(root_path.join(name));
+            for cand in [root_path.join("bin").join(name), root_path.join(name)] {
+                if !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
         }
     }
     out
 }
 
 pub fn offline_mode_with_env(env: &dyn Env) -> bool {
-    env.non_empty("APPSEC_OFFLINE")
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    let Some(raw_os) = env.non_empty_os("APPSEC_OFFLINE") else {
+        return false;
+    };
+    let Ok(raw) = raw_os.into_string() else {
+        // Non-UTF-8 non-empty APPSEC_OFFLINE fails closed (offline).
+        return true;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => true,
+    }
 }
 
 pub fn offline_mode() -> bool {
@@ -1000,12 +1250,24 @@ pub fn locate_engine_local_with_env_and_control(
 ) -> Result<Option<ResolvedEngine>, String> {
     check_locator_cancelled(cancelled)?;
     if let Some(raw) = env.non_empty_os("APPSEC_INFRA_ENGINE") {
+        if raw.as_encoded_bytes().contains(&0) {
+            return Err("Invalid NUL byte in APPSEC_INFRA_ENGINE.".to_string());
+        }
         let p = PathBuf::from(&raw);
+        if !p.is_absolute() {
+            return Err(format!(
+                "APPSEC_INFRA_ENGINE `{}` must be an absolute path.",
+                p.display()
+            ));
+        }
         if !is_executable_file(&p) {
             return Err(format!(
                 "APPSEC_INFRA_ENGINE `{}` does not exist or is not executable.",
                 p.display()
             ));
+        }
+        if let Some(expected) = expected_sidecar_sha256(&p)? {
+            verify_file_sha256(&p, &expected)?;
         }
         if !supports_appsec_with_control(&p, cancelled) {
             check_locator_cancelled(cancelled)?;
@@ -1015,13 +1277,19 @@ pub fn locate_engine_local_with_env_and_control(
             ));
         }
         return Ok(Some(ResolvedEngine {
-            path: fs::canonicalize(&p).unwrap_or(p),
+            path: strip_windows_verbatim_prefix(fs::canonicalize(&p).unwrap_or(p)),
             source: EngineSource::EnvOverride,
         }));
     }
 
     for candidate in sibling_candidates_with_env(env) {
         check_locator_cancelled(cancelled)?;
+        let Some(cand_parent) = candidate.parent() else {
+            continue;
+        };
+        if !is_safe_sibling_parent_dir(cand_parent, env) {
+            continue;
+        }
         let not_symlink = fs::symlink_metadata(&candidate)
             .map(|m| m.is_file() && !m.file_type().is_symlink())
             .unwrap_or(false);
@@ -1033,48 +1301,64 @@ pub fn locate_engine_local_with_env_and_control(
         }
         if supports_appsec_with_control(&candidate, cancelled) {
             return Ok(Some(ResolvedEngine {
-                path: fs::canonicalize(&candidate).unwrap_or(candidate),
+                path: strip_windows_verbatim_prefix(
+                    fs::canonicalize(&candidate).unwrap_or(candidate),
+                ),
                 source: EngineSource::BundledSibling,
             }));
         }
         check_locator_cancelled(cancelled)?;
     }
 
-    if let Ok(cached) = cache_engine_path_with_env(env) {
-        check_locator_cancelled(cancelled)?;
-        let not_symlink = fs::symlink_metadata(&cached)
-            .map(|m| m.is_file() && !m.file_type().is_symlink())
-            .unwrap_or(false);
-        let cache_dirs_safe = cached.parent().is_some_and(|bin_dir| {
-            verify_safe_existing_private_dir(bin_dir, "cache bin directory", false).is_ok()
-                && bin_dir.parent().is_none_or(|ver_dir| {
-                    verify_safe_existing_private_dir(ver_dir, "cache version directory", false)
-                        .is_ok()
-                })
-        });
-        if not_symlink
-            && cache_dirs_safe
-            && is_executable_file(&cached)
-            && let Some(expected) = expected_binary_sha256(&cached)?
-        {
-            verify_file_sha256(&cached, &expected)?;
-            if supports_appsec_with_control(&cached, cancelled) {
-                return Ok(Some(ResolvedEngine {
-                    path: fs::canonicalize(&cached).unwrap_or(cached),
-                    source: EngineSource::CachedRelease,
-                }));
-            }
+    let xdg_data_explicit = env.non_empty_os("XDG_DATA_HOME").is_some();
+    match cache_engine_path_with_env(env) {
+        Ok(cached) => {
             check_locator_cancelled(cancelled)?;
+            if fs::symlink_metadata(&cached).is_ok() {
+                let not_symlink = fs::symlink_metadata(&cached)
+                    .map(|m| m.is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let cache_dirs_safe = cached
+                    .parent()
+                    .is_some_and(|bin_dir| verify_cache_dir_hierarchy(bin_dir, env, false).is_ok());
+                if not_symlink
+                    && cache_dirs_safe
+                    && is_executable_file(&cached)
+                    && let Some(expected) = expected_binary_sha256(&cached)?
+                {
+                    verify_file_sha256(&cached, &expected)?;
+                    if supports_appsec_with_control(&cached, cancelled) {
+                        return Ok(Some(ResolvedEngine {
+                            path: strip_windows_verbatim_prefix(
+                                fs::canonicalize(&cached).unwrap_or(cached),
+                            ),
+                            source: EngineSource::CachedRelease,
+                        }));
+                    }
+                    check_locator_cancelled(cancelled)?;
+                }
+            }
         }
+        Err(err) if xdg_data_explicit => return Err(err),
+        Err(_) => {}
     }
 
     if let Some(path_var) = env.var_os("PATH") {
         #[cfg(windows)]
-        let names = ["infra-engine.exe", "infra-engine.cmd", "infra-engine.bat"];
+        let names = [
+            "infra-engine.exe",
+            "infra-engine.com",
+            "infra-engine.cmd",
+            "infra-engine.bat",
+        ];
         #[cfg(not(windows))]
         let names = [engine_filename()];
         for dir in env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            if dir.as_os_str().is_empty()
+                || !dir.is_absolute()
+                || dir.as_os_str().as_encoded_bytes().contains(&0)
+                || dir.components().any(|c| matches!(c, Component::ParentDir))
+            {
                 continue;
             }
             for name in names {
@@ -1084,7 +1368,9 @@ pub fn locate_engine_local_with_env_and_control(
                     && supports_appsec_with_control(&candidate, cancelled)
                 {
                     return Ok(Some(ResolvedEngine {
-                        path: fs::canonicalize(&candidate).unwrap_or(candidate),
+                        path: strip_windows_verbatim_prefix(
+                            fs::canonicalize(&candidate).unwrap_or(candidate),
+                        ),
                         source: EngineSource::PathEnv,
                     }));
                 }
@@ -1114,7 +1400,8 @@ const CURL_MAX_TIME_SECS: u64 = 180;
 const DOWNLOAD_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(240);
 const LIVE_LOCK_STALE_TIMEOUT: Duration = Duration::from_secs(600);
 const ORPHAN_LOCK_STALE_TIMEOUT: Duration = Duration::from_secs(10);
-const EVICT_LOCK_STALE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ENGINE_PIPE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TAR_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1176,8 +1463,10 @@ fn is_identity_stale(id: &LockIdentity, live_timeout: Duration, orphan_timeout: 
         .and_then(|m| m.elapsed().ok())
         .unwrap_or_default();
     match id.pid {
-        Some(pid) if !is_pid_alive(pid) => true,
-        Some(_) => elapsed > live_timeout,
+        Some(pid) => match probe_pid_alive(pid) {
+            Some(false) => true,
+            Some(true) | None => elapsed > live_timeout,
+        },
         None => elapsed > orphan_timeout,
     }
 }
@@ -1190,87 +1479,11 @@ fn write_lock_metadata(dir: &Path, owner_token: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct EvictLockGuard {
-    evict_lock: PathBuf,
-    owner_token: String,
-}
-
-impl EvictLockGuard {
-    fn try_acquire(evict_lock: &Path) -> Result<Option<Self>, String> {
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(evict_lock) {
-            Ok(()) => {
-                let owner_token = next_lock_owner_token();
-                if let Err(err) = write_lock_metadata(evict_lock, &owner_token) {
-                    let _ = fs::remove_dir_all(evict_lock);
-                    return Err(err);
-                }
-                Ok(Some(Self {
-                    evict_lock: evict_lock.to_path_buf(),
-                    owner_token,
-                }))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let Some(stale_snap) = read_lock_identity(evict_lock)? else {
-                    return Ok(None);
-                };
-                if is_identity_stale(
-                    &stale_snap,
-                    EVICT_LOCK_STALE_TIMEOUT,
-                    Duration::from_secs(5),
-                ) {
-                    let Some(parent) = evict_lock.parent() else {
-                        return Ok(None);
-                    };
-                    let trash = parent.join(format!(
-                        ".infra-engine.lock.evict.stale.{}",
-                        next_lock_owner_token().replace(':', "-")
-                    ));
-                    if fs::rename(evict_lock, &trash).is_ok() {
-                        let moved_snap = read_lock_identity(&trash).ok().flatten();
-                        let same_identity = moved_snap.as_ref().is_some_and(|m| {
-                            m.owner == stale_snap.owner && m.pid == stale_snap.pid
-                        });
-                        if same_identity {
-                            let _ = fs::remove_dir_all(&trash);
-                        } else {
-                            let _ = fs::rename(&trash, evict_lock);
-                        }
-                    }
-                }
-                Ok(None)
-            }
-            Err(e) => Err(format!(
-                "Failed acquiring eviction lock `{}`: {e}",
-                evict_lock.display()
-            )),
-        }
-    }
-
-    fn still_owns(&self) -> bool {
-        read_regular_lock_text(&self.evict_lock.join("owner"))
-            .is_some_and(|raw| raw.trim() == self.owner_token)
-    }
-}
-
-impl Drop for EvictLockGuard {
-    fn drop(&mut self) {
-        if self.still_owns() {
-            let _ = fs::remove_dir_all(&self.evict_lock);
-        }
-    }
-}
-
 #[derive(Debug)]
 struct DownloadLock {
     lock_dir: PathBuf,
     owner_token: String,
+    _flock: fs::File,
 }
 
 impl DownloadLock {
@@ -1290,9 +1503,10 @@ impl DownloadLock {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Self, String> {
         verify_safe_existing_private_dir(parent_dir, "download lock parent directory", false)?;
+        let flock_path = parent_dir.join(".infra-engine.dl.lock");
         let lock_dir = parent_dir.join(".infra-engine.lock");
-        let evict_lock = parent_dir.join(".infra-engine.lock.evict");
         let deadline = Instant::now().checked_add(timeout);
+
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Err(format!(
@@ -1300,15 +1514,42 @@ impl DownloadLock {
                     lock_dir.display()
                 ));
             }
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&lock_dir) {
+            let lock_file = open_private_file_rw_nofollow(&flock_path, "download advisory lock")?;
+            match lock_file.try_lock() {
                 Ok(()) => {
+                    if let Some(snap) = read_lock_identity(&lock_dir)? {
+                        if is_identity_stale(
+                            &snap,
+                            LIVE_LOCK_STALE_TIMEOUT,
+                            ORPHAN_LOCK_STALE_TIMEOUT,
+                        ) {
+                            let _ = fs::remove_dir_all(&lock_dir);
+                        } else {
+                            drop(lock_file);
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                return Err(format!(
+                                    "Timed out waiting for download lock `{}`.",
+                                    lock_dir.display()
+                                ));
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                    }
+
+                    #[cfg_attr(not(unix), allow(unused_mut))]
+                    let mut builder = fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    builder.create(&lock_dir).map_err(|e| {
+                        format!(
+                            "Failed creating download lock `{}`: {e}",
+                            lock_dir.display()
+                        )
+                    })?;
                     let owner_token = next_lock_owner_token();
                     if let Err(err) = write_lock_metadata(&lock_dir, &owner_token) {
                         let _ = fs::remove_dir_all(&lock_dir);
@@ -1320,48 +1561,11 @@ impl DownloadLock {
                     return Ok(Self {
                         lock_dir,
                         owner_token,
+                        _flock: lock_file,
                     });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Some(before_snap) = read_lock_identity(&lock_dir)?
-                        && is_identity_stale(
-                            &before_snap,
-                            LIVE_LOCK_STALE_TIMEOUT,
-                            ORPHAN_LOCK_STALE_TIMEOUT,
-                        )
-                        && let Some(evict_guard) = EvictLockGuard::try_acquire(&evict_lock)?
-                    {
-                        let inside_snap = read_lock_identity(&lock_dir)?;
-                        let same_lock = inside_snap.as_ref().is_some_and(|cur| {
-                            cur.owner == before_snap.owner
-                                && cur.pid == before_snap.pid
-                                && cur.modified == before_snap.modified
-                                && is_identity_stale(
-                                    cur,
-                                    LIVE_LOCK_STALE_TIMEOUT,
-                                    ORPHAN_LOCK_STALE_TIMEOUT,
-                                )
-                        });
-                        if same_lock && evict_guard.still_owns() {
-                            let stale_trash = parent_dir.join(format!(
-                                ".infra-engine.lock.stale.{}",
-                                next_lock_owner_token().replace(':', "-")
-                            ));
-                            if fs::rename(&lock_dir, &stale_trash).is_ok() {
-                                let moved_snap = read_lock_identity(&stale_trash).ok().flatten();
-                                let moved_same = moved_snap.as_ref().is_some_and(|m| {
-                                    m.owner == before_snap.owner && m.pid == before_snap.pid
-                                });
-                                if moved_same {
-                                    let _ = fs::remove_dir_all(&stale_trash);
-                                } else {
-                                    let _ = fs::rename(&stale_trash, &lock_dir);
-                                }
-                            }
-                        }
-                        drop(evict_guard);
-                        continue;
-                    }
+                Err(fs::TryLockError::WouldBlock) => {
+                    drop(lock_file);
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Err(format!(
                             "Timed out waiting for download lock `{}`.",
@@ -1370,10 +1574,10 @@ impl DownloadLock {
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => {
+                Err(fs::TryLockError::Error(e)) => {
                     return Err(format!(
-                        "Failed acquiring download lock `{}`: {e}",
-                        lock_dir.display()
+                        "Failed acquiring download advisory lock `{}`: {e}",
+                        flock_path.display()
                     ));
                 }
             }
@@ -1404,6 +1608,9 @@ fn validate_release_download_url(env: &dyn Env) -> Result<Option<String>, String
     let Some(raw_os) = env.non_empty_os("APPSEC_INFRA_ENGINE_URL") else {
         return Ok(None);
     };
+    if raw_os.as_encoded_bytes().contains(&0) {
+        return Err("Invalid NUL byte in APPSEC_INFRA_ENGINE_URL.".to_string());
+    }
     let raw = raw_os
         .into_string()
         .map_err(|_| "APPSEC_INFRA_ENGINE_URL must be valid UTF-8.".to_string())?;
@@ -1429,31 +1636,52 @@ fn validate_release_download_url(env: &dyn Env) -> Result<Option<String>, String
     Ok(Some(trimmed.to_string()))
 }
 
-fn validate_tar_archive_entries(
-    tmp_tar: &Path,
-    cancelled: Option<&AtomicBool>,
-) -> Result<(), String> {
-    let mut list_cmd = Command::new("tar");
-    list_cmd.arg("-tzf").arg(tmp_tar);
-    let out = run_command_with_control(
-        &mut list_cmd,
-        Duration::from_secs(30),
-        cancelled,
-        Some(512 * 1024),
-        "tar -tzf",
-    )?;
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Failed listing infra-engine archive: {}",
-            out.stderr.trim()
-        ));
+fn redact_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(auth_end);
+    if let Some((_, host_part)) = authority.rsplit_once('@') {
+        format!("{scheme}://<redacted>@{host_part}{suffix}")
+    } else {
+        url.to_string()
     }
-    for entry in out.stdout.lines() {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
+}
+
+fn validate_tar_listing_outputs(tvzf_stdout: &str, tzf_stdout: &str) -> Result<(), String> {
+    let tv_lines: Vec<&str> = tvzf_stdout
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let tz_lines: Vec<&str> = tzf_stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if tv_lines.len() != tz_lines.len() {
+        return Err(
+            "Refusing infra-engine tarball with mismatched archive listing lines.".to_string(),
+        );
+    }
+    for line in &tv_lines {
+        let Some(entry_type) = line.chars().next() else {
             continue;
+        };
+        if !matches!(entry_type, '-' | 'd') {
+            return Err(format!(
+                "Refusing non-regular/symlink archive entry `{line}` in infra-engine tarball."
+            ));
         }
-        if trimmed.starts_with('-') || trimmed.starts_with('/') || trimmed.contains('\0') {
+    }
+    for entry in &tz_lines {
+        let trimmed = entry.trim();
+        if trimmed.starts_with('-')
+            || trimmed.starts_with('/')
+            || trimmed.contains('\0')
+            || trimmed.contains('\\')
+        {
             return Err(format!(
                 "Refusing unsafe archive entry `{trimmed}` in infra-engine tarball."
             ));
@@ -1470,6 +1698,83 @@ fn validate_tar_archive_entries(
         }
     }
     Ok(())
+}
+
+fn validate_tar_archive_entries(
+    tmp_tar: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let tar_parent = tmp_tar
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tar_name = tmp_tar
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Invalid archive filename `{}`.", tmp_tar.display()))?;
+    if tar_name.contains(':') || tar_name.starts_with('-') {
+        return Err(format!("Unsafe temporary archive filename `{tar_name}`."));
+    }
+    let rel_tar = format!("./{tar_name}");
+
+    let mut verbose_cmd = Command::new("tar");
+    verbose_cmd
+        .current_dir(tar_parent)
+        .arg("-tvzf")
+        .arg(&rel_tar);
+    let tv_out = run_command_with_control(
+        &mut verbose_cmd,
+        Duration::from_secs(30),
+        cancelled,
+        Some(MAX_TAR_LIST_BYTES),
+        "tar -tvzf",
+    )?;
+    if tv_out.exit_code != 0 {
+        return Err(format!(
+            "Failed listing infra-engine archive: {}",
+            tv_out.stderr.trim()
+        ));
+    }
+    if tv_out.stdout.len() >= MAX_TAR_LIST_BYTES {
+        return Err("Refusing infra-engine archive with oversized entry listing.".to_string());
+    }
+
+    let mut list_cmd = Command::new("tar");
+    list_cmd.current_dir(tar_parent).arg("-tzf").arg(&rel_tar);
+    let tz_out = run_command_with_control(
+        &mut list_cmd,
+        Duration::from_secs(30),
+        cancelled,
+        Some(MAX_TAR_LIST_BYTES),
+        "tar -tzf",
+    )?;
+    if tz_out.exit_code != 0 {
+        return Err(format!(
+            "Failed listing infra-engine archive: {}",
+            tz_out.stderr.trim()
+        ));
+    }
+    if tz_out.stdout.len() >= MAX_TAR_LIST_BYTES {
+        return Err("Refusing infra-engine archive with oversized entry listing.".to_string());
+    }
+
+    validate_tar_listing_outputs(&tv_out.stdout, &tz_out.stdout)
+}
+
+struct DownloadCleanupGuard {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Drop for DownloadCleanupGuard {
+    fn drop(&mut self) {
+        for f in &self.files {
+            let _ = fs::remove_file(f);
+        }
+        for d in &self.dirs {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
 }
 
 fn download_and_verify_release_with_env_and_control(
@@ -1517,11 +1822,10 @@ fn download_and_verify_release_with_env_and_control(
     };
 
     let bin_dir = cache_bin_dir_with_env(env)?;
-    create_private_state_dir(&bin_dir, "cache bin directory")?;
+    verify_cache_dir_hierarchy(&bin_dir, env, true)?;
     let parent_dir = bin_dir
         .parent()
         .ok_or_else(|| "Invalid cache directory structure.".to_string())?;
-    verify_safe_existing_private_dir(parent_dir, "cache version directory", false)?;
 
     let _lock = DownloadLock::acquire(parent_dir, cancelled)?;
     if let Some(found) = locate_engine_local_with_env_and_control(env, cancelled)? {
@@ -1529,18 +1833,21 @@ fn download_and_verify_release_with_env_and_control(
     }
 
     let nonce = next_lock_owner_token().replace(':', "-");
-    let tmp_tar = parent_dir.join(format!(".infra-engine.{nonce}.tar.gz"));
+    let tar_filename = format!(".infra-engine.{nonce}.tar.gz");
+    let tmp_tar = parent_dir.join(&tar_filename);
     let tmp_extract = parent_dir.join(format!(".infra-engine-extract.{nonce}"));
+    let staged_target = bin_dir.join(format!(".infra-engine.tmp.{nonce}"));
     let dest = bin_dir.join(engine_filename());
 
-    let cleanup = || {
-        let _ = fs::remove_file(&tmp_tar);
-        let _ = fs::remove_dir_all(&tmp_extract);
+    let _cleanup_guard = DownloadCleanupGuard {
+        files: vec![tmp_tar.clone(), staged_target.clone()],
+        dirs: vec![tmp_extract.clone()],
     };
 
     let max_time_str = CURL_MAX_TIME_SECS.to_string();
     let mut curl = Command::new("curl");
     curl.args([
+        "-q",
         "-fsSL",
         "--proto",
         proto_arg,
@@ -1562,135 +1869,105 @@ fn download_and_verify_release_with_env_and_control(
         cancelled,
         Some(64 * 1024),
         "curl",
-    )
-    .inspect_err(|_| cleanup())?;
+    )?;
     if curl_out.exit_code != 0 {
-        cleanup();
+        let safe_url = redact_url_userinfo(&url);
         return Err(format!(
-            "Failed downloading infra-engine from `{url}`: {}",
+            "Failed downloading infra-engine from `{safe_url}`: {}",
             curl_out.stderr.trim()
         ));
     }
 
-    if let Err(err) = verify_file_sha256(&tmp_tar, archive_sha256) {
-        cleanup();
-        return Err(err);
-    }
+    verify_file_sha256(&tmp_tar, archive_sha256)?;
+    validate_tar_archive_entries(&tmp_tar, cancelled)?;
+    create_private_single_dir(&tmp_extract, "extract staging dir")?;
 
-    if let Err(err) = validate_tar_archive_entries(&tmp_tar, cancelled) {
-        cleanup();
-        return Err(err);
-    }
-
-    if let Err(e) = create_private_single_dir(&tmp_extract, "extract staging dir") {
-        cleanup();
-        return Err(e);
-    }
-
+    let rel_tar_from_extract = format!("../{tar_filename}");
     let mut tar_cmd = Command::new("tar");
     tar_cmd
+        .current_dir(&tmp_extract)
         .arg("-xzf")
-        .arg(&tmp_tar)
-        .arg("-C")
-        .arg(&tmp_extract);
+        .arg(&rel_tar_from_extract);
     let tar_out = run_command_with_control(
         &mut tar_cmd,
         Duration::from_secs(60),
         cancelled,
         Some(64 * 1024),
         "tar",
-    )
-    .inspect_err(|_| cleanup())?;
+    )?;
     if tar_out.exit_code != 0 {
-        cleanup();
         return Err(format!(
             "Failed extracting infra-engine archive: {}",
             tar_out.stderr.trim()
         ));
     }
 
-    let extracted = [
-        tmp_extract.join(engine_filename()),
-        tmp_extract.join("bin").join(engine_filename()),
-    ]
-    .into_iter()
-    .find(|p| {
+    let extract_bin_dir = tmp_extract.join("bin");
+    let extract_bin_dir_safe = fs::symlink_metadata(&extract_bin_dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    let mut extracted_candidates = vec![tmp_extract.join(engine_filename())];
+    if extract_bin_dir_safe {
+        extracted_candidates.push(extract_bin_dir.join(engine_filename()));
+    }
+    let extracted = extracted_candidates.into_iter().find(|p| {
         fs::symlink_metadata(p)
             .map(|m| m.is_file() && !m.file_type().is_symlink())
             .unwrap_or(false)
     });
 
     let Some(extracted_bin) = extracted else {
-        cleanup();
         return Err(
             "Downloaded archive did not contain regular `infra-engine` binary.".to_string(),
         );
     };
 
-    if let Some(expected_bin_sha) = spec.bin_sha256
-        && let Err(err) = verify_file_sha256(&extracted_bin, expected_bin_sha)
-    {
-        cleanup();
-        return Err(err);
+    if let Some(expected_bin_sha) = spec.bin_sha256 {
+        verify_file_sha256(&extracted_bin, expected_bin_sha)?;
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(&extracted_bin, fs::Permissions::from_mode(0o755)) {
-            cleanup();
-            return Err(format!("Failed setting executable permissions: {e}"));
-        }
+        fs::set_permissions(&extracted_bin, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Failed setting executable permissions: {e}"))?;
     }
 
     if !supports_appsec_with_control(&extracted_bin, cancelled) {
-        cleanup();
         check_locator_cancelled(cancelled)?;
         return Err(
             "Downloaded `infra-engine` binary failed `--help` `appsec` verification.".to_string(),
         );
     }
 
-    let bin_sha = match sha256_file_hex(&extracted_bin) {
-        Ok(h) => h,
-        Err(e) => {
-            cleanup();
-            return Err(e);
-        }
-    };
+    let bin_sha = sha256_file_hex(&extracted_bin)?;
 
-    let staged_target = bin_dir.join(format!(".infra-engine.tmp.{nonce}"));
     if let Err(e) = fs::rename(&extracted_bin, &staged_target) {
-        if let Err(copy_err) = fs::copy(&extracted_bin, &staged_target) {
-            cleanup();
-            return Err(format!(
-                "Failed staging infra-engine ({e}; copy failed: {copy_err})"
-            ));
-        }
+        fs::copy(&extracted_bin, &staged_target).map_err(|copy_err| {
+            format!("Failed staging infra-engine ({e}; copy failed: {copy_err})")
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&staged_target, fs::Permissions::from_mode(0o755));
+            fs::set_permissions(&staged_target, fs::Permissions::from_mode(0o755)).map_err(
+                |pe| format!("Failed setting executable permissions on staged binary: {pe}"),
+            )?;
         }
     }
-    if let Err(e) = fs::rename(&staged_target, &dest) {
-        let _ = fs::remove_file(&staged_target);
-        cleanup();
-        return Err(format!(
+    fs::rename(&staged_target, &dest).map_err(|e| {
+        format!(
             "Failed installing infra-engine into `{}`: {e}",
             dest.display()
-        ));
-    }
+        )
+    })?;
     let sidecar = sidecar_sha256_path(&dest);
     if let Err(e) = write_private_file(&sidecar, &format!("{bin_sha}  {}\n", engine_filename())) {
         let _ = fs::remove_file(&dest);
-        cleanup();
         return Err(e);
     }
-    cleanup();
 
     Ok(ResolvedEngine {
-        path: fs::canonicalize(&dest).unwrap_or(dest),
+        path: strip_windows_verbatim_prefix(fs::canonicalize(&dest).unwrap_or(dest)),
         source: EngineSource::DownloadedRelease,
     })
 }
@@ -1722,13 +1999,23 @@ pub fn ensure_engine(allow_download: bool) -> Result<ResolvedEngine, String> {
     ensure_engine_with_env(allow_download, &SystemEnv)
 }
 
-pub fn default_tool_timeout() -> Duration {
-    let secs = SystemEnv
-        .non_empty("APPSEC_TOOL_TIMEOUT_SECS")
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map(|s| s.clamp(1, 3600))
-        .unwrap_or(300);
+pub fn default_tool_timeout_with_env(env: &dyn Env) -> Duration {
+    let secs = match env.non_empty_os("APPSEC_TOOL_TIMEOUT_SECS") {
+        None => 300,
+        Some(raw_os) => match raw_os.into_string() {
+            Ok(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map(|s| s.clamp(1, 3600))
+                .unwrap_or(300),
+            Err(_) => 300,
+        },
+    };
     Duration::from_secs(secs)
+}
+
+pub fn default_tool_timeout() -> Duration {
+    default_tool_timeout_with_env(&SystemEnv)
 }
 
 /// Execute `infra-engine appsec <args...>` cleanly without shell expansion, honoring timeout,
@@ -1746,7 +2033,7 @@ pub fn run_infra_appsec_with_progress(
         &mut cmd,
         timeout,
         cancelled,
-        None,
+        Some(MAX_ENGINE_PIPE_BYTES),
         &format!("`{}`", engine.path.display()),
         on_progress,
     )?;
@@ -1771,7 +2058,7 @@ pub fn run_infra_appsec(engine_path: &Path, args: &[String]) -> Result<CommandOu
         &mut cmd,
         default_tool_timeout(),
         None,
-        None,
+        Some(MAX_ENGINE_PIPE_BYTES),
         &format!("`{}`", engine_path.display()),
     )
 }
@@ -1827,6 +2114,8 @@ mod tests {
         env.set("XDG_DATA_HOME", &data_dir);
 
         let cached = cache_engine_path_with_env(&env).unwrap();
+        create_private_state_dir_with_env(cached.parent().unwrap(), "cache bin directory", &env)
+            .unwrap();
         write_exec(&cached, "#!/bin/sh\necho 'Commands: appsec, serve'\n");
 
         // Missing sidecar -> ignored (never executed unverified).
@@ -1850,6 +2139,18 @@ mod tests {
         write_private_file(&sidecar, &format!("{digest}  infra-engine\n")).unwrap();
         let resolved = locate_engine_local_with_env(&env).unwrap().unwrap();
         assert_eq!(resolved.source, EngineSource::CachedRelease);
+
+        // Group/world-writable cache bin directory (0o775 / 0o777) must NOT be trusted.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = cached.parent().unwrap();
+            fs::set_permissions(bin_dir, fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(locate_engine_local_with_env(&env).unwrap().is_none());
+            fs::set_permissions(bin_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(locate_engine_local_with_env(&env).unwrap().is_none());
+            fs::set_permissions(bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -2038,10 +2339,9 @@ mod tests {
     }
 
     #[test]
-    fn download_lock_live_pid_not_stale_at_301s_and_dead_pid_evicted_with_evict_guard() {
+    fn download_lock_live_pid_not_stale_at_301s_and_dead_pid_evicted_with_advisory_lock() {
         let tmp = TempDir::new().unwrap();
         let lock_dir = tmp.path().join(".infra-engine.lock");
-        let evict_lock = tmp.path().join(".infra-engine.lock.evict");
 
         let live_id = LockIdentity {
             owner: Some("123:1:1".to_string()),
@@ -2064,28 +2364,27 @@ mod tests {
             ORPHAN_LOCK_STALE_TIMEOUT
         ));
 
-        // Dead PID lock is evicted cleanly and evict_lock guard cleans up after itself.
+        // Dead PID lock is evicted cleanly under the advisory lock.
         fs::create_dir_all(&lock_dir).unwrap();
         fs::write(lock_dir.join("pid"), "999999\n").unwrap();
         fs::write(lock_dir.join("owner"), "999999:1:1\n").unwrap();
         assert!(DownloadLock::is_lock_stale(&lock_dir));
 
         let lock = DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_secs(2)).unwrap();
-        assert!(
-            !evict_lock.exists(),
-            "evict_lock must be released after eviction"
-        );
         drop(lock);
         assert!(!lock_dir.exists());
 
-        // EvictLockGuard Drop removes evict_lock even on panic when still owner.
+        // Panicking while holding DownloadLock releases both `.infra-engine.lock` and OS advisory lock.
         let res = std::panic::catch_unwind(|| {
-            let guard = EvictLockGuard::try_acquire(&evict_lock).unwrap().unwrap();
-            assert!(guard.still_owns());
-            panic!("simulated panic during eviction");
+            let _guard =
+                DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_secs(1)).unwrap();
+            panic!("simulated panic holding download lock");
         });
         assert!(res.is_err());
-        assert!(!evict_lock.exists());
+        assert!(!lock_dir.exists());
+        let reacquired =
+            DownloadLock::acquire_with_timeout(tmp.path(), Duration::from_secs(1)).unwrap();
+        drop(reacquired);
     }
 
     #[cfg(unix)]
@@ -2227,5 +2526,242 @@ mod tests {
             assert!(!supports_appsec_with_control(&slow_probe, Some(&cancel)));
         });
         assert!(started_probe.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn cache_dir_rejects_traversal_and_invalid_xdg_propagates() {
+        let tmp = TempDir::new().unwrap();
+        let mut env = MockEnv::new(tmp.path(), &tmp.path().join("plugin/bin/appsec-cockpit"));
+        env.set("XDG_DATA_HOME", "/tmp/a/../b");
+        assert!(cache_bin_dir_with_env(&env).is_err());
+        assert!(locate_engine_local_with_env(&env).is_err());
+
+        env.set("XDG_DATA_HOME", "relative/data");
+        assert!(cache_bin_dir_with_env(&env).is_err());
+        assert!(locate_engine_local_with_env(&env).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_temp_root_marker_and_appsec_infra_engine_override_hardening() {
+        let tmp = TempDir::new().unwrap();
+        // Executable staged directly in `/tmp` must NEVER probe `/tmp/infra-engine` or `/tmp/bin/infra-engine`,
+        // and executable staged under `/tmp/agy-build/appsec-cockpit` must NEVER probe `/tmp/bin/infra-engine`.
+        let root_env = MockEnv::new(tmp.path(), Path::new("/tmp/appsec-cockpit"));
+        let root_cands = sibling_candidates_with_env(&root_env);
+        assert!(!root_cands.contains(&PathBuf::from("/tmp/infra-engine")));
+        assert!(!root_cands.contains(&PathBuf::from("/tmp/bin/infra-engine")));
+
+        let mut env = MockEnv::new(tmp.path(), Path::new("/tmp/agy-build/appsec-cockpit"));
+        let cands = sibling_candidates_with_env(&env);
+        assert!(!cands.contains(&PathBuf::from("/tmp/bin/infra-engine")));
+
+        // `CODEX_PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` require appsec-cockpit markers and reject symlinked `bin/`.
+        let unmarked = tmp.path().join("unmarked-codex");
+        write_exec(
+            &unmarked.join("bin/infra-engine"),
+            "#!/bin/sh\necho appsec\n",
+        );
+        env.set("CODEX_PLUGIN_ROOT", &unmarked);
+        assert!(!sibling_candidates_with_env(&env).contains(&unmarked.join("bin/infra-engine")));
+
+        let marked = tmp.path().join("marked-codex");
+        fs::create_dir_all(marked.join(".codex-plugin")).unwrap();
+        fs::write(
+            marked.join(".codex-plugin/plugin.json"),
+            r#"{"name":"appsec-cockpit"}"#,
+        )
+        .unwrap();
+        let real_bin = tmp.path().join("real-bin");
+        write_exec(&real_bin.join("infra-engine"), "#!/bin/sh\necho appsec\n");
+        std::os::unix::fs::symlink(&real_bin, marked.join("bin")).unwrap();
+        env.set("CODEX_PLUGIN_ROOT", &marked);
+        // Candidate path exists in list, but symlinked `bin` dir must never be executed by locator.
+        assert!(locate_engine_local_with_env(&env).unwrap().is_none());
+
+        // `APPSEC_INFRA_ENGINE` rejects relative paths and validates sidecar `.sha256` when present.
+        env.vars.remove("CODEX_PLUGIN_ROOT");
+        env.set("APPSEC_INFRA_ENGINE", "relative/infra-engine");
+        assert!(locate_engine_local_with_env(&env).is_err());
+
+        let ov = tmp.path().join("override-engine");
+        write_exec(&ov, "#!/bin/sh\necho 'Commands: appsec'\n");
+        let ov_sha = sidecar_sha256_path(&ov);
+        write_private_file(&ov_sha, &format!("{}\n", "0".repeat(64))).unwrap();
+        env.set("APPSEC_INFRA_ENGINE", &ov);
+        assert!(
+            locate_engine_local_with_env(&env)
+                .unwrap_err()
+                .contains("SHA-256 verification failed")
+        );
+        let good_digest = sha256_file_hex(&ov).unwrap();
+        write_private_file(&ov_sha, &format!("{good_digest}  override-engine\n")).unwrap();
+        let resolved = locate_engine_local_with_env(&env).unwrap().unwrap();
+        assert_eq!(resolved.source, EngineSource::EnvOverride);
+    }
+
+    #[test]
+    fn checksum_handles_x86_64_spaces_backslash_and_ignores_unrelated_grandparent() {
+        let d1 = "1".repeat(64);
+        let d2 = "2".repeat(64);
+        let d3 = "3".repeat(64);
+        let sums = format!(
+            "{d1}  dist/linux-x86-64/infra-engine\n\
+             \\{d2}  dist/My App/linux-aarch64/infra-engine\n\
+             {d3}  dist/windows-amd64/My Engine/infra-engine.exe\n"
+        );
+        // `x86-64` must NOT match `linux/aarch64`, and must match `linux/x86_64`.
+        assert_eq!(
+            parse_checksum_entry_for_target(&sums, &["infra-engine"], "linux", "x86_64"),
+            Some(d1)
+        );
+        assert_eq!(
+            parse_checksum_entry_for_target(&sums, &["infra-engine"], "linux", "aarch64"),
+            Some(d2)
+        );
+        assert_eq!(
+            parse_checksum_entry_for_target(&sums, &["infra-engine.exe"], "windows", "x86_64"),
+            Some(d3)
+        );
+
+        // Unrelated `SHA256SUMS.txt` in non-plugin grandparent dir must not abort discovery.
+        let tmp = TempDir::new().unwrap();
+        let prefix_dir = tmp.path().join("usr-local");
+        let bin_dir = prefix_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let cand = bin_dir.join(engine_filename());
+        fs::write(&cand, b"binary").unwrap();
+        fs::write(prefix_dir.join("SHA256SUMS.txt"), "malformed-unrelated\n").unwrap();
+        assert_eq!(expected_binary_sha256(&cand).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_tar_archive_entries_rejects_traversal_symlinks_and_handles_colons() {
+        // Test listing validator across traversal, leading `-`, leading `/`, backslash, symlink, hardlink.
+        assert!(
+            validate_tar_listing_outputs(
+                "-rwxr-xr-x 0/0 10 2026-01-01 00:00 bin/infra-engine\n",
+                "bin/infra-engine\n"
+            )
+            .is_ok()
+        );
+        for (tv, tz) in [
+            (
+                "lrwxrwxrwx 0/0 0 2026-01-01 00:00 bin/infra-engine -> /etc/passwd\n",
+                "bin/infra-engine\n",
+            ),
+            (
+                "hrwxr-xr-x 0/0 0 2026-01-01 00:00 bin/infra-engine link to /etc/passwd\n",
+                "bin/infra-engine\n",
+            ),
+            ("-rw-r--r-- 0/0 0 2026-01-01 00:00 ../evil\n", "../evil\n"),
+            (
+                "-rw-r--r-- 0/0 0 2026-01-01 00:00 /etc/passwd\n",
+                "/etc/passwd\n",
+            ),
+            (
+                "-rw-r--r-- 0/0 0 2026-01-01 00:00 -checkpoint=1\n",
+                "-checkpoint=1\n",
+            ),
+            ("-rw-r--r-- 0/0 0 2026-01-01 00:00 a\\b\n", "a\\b\n"),
+        ] {
+            assert!(
+                validate_tar_listing_outputs(tv, tz).is_err(),
+                "must reject unsafe tar entry `{tz}`"
+            );
+        }
+
+        // End-to-end real `tar` check inside a directory containing `:` (colon in path!).
+        let tmp = TempDir::new().unwrap();
+        let colon_dir = tmp.path().join("dir:with:colon");
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&colon_dir).unwrap();
+        fs::create_dir_all(src_dir.join("bin")).unwrap();
+        fs::write(src_dir.join("bin/infra-engine"), b"ok").unwrap();
+
+        let good_tar = colon_dir.join("good.tar.gz");
+        let status = Command::new("tar")
+            .current_dir(&src_dir)
+            .arg("-czf")
+            .arg(&good_tar)
+            .arg("bin/infra-engine")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(validate_tar_archive_entries(&good_tar, None).is_ok());
+
+        // Real symlink inside tar archive must be rejected by `-tvzf`.
+        std::os::unix::fs::symlink("/etc/passwd", src_dir.join("bin/link")).unwrap();
+        let sym_tar = colon_dir.join("sym.tar.gz");
+        let sym_status = Command::new("tar")
+            .current_dir(&src_dir)
+            .arg("-czf")
+            .arg(&sym_tar)
+            .arg("bin/link")
+            .status()
+            .unwrap();
+        assert!(sym_status.success());
+        assert!(validate_tar_archive_entries(&sym_tar, None).is_err());
+
+        // Raw USTAR tarball with `../escape` path compressed with `gzip` must be rejected.
+        let mut header = [0u8; 512];
+        let name = b"../escape";
+        header[..name.len()].copy_from_slice(name);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(b"00000000000\0");
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let csum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let csum_str = format!("{csum:06o}\0 ");
+        header[148..156].copy_from_slice(csum_str.as_bytes());
+        let mut tar_bytes = Vec::from(header);
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+        let raw_tar_path = colon_dir.join("trav.tar");
+        fs::write(&raw_tar_path, &tar_bytes).unwrap();
+        let gz_status = Command::new("gzip")
+            .arg("-f")
+            .arg(&raw_tar_path)
+            .status()
+            .unwrap();
+        assert!(gz_status.success());
+        assert!(validate_tar_archive_entries(&colon_dir.join("trav.tar.gz"), None).is_err());
+    }
+
+    #[test]
+    fn offline_timeout_url_redaction_and_pipe_chunk_hints() {
+        let mut env = MockEnv::new(Path::new("/tmp"), Path::new("/tmp/appsec-cockpit"));
+        assert!(!offline_mode_with_env(&env));
+        env.set("APPSEC_OFFLINE", "0");
+        assert!(!offline_mode_with_env(&env));
+        env.set("APPSEC_OFFLINE", "false");
+        assert!(!offline_mode_with_env(&env));
+        env.set("APPSEC_OFFLINE", "1");
+        assert!(offline_mode_with_env(&env));
+        env.set("APPSEC_OFFLINE", "enabled");
+        assert!(offline_mode_with_env(&env));
+
+        env.set("APPSEC_TOOL_TIMEOUT_SECS", "42");
+        assert_eq!(default_tool_timeout_with_env(&env).as_secs(), 42);
+        env.set("APPSEC_TOOL_TIMEOUT_SECS", "0");
+        assert_eq!(default_tool_timeout_with_env(&env).as_secs(), 1);
+        env.set("APPSEC_TOOL_TIMEOUT_SECS", "9999");
+        assert_eq!(default_tool_timeout_with_env(&env).as_secs(), 3600);
+        env.set("APPSEC_TOOL_TIMEOUT_SECS", "invalid");
+        assert_eq!(default_tool_timeout_with_env(&env).as_secs(), 300);
+
+        assert_eq!(
+            redact_url_userinfo("https://user:secret_tok@github.com/org/repo.tar.gz?x=1"),
+            "https://<redacted>@github.com/org/repo.tar.gz?x=1"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://github.com/org/repo.tar.gz"),
+            "https://github.com/org/repo.tar.gz"
+        );
     }
 }

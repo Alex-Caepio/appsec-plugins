@@ -1,6 +1,11 @@
 //! Pure-Rust streaming FIPS 180-4 SHA-256 implementation.
 
-use std::{fmt::Write as _, fs::File, io::Read, path::Path};
+use std::{
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::Read,
+    path::Path,
+};
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -167,12 +172,69 @@ pub fn sha256_prefix16(text: &str) -> String {
     sha256_hex(text.as_bytes())[..16].to_string()
 }
 
-/// Compute lowercase SHA-256 hex digest of a file using streaming reads.
-pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("Failed opening `{}`: {e}", path.display()))?;
+/// Compute lowercase SHA-256 hex digest of a regular non-symlink file with an optional byte cap.
+pub(crate) fn sha256_file_hex_bounded(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<String, String> {
+    let pre_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed inspecting `{}`: {e}", path.display()))?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err(format!(
+            "Refusing symlinked or non-regular file `{}`.",
+            path.display()
+        ));
+    }
+    if let Some(limit) = max_bytes
+        && pre_meta.len() > limit
+    {
+        return Err(format!(
+            "Refusing oversized file `{}` (exceeds {limit} bytes).",
+            path.display()
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    let nofollow = super::state::unix_o_nofollow();
+    #[cfg(unix)]
+    if nofollow != 0 {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nofollow);
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Failed opening `{}`: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting `{}`: {e}", path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!("Refusing non-regular file `{}`.", path.display()));
+    }
+    #[cfg(unix)]
+    if nofollow == 0 {
+        use std::os::unix::fs::MetadataExt;
+        if pre_meta.dev() != fmeta.dev() || pre_meta.ino() != fmeta.ino() {
+            return Err(format!(
+                "Refusing file `{}` replaced during open.",
+                path.display()
+            ));
+        }
+    }
+    if let Some(limit) = max_bytes
+        && fmeta.len() > limit
+    {
+        return Err(format!(
+            "Refusing oversized file `{}` (exceeds {limit} bytes).",
+            path.display()
+        ));
+    }
+
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
+    let mut total_read: u64 = 0;
     loop {
         let n = match file.read(&mut buf) {
             Ok(n) => n,
@@ -182,18 +244,36 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
         if n == 0 {
             break;
         }
+        total_read = total_read.saturating_add(n as u64);
+        if let Some(limit) = max_bytes
+            && total_read > limit
+        {
+            return Err(format!(
+                "Refusing oversized file `{}` (exceeds {limit} bytes).",
+                path.display()
+            ));
+        }
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize_hex())
 }
 
-/// Verify a file against an expected 64-char hex SHA-256 digest in pure Rust.
-pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
+/// Compute lowercase SHA-256 hex digest of a regular non-symlink file using streaming reads.
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    sha256_file_hex_bounded(path, None)
+}
+
+/// Verify a regular non-symlink file against an expected 64-char hex SHA-256 digest with an optional byte cap.
+pub(crate) fn verify_file_sha256_bounded(
+    path: &Path,
+    expected_hex: &str,
+    max_bytes: Option<u64>,
+) -> Result<String, String> {
     let expected = expected_hex.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("Invalid expected SHA-256 digest `{expected_hex}`."));
     }
-    let actual = sha256_file_hex(path)?;
+    let actual = sha256_file_hex_bounded(path, max_bytes)?;
     if actual != expected {
         return Err(format!(
             "SHA-256 verification failed for `{}`: expected `{expected}`, got `{actual}`.",
@@ -203,11 +283,16 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, Str
     Ok(actual)
 }
 
+/// Verify a file against an expected 64-char hex SHA-256 digest in pure Rust.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
+    verify_file_sha256_bounded(path, expected_hex, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, TempDir};
 
     #[test]
     fn fips_180_4_vectors_and_streaming_match() {
@@ -223,6 +308,36 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        // FIPS 180-4 / NIST block boundary vectors (55, 56, 63, 64, 65 bytes) and 1M `'a'`.
+        assert_eq!(
+            sha256_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 63]),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 65]),
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+        );
+        let mut million = Sha256::new();
+        let thousand = [b'a'; 1000];
+        for _ in 0..1000 {
+            million.update(&thousand);
+        }
+        assert_eq!(
+            million.finalize_hex(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
 
         let payload = vec![b'x'; 131_079];
         let one_shot = sha256_hex(&payload);
@@ -236,6 +351,14 @@ mod tests {
         tmp.write_all(&payload).expect("write payload");
         tmp.flush().expect("flush");
         assert_eq!(verify_file_sha256(tmp.path(), &one_shot).unwrap(), one_shot);
+        assert_eq!(
+            verify_file_sha256(
+                tmp.path(),
+                &format!("  {} \n", one_shot.to_ascii_uppercase())
+            )
+            .unwrap(),
+            one_shot
+        );
         assert!(
             verify_file_sha256(
                 tmp.path(),
@@ -243,5 +366,29 @@ mod tests {
             )
             .is_err()
         );
+        assert!(verify_file_sha256(tmp.path(), &"a".repeat(63)).is_err());
+        assert!(verify_file_sha256(tmp.path(), &"a".repeat(65)).is_err());
+        assert!(verify_file_sha256(tmp.path(), &format!("{}g", "a".repeat(63))).is_err());
+        assert!(sha256_file_hex_bounded(tmp.path(), Some(1024)).is_err());
+    }
+
+    #[test]
+    fn sha256_file_rejects_directories_and_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target.bin");
+        std::fs::write(&target, b"hello").unwrap();
+        assert!(sha256_file_hex(tmp.path()).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = sha256_file_hex(&link).unwrap_err();
+            assert!(
+                err.contains("symlink") || err.contains("Too many levels"),
+                "unexpected symlink error: {err}"
+            );
+            assert!(verify_file_sha256(&link, &sha256_hex(b"hello")).is_err());
+        }
     }
 }
