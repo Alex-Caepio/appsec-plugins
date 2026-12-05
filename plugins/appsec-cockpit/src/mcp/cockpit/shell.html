@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; child-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none';" />
 <title>AppSec Cockpit</title>
 <style>
 /* __COCKPIT_CSS__ */
@@ -82,12 +83,12 @@
   <div id="report-export-bar" class="banner info hidden flex-row flex-wrap items-center justify-between gap-8"></div>
 
   <div class="tabs" id="tabs" role="tablist" aria-label="AppSec Cockpit Views">
-    <button id="tab-btn-overview" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-tab="overview">Overview</button>
-    <button id="tab-btn-findings" class="tab" role="tab" aria-selected="false" aria-controls="tab-findings" tabindex="-1" data-tab="findings">Findings <span id="tab-count-findings" class="tab-count hidden"></span></button>
-    <button id="tab-btn-crosswalk" class="tab" role="tab" aria-selected="false" aria-controls="tab-crosswalk" tabindex="-1" data-tab="crosswalk">ASVS &amp; Crosswalk <span id="tab-count-crosswalk" class="tab-count hidden"></span></button>
-    <button id="tab-btn-remediation" class="tab" role="tab" aria-selected="false" aria-controls="tab-remediation" tabindex="-1" data-tab="remediation">Remediation &amp; DSSE <span id="tab-count-remediation" class="tab-count hidden"></span></button>
-    <button id="tab-btn-audits" class="tab" role="tab" aria-selected="false" aria-controls="tab-audits" tabindex="-1" data-tab="audits">Audits &amp; Verify <span id="tab-count-audits" class="tab-count hidden"></span></button>
-    <button id="tab-btn-portfolio" class="tab" role="tab" aria-selected="false" aria-controls="tab-portfolio" tabindex="-1" data-tab="portfolio">Portfolio <span id="tab-count-portfolio" class="tab-count hidden"></span></button>
+    <button type="button" id="tab-btn-overview" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-tab="overview">Overview</button>
+    <button type="button" id="tab-btn-findings" class="tab" role="tab" aria-selected="false" aria-controls="tab-findings" tabindex="-1" data-tab="findings">Findings <span id="tab-count-findings" class="tab-count hidden"></span></button>
+    <button type="button" id="tab-btn-crosswalk" class="tab" role="tab" aria-selected="false" aria-controls="tab-crosswalk" tabindex="-1" data-tab="crosswalk">ASVS &amp; Crosswalk <span id="tab-count-crosswalk" class="tab-count hidden"></span></button>
+    <button type="button" id="tab-btn-remediation" class="tab" role="tab" aria-selected="false" aria-controls="tab-remediation" tabindex="-1" data-tab="remediation">Remediation &amp; DSSE <span id="tab-count-remediation" class="tab-count hidden"></span></button>
+    <button type="button" id="tab-btn-audits" class="tab" role="tab" aria-selected="false" aria-controls="tab-audits" tabindex="-1" data-tab="audits">Audits &amp; Verify <span id="tab-count-audits" class="tab-count hidden"></span></button>
+    <button type="button" id="tab-btn-portfolio" class="tab" role="tab" aria-selected="false" aria-controls="tab-portfolio" tabindex="-1" data-tab="portfolio">Portfolio <span id="tab-count-portfolio" class="tab-count hidden"></span></button>
   </div>
 
   <section id="tab-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></section>

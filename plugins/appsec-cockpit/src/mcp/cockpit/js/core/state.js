@@ -36,10 +36,37 @@
     }
   ];
 
+  function isUnsafeKey(key) {
+    return key === "__proto__" || key === "constructor" || key === "prototype";
+  }
+
+  function createSafeMap() {
+    return Object.create(null);
+  }
+
+  function safeCopyProps(target, src) {
+    const out = target || {};
+    if (!src || typeof src !== "object") return out;
+    for (const k of Object.keys(src)) {
+      if (isUnsafeKey(k)) continue;
+      out[k] = src[k];
+    }
+    return out;
+  }
+
+  function normalizeContextPath(p) {
+    const raw = p ? String(p).trim() : "";
+    if (!raw) return "";
+    if (raw === "/" || /^[a-zA-Z]:[\\/]?$/.test(raw)) {
+      return raw.replace(/\\+$/, "/");
+    }
+    return raw.replace(/[\\/]+$/, "");
+  }
+
   function clonePreset(p) {
-    return Object.assign({}, p, {
-      triageFlags: Object.assign({ kev: false, sla_breached: false, regressed: false, vex: "all" }, (p && p.triageFlags) || {})
-    });
+    const base = safeCopyProps({}, p);
+    base.triageFlags = safeCopyProps({ kev: false, sla_breached: false, regressed: false, vex: "all" }, p && p.triageFlags);
+    return base;
   }
 
   function createDefaultGatePolicy() {
@@ -57,6 +84,15 @@
       vex: "",
       ignore_vex_not_affected: false
     };
+  }
+
+  function isDefaultGatePolicy(gp) {
+    if (!gp || typeof gp !== "object") return true;
+    const def = createDefaultGatePolicy();
+    for (const k of Object.keys(def)) {
+      if (gp[k] !== def[k]) return false;
+    }
+    return true;
   }
 
   function createDefaultThreatIntelUi() {
@@ -95,7 +131,7 @@
     dirtyTabs: new Set(TAB_ORDER),
     findingsPageSeq: 0,
     rpcSeq: 0,
-    laneSeq: {},
+    laneSeq: createSafeMap(),
     contextEpoch: 0,
     _hydrateSeq: 0,
     _prefsSeq: 0,
@@ -110,15 +146,18 @@
     _pageSupportsSort: true,
     _uiInitialized: false,
     _gatePolicyUserModified: false,
+    _gatePolicyLoadedFromPrefs: false,
     _hydratedGatePolicyRef: null,
-    staleTabs: {},
+    _cancelledHostReqIds: new Set(),
+    hostOrigin: "",
+    staleTabs: createSafeMap(),
     appliedHostVars: new Set(),
     hostCapabilities: {},
     hostContext: {},
     activeTab: "overview",
     toolName: null,
     toolInput: {},
-    hostInputsByTool: {},
+    hostInputsByTool: createSafeMap(),
     lastHostToolInput: null,
     lastCrosswalkInput: {},
     payload: null,
@@ -151,8 +190,8 @@
       ciInit: 0,
       threatModel: 0
     },
-    remediationByFindingId: {},
-    crosswalkVersions: {},
+    remediationByFindingId: createSafeMap(),
+    crosswalkVersions: createSafeMap(),
     _lruOrders: { rem: [], cw: [] },
     _lastJsonCrosswalk: null,
     _latestGateBlockers: [],
@@ -360,9 +399,12 @@
     const gp = (src.gatePolicy && typeof src.gatePolicy === "object")
       ? src.gatePolicy
       : ((src.gate_policy && typeof src.gate_policy === "object") ? src.gate_policy : null);
-    if (gp && !state.tabData.gate && !state._gatePolicyUserModified && !dirty.gatePolicy) {
+    if (gp && !state.tabData.gate && !state._gatePolicyUserModified && !state._gatePolicyLoadedFromPrefs && !dirty.gatePolicy) {
       const next = createDefaultGatePolicy();
-      if (typeof gp.fail_on === "string") next.fail_on = gp.fail_on.trim();
+      if (typeof gp.fail_on === "string") {
+        const fo = gp.fail_on.trim().toLowerCase();
+        if (["", "critical", "high", "medium", "low"].includes(fo)) next.fail_on = fo;
+      }
       if (typeof gp.fail_on_kev === "boolean") next.fail_on_kev = gp.fail_on_kev;
       if (gp.fail_on_epss != null) next.fail_on_epss = String(gp.fail_on_epss).trim();
       if (typeof gp.fail_on_sla_breach === "boolean") next.fail_on_sla_breach = gp.fail_on_sla_breach;
@@ -378,6 +420,7 @@
       if (typeof gp.ignore_vex_not_affected === "boolean") next.ignore_vex_not_affected = gp.ignore_vex_not_affected;
       state.gatePolicy = next;
       state._gatePolicyUserModified = false;
+      state._gatePolicyLoadedFromPrefs = !isDefaultGatePolicy(next);
       changed = true;
     }
 
@@ -405,7 +448,23 @@
     const txt = err && err.message
       ? String(err.message)
       : ((res && Array.isArray(res.content) && res.content[0] && res.content[0].text) ? String(res.content[0].text) : "");
-    return (err && err.code === -32601) || /unknown tool|method not found|not found/i.test(txt);
+    return Boolean((err && err.code === -32601) || /unknown(?:\s+mcp)?\s+tool|method not found|tool not found/i.test(txt));
+  }
+
+  function adoptColdStartContext(parsed) {
+    if (!parsed || typeof parsed !== "object") return false;
+    if (state.projectPath || state.stateDir) return false;
+    const p = typeof parsed.project === "string" ? normalizeContextPath(parsed.project) : "";
+    const sd = typeof parsed.state_dir === "string" ? normalizeContextPath(parsed.state_dir) : "";
+    if (!p && !sd) return false;
+    if (p) {
+      state.projectPath = p;
+      const inp = document.getElementById("project-input");
+      if (inp && !inp.value) inp.value = p;
+    }
+    if (sd) state.stateDir = sd;
+    if (typeof updateMetaLine === "function") updateMetaLine();
+    return true;
   }
 
   async function loadUiPrefs(opts) {
@@ -414,26 +473,37 @@
     const o = opts || {};
     const proj = o.project || state.projectPath || "";
     const sd = o.state_dir || state.stateDir || "";
-    if (!proj && !sd) return null;
+    if (!proj && !sd && !o.allowActiveRoot) return null;
     const seq = ++state._prefsSeq;
     const epoch = state.contextEpoch || 0;
     const args = {};
     if (proj) args.project = proj;
     if (sd) args.state_dir = sd;
     try {
-      const res = await callServerTool("appsec_ui_state_get", args, { silent: true });
+      const res = await callServerTool("appsec_ui_state_get", args, { silent: true, timeoutMs: 30000 });
       if (seq !== state._prefsSeq || epoch !== (state.contextEpoch || 0)) return null;
       if (res && res.isError) {
         if (isUnknownToolResponse(res, null)) state._uiStateToolSupported = false;
         return null;
       }
       const parsed = parsePayload(res);
-      if (parsed && applyUiPrefsPayload(parsed, proj)) {
-        markTabDirty("overview");
-        markTabDirty("findings");
-        if (state.activeTab === "overview" || state.activeTab === "findings") {
-          renderTabByName(state.activeTab);
-          if (typeof applyBusyState === "function") applyBusyState(state.inFlightCount > 0);
+      if (parsed && typeof parsed === "object") {
+        const adopted = adoptColdStartContext(parsed);
+        const effProj = proj || (typeof parsed.project === "string" ? normalizeContextPath(parsed.project) : "") || state.projectPath || "";
+        const prevDiffMode = state.remediationView ? state.remediationView.diffMode : "unified";
+        const prevWrapLines = state.remediationView ? state.remediationView.wrapLines : true;
+        if (applyUiPrefsPayload(parsed, effProj)) {
+          markTabDirty("overview");
+          markTabDirty("findings");
+          const remChanged = Boolean(state.remediationView && (state.remediationView.diffMode !== prevDiffMode || state.remediationView.wrapLines !== prevWrapLines));
+          if (remChanged) markTabDirty("remediation");
+          if (state.activeTab === "overview" || state.activeTab === "findings" || (remChanged && state.activeTab === "remediation")) {
+            renderTabByName(state.activeTab);
+            if (typeof applyBusyState === "function") applyBusyState(state.inFlightCount > 0);
+          }
+        }
+        if (adopted && state.projectPath && !state.tabData.scan && typeof maybeHydrateScanFromCache === "function") {
+          maybeHydrateScanFromCache();
         }
       }
       return parsed;
@@ -463,7 +533,7 @@
       : [];
     const args = {
       savedPresets: customPresets,
-      gatePolicy: Object.assign({}, state.gatePolicy || createDefaultGatePolicy()),
+      gatePolicy: safeCopyProps({}, state.gatePolicy || createDefaultGatePolicy()),
       uiPrefs: {
         drawerWidth: (state.uiPrefs && state.uiPrefs.drawerWidth) || 400,
         diffMode: (state.remediationView && state.remediationView.diffMode) || "unified",
@@ -488,7 +558,7 @@
       if (saveEpoch !== (state._prefsSaveEpoch || 0)) return false;
       if (!state._uiStateToolSupported || !state.hostCapabilities || !state.hostCapabilities.serverTools) return false;
       try {
-        const res = await callServerTool("appsec_ui_state_set", args, { silent: true });
+        const res = await callServerTool("appsec_ui_state_set", args, { silent: true, timeoutMs: 30000 });
         if (res && res.isError) {
           if (isUnknownToolResponse(res, null)) state._uiStateToolSupported = false;
           return false;
@@ -505,11 +575,11 @@
 
   function saveUiPrefs(opts) {
     if (!state._uiStateToolSupported || !state.hostCapabilities || !state.hostCapabilities.serverTools) return;
-    const o = Object.assign({
+    const o = safeCopyProps({
       project: state.projectPath || "",
       state_dir: state.stateDir || "",
       epoch: state._prefsSaveEpoch || 0
-    }, opts || {});
+    }, opts);
     if (o.fields && Array.isArray(o.fields)) {
       for (const f of o.fields) markPrefDirty(f);
     }
@@ -570,7 +640,7 @@
     const o = opts || {};
     const proj = o.project || state.projectPath || "";
     const sd = o.state_dir || state.stateDir || "";
-    if (!proj && !sd) {
+    if (!proj && !sd && !o.allowActiveRoot) {
       populateHistoryDatalists();
       return null;
     }
@@ -580,7 +650,7 @@
     if (proj) args.project = proj;
     if (sd) args.state_dir = sd;
     try {
-      const res = await callServerTool("appsec_ui_history", args, { silent: true });
+      const res = await callServerTool("appsec_ui_history", args, { silent: true, timeoutMs: 30000 });
       if (seq !== state._historySeq || epoch !== (state.contextEpoch || 0)) return null;
       if (res && res.isError) {
         if (isUnknownToolResponse(res, null)) state._uiHistoryToolSupported = false;
@@ -588,6 +658,7 @@
       }
       const parsed = parsePayload(res);
       if (!parsed || typeof parsed !== "object") return null;
+      adoptColdStartContext(parsed);
       const snaps = Array.isArray(parsed.snapshots)
         ? parsed.snapshots
         : (Array.isArray(parsed.posture_snapshots) ? parsed.posture_snapshots : []);

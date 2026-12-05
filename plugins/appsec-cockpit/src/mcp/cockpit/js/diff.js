@@ -219,7 +219,10 @@
     let cur = createGroup(fbKey);
     let oldLn = 0;
     let newLn = 0;
+    let oldRem = 0;
+    let newRem = 0;
     let inHunk = false;
+    let seenFileHeader = false;
 
     const finalizeGroupPath = (g) => {
       if (g.newPath && g.newPath !== "/dev/null") {
@@ -239,59 +242,76 @@
       cur = createGroup("");
       oldLn = 0;
       newLn = 0;
+      oldRem = 0;
+      newRem = 0;
       inHunk = false;
+      seenFileHeader = false;
     };
 
     for (const line of rawLines) {
       if (line.startsWith("diff --git ")) {
-        if (cur.entries.length || cur.oldPath || cur.newPath) {
+        if (cur.entries.length || cur.oldPath || cur.newPath || seenFileHeader) {
           flushCurrent();
         }
         const gp = parseDiffGitFallbackPath(line);
         if (gp) cur.fallbackPath = gp;
         inHunk = false;
+        seenFileHeader = true;
         continue;
       }
 
-      if (line.startsWith("--- ")) {
+      const atHunkBoundary = !inHunk || (oldRem <= 0 && newRem <= 0);
+      if (line.startsWith("--- ") && atHunkBoundary) {
         if (cur.entries.length || cur.newPath) {
           flushCurrent();
         }
         cur.oldPath = cleanDiffHeaderPath(line.slice(4), "a");
         inHunk = false;
+        oldRem = 0;
+        newRem = 0;
+        seenFileHeader = true;
         continue;
       }
 
-      if (line.startsWith("+++ ")) {
+      if (line.startsWith("+++ ") && atHunkBoundary) {
         cur.newPath = cleanDiffHeaderPath(line.slice(4), "b");
         inHunk = false;
+        oldRem = 0;
+        newRem = 0;
+        seenFileHeader = true;
         continue;
       }
 
-      if (line.startsWith("rename from ")) {
+      if (!inHunk && line.startsWith("rename from ")) {
         cur.oldPath = line.slice(12).trim();
+        seenFileHeader = true;
         continue;
       }
 
-      if (line.startsWith("rename to ")) {
+      if (!inHunk && line.startsWith("rename to ")) {
         cur.newPath = line.slice(10).trim();
+        seenFileHeader = true;
         continue;
       }
 
-      if (/^(?:index [0-9a-f.,]+\.\.[0-9a-f]+|new file mode |deleted file mode |old mode |new mode |similarity index |dissimilarity index |copy from |copy to )/i.test(line)) {
+      if (!inHunk && /^(?:index [0-9a-f.,]+\.\.[0-9a-f]+|new file mode |deleted file mode |old mode |new mode |similarity index |dissimilarity index |copy from |copy to )/i.test(line)) {
+        seenFileHeader = true;
         continue;
       }
 
-      if (line.startsWith("Binary files ")) {
+      if (!inHunk && line.startsWith("Binary files ")) {
+        seenFileHeader = true;
         cur.entries.push({ kind: "meta", oldLn: "", newLn: "", raw: line });
         continue;
       }
 
       if (line.startsWith("@@")) {
-        const m = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+        const m = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
         if (m) {
           oldLn = parseInt(m[1], 10);
-          newLn = parseInt(m[2], 10);
+          oldRem = m[2] !== undefined ? parseInt(m[2], 10) : 1;
+          newLn = parseInt(m[3], 10);
+          newRem = m[4] !== undefined ? parseInt(m[4], 10) : 1;
         }
         inHunk = true;
         cur.entries.push({ kind: "hunk", oldLn: "\u2026", newLn: "\u2026", raw: line });
@@ -303,8 +323,17 @@
         continue;
       }
 
+      if (!inHunk) {
+        // Ignore git format-patch headers, diffstats, and trailing --- separators outside hunks;
+        // still allow bare hunkless +/- snippet lines when no file header preceded them.
+        if (seenFileHeader || line === "---" || line === "+++" || (!line.startsWith("+") && !line.startsWith("-"))) {
+          continue;
+        }
+      }
+
       if (line.startsWith("+")) {
         cur.adds++;
+        if (inHunk && newRem > 0) newRem--;
         cur.entries.push({
           kind: "add",
           oldLn: "",
@@ -316,6 +345,7 @@
 
       if (line.startsWith("-")) {
         cur.dels++;
+        if (inHunk && oldRem > 0) oldRem--;
         cur.entries.push({
           kind: "del",
           oldLn: oldLn > 0 ? String(oldLn++) : "-",
@@ -325,10 +355,10 @@
         continue;
       }
 
-      if (!inHunk && !line.startsWith(" ") && !line) {
-        continue;
+      if (inHunk) {
+        if (oldRem > 0) oldRem--;
+        if (newRem > 0) newRem--;
       }
-
       cur.entries.push({
         kind: "ctx",
         oldLn: oldLn > 0 ? String(oldLn++) : "",
@@ -337,7 +367,7 @@
       });
     }
 
-    if (cur.entries.length || cur.oldPath || cur.newPath || !groups.length) {
+    if (cur.entries.length || cur.oldPath || cur.newPath || (seenFileHeader && cur.fallbackPath) || !groups.length) {
       if (!cur.fallbackPath && !groups.length && fbKey) {
         cur.fallbackPath = fbKey;
       }
@@ -505,11 +535,10 @@
     const visibleGroups = [];
     for (const g of groups) {
       if (remaining <= 0) break;
-      if (!g.entries.length && groups.length === 1) {
+      if (!g.entries.length) {
         visibleGroups.push({ group: g, entries: [] });
         continue;
       }
-      if (!g.entries.length) continue;
       const take = Math.min(g.entries.length, remaining);
       visibleGroups.push({ group: g, entries: g.entries.slice(0, take) });
       shownLines += take;

@@ -19,6 +19,9 @@
   function init() {
     window.addEventListener("message", (ev) => {
       if (ev.source !== window.parent) return;
+      if (window.parent === window && !Array.isArray(window.__postedRpc)) return;
+      const evOrigin = typeof ev.origin === "string" ? ev.origin : "";
+      if (state.hostOrigin && evOrigin !== state.hostOrigin) return;
       const msg = ev.data;
       if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
@@ -28,6 +31,9 @@
           clearTimeout(pending.timer);
           state.pending.delete(msg.id);
           syncLoadingIndicator();
+          if (pending.method === "ui/initialize" && !msg.error && !state.hostOrigin && evOrigin && evOrigin !== "null") {
+            state.hostOrigin = evOrigin;
+          }
           if (msg.error) pending.reject(msg.error);
           else pending.resolve(msg.result);
         }
@@ -47,29 +53,38 @@
         const p = msg.params || {};
         const isPartial = msg.method.endsWith("partial");
         const tname = canonicalToolName(p.toolName || p.name || (p.tool && p.tool.name));
-        const args = (p.arguments && typeof p.arguments === "object") ? Object.assign({}, p.arguments) : {};
+        const args = (p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments)) ? safeCopyProps({}, p.arguments) : {};
         const wasRunning = state.isToolRunning;
-        if (!isPartial) {
+        if (!isPartial && tname !== "appsec_portfolio") {
           syncProjectContext(
             typeof args.project === "string" ? args.project : "",
             typeof args.state_dir === "string" ? args.state_dir : ""
           );
         }
-        if (tname) state.toolName = tname;
+        state.toolName = tname || null;
         state.toolInput = args;
-        if (tname && state.hostInputsByTool) state.hostInputsByTool[tname] = args;
+        if (tname && !isUnsafeKey(tname) && state.hostInputsByTool) state.hostInputsByTool[tname] = args;
         state.lastHostToolInput = { toolName: tname || "", toolInput: args };
         const hostReqId = p.requestId != null ? p.requestId : null;
         const hostProgTok = (p._meta && p._meta.progressToken != null) ? p._meta.progressToken : (p.progressToken != null ? p.progressToken : null);
-        setToolRunning(true, { requestId: hostReqId, toolName: tname || "", progressToken: hostProgTok });
+        setToolRunning(true, { requestId: hostReqId, toolName: tname || "", toolInput: args, isPartial, progressToken: hostProgTok });
         setStatus(isPartial ? "Preparing..." : "Running...", "info");
         showBanner("", false);
         if (!wasRunning) renderAll();
       } else if (msg.method === "ui/notifications/tool-cancelled") {
         const p = msg.params || {};
-        const cancelName = canonicalToolName(p.toolName || p.name || (p.tool && p.tool.name));
-        setToolRunning(false, { requestId: p.requestId != null ? p.requestId : null, toolName: cancelName || "" });
+        const cancelReqId = p.requestId != null ? p.requestId : null;
+        const cancelName = canonicalToolName(p.toolName || p.name || (p._meta && p._meta.toolName) || (p.tool && p.tool.name));
+        if (cancelReqId != null) recordCancelledHostRequestId(cancelReqId);
+        if (cancelName && !isUnsafeKey(cancelName) && state.hostInputsByTool && Object.prototype.hasOwnProperty.call(state.hostInputsByTool, cancelName)) {
+          delete state.hostInputsByTool[cancelName];
+        }
+        if (state.lastHostToolInput && (!cancelName || state.lastHostToolInput.toolName === cancelName)) {
+          state.lastHostToolInput = null;
+        }
+        setToolRunning(false, { requestId: cancelReqId, toolName: cancelName || "" });
         if (!state.isToolRunning) {
+          state.toolName = null;
           updateLoadingProgressNote(null);
           setStatus("Cancelled", "warning");
         }
@@ -78,22 +93,39 @@
         renderAll();
       } else if (msg.method === "ui/notifications/tool-result") {
         const p = msg.params || {};
-        const tname = canonicalToolName(p.toolName || p.name || (p._meta && p._meta.toolName)) ||
+        const hostReqId = p.requestId != null ? p.requestId : null;
+        const explicitName = canonicalToolName(p.toolName || p.name || (p._meta && p._meta.toolName));
+        let matchedHostRun = null;
+        if (hostReqId != null && state._hostToolRuns instanceof Map) {
+          matchedHostRun = state._hostToolRuns.get("id:" + String(hostReqId)) || null;
+        } else if (explicitName && state._hostToolRuns instanceof Map) {
+          for (const hr of state._hostToolRuns.values()) {
+            if (hr && hr.requestId == null && hr.toolName === explicitName) {
+              matchedHostRun = hr;
+              break;
+            }
+          }
+        }
+        const tname = explicitName ||
+          (matchedHostRun && matchedHostRun.toolName) ||
           (state.lastHostToolInput && state.lastHostToolInput.toolName) ||
-          state.toolName;
-        const matchedInput = (tname && state.hostInputsByTool && state.hostInputsByTool[tname]) ||
-          (p._meta && p._meta.arguments && typeof p._meta.arguments === "object" ? p._meta.arguments : null) ||
+          "";
+        const matchedInput = (matchedHostRun && matchedHostRun.toolInput) ||
+          (tname && !isUnsafeKey(tname) && state.hostInputsByTool && Object.prototype.hasOwnProperty.call(state.hostInputsByTool, tname) ? state.hostInputsByTool[tname] : null) ||
+          (p._meta && p._meta.arguments && typeof p._meta.arguments === "object" ? safeCopyProps({}, p._meta.arguments) : null) ||
           (state.lastHostToolInput && (!tname || state.lastHostToolInput.toolName === tname) ? state.lastHostToolInput.toolInput : null) ||
-          state.toolInput;
-        if (tname && state.hostInputsByTool && state.hostInputsByTool[tname]) {
+          (state.lastHostToolInput && state.lastHostToolInput.toolName === tname ? state.toolInput : null);
+        if (tname && !isUnsafeKey(tname) && state.hostInputsByTool && Object.prototype.hasOwnProperty.call(state.hostInputsByTool, tname)) {
           delete state.hostInputsByTool[tname];
         }
         if (state.lastHostToolInput && (!tname || state.lastHostToolInput.toolName === tname)) {
           state.lastHostToolInput = null;
         }
-        const hostReqId = p.requestId != null ? p.requestId : null;
-        setToolRunning(false, { requestId: hostReqId, toolName: tname || "" });
-        if (!state.isToolRunning) updateLoadingProgressNote(null);
+        setToolRunning(false, { key: matchedHostRun ? matchedHostRun.key : undefined, requestId: hostReqId, toolName: tname || "" });
+        if (!state.isToolRunning) {
+          state.toolName = null;
+          updateLoadingProgressNote(null);
+        }
         applyToolResult(p, { toolName: tname, toolInput: matchedInput, hostRunFinished: true, hostRunRequestId: hostReqId });
       }
     });
@@ -296,6 +328,20 @@
             first.focus();
             return;
           }
+          return;
+        }
+        const activeEl = document.activeElement;
+        const openDetails = activeEl && activeEl.closest ? activeEl.closest("details.menu-dropdown[open]") : null;
+        if (openDetails) {
+          const menu = openDetails.querySelector(":scope > .menu-popover[role='menu']");
+          if (menu) {
+            const sum = openDetails.querySelector(":scope > summary");
+            if (menu.contains(activeEl) && sum && typeof sum.focus === "function") {
+              sum.focus();
+            }
+            openDetails.open = false;
+            if (sum) sum.setAttribute("aria-expanded", "false");
+          }
         }
         return;
       }
@@ -359,6 +405,20 @@
         if (state.reportBarOpen) {
           ev.preventDefault();
           openExecutiveReportBar(false);
+          return;
+        }
+        const sarifBar = document.getElementById("sarif-export-bar");
+        if (sarifBar && !sarifBar.classList.contains("hidden")) {
+          ev.preventDefault();
+          const hadFocus = sarifBar.contains(document.activeElement);
+          state.lastSarifExport = null;
+          state.lastSarifTruncated = false;
+          if (typeof renderSarifExportBar === "function") renderSarifExportBar();
+          if (hadFocus) {
+            const fallback = document.getElementById("tab-btn-" + state.activeTab) || document.getElementById("project-input");
+            if (fallback && typeof fallback.focus === "function") fallback.focus();
+          }
+          requestNotifySize();
           return;
         }
         const diffBar = document.getElementById("diff-scan-bar");
@@ -545,10 +605,17 @@
         if (!menu) return;
         const items = Array.from(menu.querySelectorAll("[role='menuitem']:not(:disabled), button:not(:disabled)"));
         if (!items.length) return;
-        if (active.matches("summary") && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) {
-          ev.preventDefault();
-          items[ev.key === "ArrowUp" ? items.length - 1 : 0].focus();
-          return;
+        if (active.matches("summary")) {
+          if (ev.key === "ArrowDown" || ev.key === "Home") {
+            ev.preventDefault();
+            items[0].focus();
+            return;
+          }
+          if (ev.key === "ArrowUp" || ev.key === "End") {
+            ev.preventDefault();
+            items[items.length - 1].focus();
+            return;
+          }
         }
         const idx = items.indexOf(active);
         if (idx >= 0) {
@@ -622,6 +689,9 @@
       });
     }
     const triggerDiffScan = async () => {
+      if (state.inFlightCount > 0 || (diffRunBtn && diffRunBtn.disabled) || !state.hostCapabilities || !state.hostCapabilities.serverTools) {
+        return;
+      }
       const projInp = document.getElementById("project-input");
       const proj = projInp ? projInp.value.trim() : "";
       if (!proj) {
@@ -650,7 +720,11 @@
       if (vexPath) extraArgs.vex = vexPath;
       if (ignoreVex) extraArgs.ignore_vex_not_affected = true;
       if (diffScanBar) diffScanBar.classList.add("hidden");
-      await runProjectTool("appsec_scan", proj, state.stateDir, extraArgs);
+      try {
+        await runProjectTool("appsec_scan", proj, state.stateDir, extraArgs);
+      } catch (err) {
+        showBanner("Diff scan failed: " + ((err && err.message) || String(err)), "danger");
+      }
     };
     if (diffRunBtn) diffRunBtn.addEventListener("click", triggerDiffScan);
     for (const dInp of [diffBaseInp, diffTargetInp, diffBaselineInp, diffVexInp]) {
@@ -670,54 +744,7 @@
       if (!state.hostCapabilities || !state.hostCapabilities.serverTools) return;
       const tool = refBtn.getAttribute("data-refresh-tool");
       if (!tool) return;
-      if (tool === "appsec_ensure_engine") {
-        await invokeServerToolAndRender(tool, { check_only: false }, "Provisioning engine...", {
-          lane: inferToolLane(tool),
-          initiatedTab: state.activeTab
-        });
-        return;
-      }
-      const projInp = document.getElementById("project-input");
-      const proj = state.projectPath || (projInp ? projInp.value.trim() : "");
-      const asvsVer = refBtn.getAttribute("data-refresh-asvs");
-      const remFid = refBtn.getAttribute("data-refresh-fid");
-
-      if (tool === "appsec_remediate" && remFid && proj) {
-        await remediateFinding(remFid, state.tabData.scan);
-        return;
-      }
-      if (tool === "appsec_portfolio" || tool === "appsec_status") {
-        const args = {};
-        if (tool === "appsec_portfolio") {
-          const resolved = typeof resolvePortfolioTargets === "function" ? resolvePortfolioTargets() : [];
-          const knownMulti = (state.portfolioTargets && state.portfolioTargets.length > 1)
-            ? state.portfolioTargets
-            : ((state.portfolioProjects && state.portfolioProjects.length > 1) ? state.portfolioProjects : []);
-          const targets = resolved.length > 1 ? resolved : (knownMulti.length > 1 ? knownMulti : (proj ? [proj] : resolved));
-          if (targets.length) args.projects = targets;
-        } else if (proj) {
-          args.project = proj;
-        }
-        if (state.stateDir) args.state_dir = state.stateDir;
-        await invokeServerToolAndRender(tool, args, "Refreshing...", {
-          lane: inferToolLane(tool),
-          initiatedTab: state.activeTab
-        });
-        return;
-      }
-      if (!proj) {
-        showBanner("Enter a target project directory path first.", "danger");
-        return;
-      }
-      const extraArgs = {};
-      if (tool === "appsec_crosswalk" && asvsVer) extraArgs.asvs_version = asvsVer;
-      await runProjectTool(tool, proj, state.stateDir, extraArgs);
-    });
-
-    for (const btn of document.querySelectorAll("#controls button[data-tool]")) {
-      btn.addEventListener("click", async () => {
-        closeOpenMenus(null);
-        const tool = btn.getAttribute("data-tool");
+      try {
         if (tool === "appsec_ensure_engine") {
           await invokeServerToolAndRender(tool, { check_only: false }, "Provisioning engine...", {
             lane: inferToolLane(tool),
@@ -725,35 +752,95 @@
           });
           return;
         }
-        const proj = document.getElementById("project-input").value.trim();
-        if (proj && proj !== state.projectPath) {
-          syncProjectContext(proj, "");
+        const projInp = document.getElementById("project-input");
+        const proj = state.projectPath || (projInp ? projInp.value.trim() : "");
+        const asvsVer = refBtn.getAttribute("data-refresh-asvs");
+        const remFid = refBtn.getAttribute("data-refresh-fid");
+
+        if (tool === "appsec_remediate" && remFid && proj) {
+          await remediateFinding(remFid, state.tabData.scan);
+          return;
         }
-        const args = {};
-        if (tool === "appsec_portfolio") {
-          const resolved = typeof resolvePortfolioTargets === "function" ? resolvePortfolioTargets() : [];
-          const knownMulti = (state.portfolioTargets && state.portfolioTargets.length > 1)
-            ? state.portfolioTargets
-            : ((state.portfolioProjects && state.portfolioProjects.length > 1) ? state.portfolioProjects : []);
-          const targets = resolved.length > 1 ? resolved : (knownMulti.length > 1 ? knownMulti : (proj ? [proj] : resolved));
-          if (targets.length) args.projects = targets;
-        } else if (tool === "appsec_status") {
-          if (proj) args.project = proj;
-        } else {
-          if (!proj) {
-            showBanner("Enter a target project directory path first.", "danger");
+        if (tool === "appsec_portfolio" || tool === "appsec_status") {
+          const args = {};
+          if (tool === "appsec_portfolio") {
+            const resolved = typeof resolvePortfolioTargets === "function" ? resolvePortfolioTargets() : [];
+            const knownMulti = (state.portfolioTargets && state.portfolioTargets.length > 1)
+              ? state.portfolioTargets
+              : ((state.portfolioProjects && state.portfolioProjects.length > 1) ? state.portfolioProjects : []);
+            const targets = resolved.length > 1 ? resolved : (knownMulti.length > 1 ? knownMulti : (proj ? [proj] : resolved));
+            if (targets.length) args.projects = targets;
+          } else if (proj) {
+            args.project = proj;
+          }
+          if (state.stateDir) args.state_dir = state.stateDir;
+          await invokeServerToolAndRender(tool, args, "Refreshing...", {
+            lane: inferToolLane(tool),
+            initiatedTab: state.activeTab
+          });
+          return;
+        }
+        if (!proj) {
+          showBanner("Enter a target project directory path first.", "danger");
+          return;
+        }
+        const extraArgs = {};
+        if (tool === "appsec_crosswalk" && asvsVer) extraArgs.asvs_version = asvsVer;
+        await runProjectTool(tool, proj, state.stateDir, extraArgs);
+      } catch (err) {
+        showBanner("Refresh failed: " + ((err && err.message) || String(err)), "danger");
+      }
+    });
+
+    for (const btn of document.querySelectorAll("#controls button[data-tool]")) {
+      btn.addEventListener("click", async () => {
+        closeOpenMenus(null);
+        if (btn.disabled || state.inFlightCount > 0 || !state.hostCapabilities || !state.hostCapabilities.serverTools) return;
+        const tool = btn.getAttribute("data-tool");
+        if (!tool) return;
+        try {
+          if (tool === "appsec_ensure_engine") {
+            await invokeServerToolAndRender(tool, { check_only: false }, "Provisioning engine...", {
+              lane: inferToolLane(tool),
+              initiatedTab: state.activeTab
+            });
             return;
           }
-          args.project = proj;
-        }
-        if (state.stateDir) args.state_dir = state.stateDir;
-        const asvsVer = btn.getAttribute("data-asvs");
-        if (asvsVer) args.asvs_version = asvsVer;
+          const projInp = document.getElementById("project-input");
+          const proj = projInp ? projInp.value.trim() : "";
+          if (proj && proj !== state.projectPath) {
+            syncProjectContext(proj, "");
+          } else if (!proj && state.projectPath) {
+            state.stateDir = "";
+          }
+          const args = {};
+          if (tool === "appsec_portfolio") {
+            const resolved = typeof resolvePortfolioTargets === "function" ? resolvePortfolioTargets() : [];
+            const knownMulti = (state.portfolioTargets && state.portfolioTargets.length > 1)
+              ? state.portfolioTargets
+              : ((state.portfolioProjects && state.portfolioProjects.length > 1) ? state.portfolioProjects : []);
+            const targets = resolved.length > 1 ? resolved : (knownMulti.length > 1 ? knownMulti : (proj ? [proj] : resolved));
+            if (targets.length) args.projects = targets;
+          } else if (tool === "appsec_status") {
+            if (proj) args.project = proj;
+          } else {
+            if (!proj) {
+              showBanner("Enter a target project directory path first.", "danger");
+              return;
+            }
+            args.project = proj;
+          }
+          if (state.stateDir && (proj || !state.projectPath)) args.state_dir = state.stateDir;
+          const asvsVer = btn.getAttribute("data-asvs");
+          if (asvsVer) args.asvs_version = asvsVer;
 
-        await invokeServerToolAndRender(tool, args, "Running " + tool + "...", {
-          lane: inferToolLane(tool),
-          initiatedTab: state.activeTab
-        });
+          await invokeServerToolAndRender(tool, args, "Running " + tool + "...", {
+            lane: inferToolLane(tool),
+            initiatedTab: state.activeTab
+          });
+        } catch (err) {
+          showBanner("Tool run failed: " + ((err && err.message) || String(err)), "danger");
+        }
       });
     }
 
@@ -785,6 +872,7 @@
         startFreshnessTimer();
       }
     });
+    window.addEventListener("pagehide", stopFreshnessTimer);
     startFreshnessTimer();
 
     if (typeof ResizeObserver !== "undefined") {
@@ -796,28 +884,35 @@
     if (shortcutsBody && !shortcutsBody.hasAttribute("tabindex")) {
       shortcutsBody.setAttribute("tabindex", "0");
     }
+    syncInlineDisplayMode();
     syncFullscreenUi();
 
     sendRequest("ui/initialize", {
       appInfo: { name: "appsec-cockpit", version: "__APPSEC_VERSION__" },
       appCapabilities: {},
       protocolVersion: "2026-01-26"
-    }).then((res) => {
+    }, { timeoutMs: 15000 }).then((res) => {
       state._uiInitialized = true;
       if (res && res.hostCapabilities) state.hostCapabilities = res.hostCapabilities;
       if (res && res.hostContext) applyHostContext(res.hostContext);
       syncInlineDisplayMode();
       syncFullscreenUi();
       if (state.hostCapabilities && state.hostCapabilities.serverTools) {
-        document.getElementById("controls").classList.remove("hidden");
-        if (typeof loadUiPrefs === "function") loadUiPrefs();
-        if (typeof refreshHistoryDatalists === "function") refreshHistoryDatalists();
+        const controls = document.getElementById("controls");
+        if (controls) controls.classList.remove("hidden");
+        if (typeof loadUiPrefs === "function") loadUiPrefs({ allowActiveRoot: true });
+        if (typeof refreshHistoryDatalists === "function") refreshHistoryDatalists({ allowActiveRoot: true });
       }
       postRpc({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
       renderAll();
     }).catch((err) => {
-      setStatus("Init Failed", "warning");
-      showBanner((err && err.message) || "Host UI handshake failed; interactive actions disabled.", "warning");
+      syncInlineDisplayMode();
+      syncFullscreenUi();
+      const hasData = Object.keys(state.tabData || {}).some((k) => Boolean(state.tabData[k]));
+      if (!hasData && !state.isToolRunning && state.inFlightCount === 0) {
+        setStatus("Init Failed", "warning");
+        showBanner((err && err.message) || "Host UI handshake failed; interactive actions disabled.", "warning");
+      }
       renderAll();
     });
   }

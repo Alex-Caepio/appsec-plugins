@@ -71,7 +71,7 @@
       }
     };
     collectFrom(scanRef && scanRef.findings);
-    collectFrom(pageRef && pageRef.items);
+    if (pageRef && pageRef.kind !== "secret_receipts") collectFrom(pageRef.items);
 
     const uniqueFindings = Array.from(findingMap.entries());
     uniqueFindings.sort((a, b) => {
@@ -176,8 +176,10 @@
             const remWrap = unwrapRemediation((state.remediationView.activeKey && state.remediationByFindingId[state.remediationView.activeKey]) || state.tabData.remediation);
             const remInner = remWrap ? remWrap.inner : {};
             const selId = state.findingsView.selectedId || remInner.finding_id || "";
-            const ruleId = remInner.rule_id || "";
-            const file = remInner.target_file || "";
+            const useRem = !selId || selId === remInner.finding_id;
+            const selRec = !useRem && typeof findFindingRecordById === "function" ? findFindingRecordById(selId) : null;
+            const ruleId = useRem ? (remInner.rule_id || "") : (selRec ? (selRec.rule_id || selRec.ruleId || "") : "");
+            const file = useRem ? (remInner.target_file || "") : (selRec ? (selRec.file || selRec.path || "") : "");
             if (selId || (ruleId && file)) {
               verifyFixInWorkspace({ findingId: selId, ruleId, file, target: "work" });
             } else {
@@ -324,7 +326,7 @@
       },
       {
         category: "View",
-        label: "Toggle Diff Split/Wrap",
+        label: "Toggle Diff Split/Unified",
         subtitle: "Toggle unified vs split layout in Remediation Diff",
         keywords: "view toggle diff split unified layout",
         run: () => {
@@ -343,26 +345,26 @@
         run: () => {
           state.remediationView.wrapLines = state.remediationView.wrapLines === false;
           if (state._uiInitialized && typeof saveUiPrefs === "function") saveUiPrefs({ fields: ["wrapLines"] });
+          const wasDirty = Boolean(state.dirtyTabs && state.dirtyTabs.has("remediation"));
           if (state.activeTab !== "remediation") selectTab("remediation", { skipRender: true });
           const remEl = document.getElementById("tab-remediation");
           const splitGrid = remEl ? remEl.querySelector(".diff-split-grid") : null;
-          if (splitGrid && state.activeTab === "remediation" && typeof renderRemediation === "function") {
-            renderRemediation();
-            applyBusyState(state.inFlightCount > 0);
-            requestNotifySize();
-          } else {
-            const diffNodes = remEl ? remEl.querySelectorAll("pre.diff:not(.plain-pre)") : [];
-            if (diffNodes.length && state.activeTab === "remediation") {
-              for (const n of diffNodes) n.classList.toggle("diff-wrap", state.remediationView.wrapLines);
-              const wrapBtn = document.getElementById("toggle-diff-wrap-btn");
-              if (wrapBtn) {
-                wrapBtn.setAttribute("aria-pressed", state.remediationView.wrapLines ? "true" : "false");
-                wrapBtn.textContent = state.remediationView.wrapLines ? "Wrap: On" : "Wrap: Off";
-              }
+          const diffNodes = remEl ? remEl.querySelectorAll("pre.diff:not(.plain-pre)") : [];
+          if (wasDirty || splitGrid || !diffNodes.length) {
+            if (typeof renderAll === "function") renderAll();
+            else if (typeof renderRemediation === "function") {
+              renderRemediation();
+              applyBusyState(state.inFlightCount > 0);
               requestNotifySize();
-            } else if (typeof renderAll === "function") {
-              renderAll();
             }
+          } else {
+            for (const n of diffNodes) n.classList.toggle("diff-wrap", state.remediationView.wrapLines);
+            const wrapBtn = document.getElementById("toggle-diff-wrap-btn");
+            if (wrapBtn) {
+              wrapBtn.setAttribute("aria-pressed", state.remediationView.wrapLines ? "true" : "false");
+              wrapBtn.textContent = state.remediationView.wrapLines ? "Wrap: On" : "Wrap: Off";
+            }
+            requestNotifySize();
           }
           showToast("Diff wrap: " + (state.remediationView.wrapLines ? "On" : "Off"), "info");
         }
@@ -591,6 +593,11 @@
       } finally {
         state._pendingChainReturnFocus = null;
       }
+      if (!getActiveOpenDialog() && (!document.activeElement || document.activeElement === document.body || !isElementVisibleForFocus(document.activeElement))) {
+        restoreModalFocus(savedReturnFocus);
+      }
+    } else {
+      restoreModalFocus(savedReturnFocus);
     }
   }
 

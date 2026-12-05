@@ -1,5 +1,6 @@
   let toastTimer = null;
   let srClearTimer = null;
+  let srSeq = 0;
 
   const TEXT_COLLATOR = (typeof Intl !== "undefined" && typeof Intl.Collator === "function")
     ? new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
@@ -108,6 +109,7 @@
   function announceSr(text) {
     const sr = document.getElementById("sr-announcer");
     if (!sr) return;
+    const seq = ++srSeq;
     const msg = String(text || "").trim();
     if (srClearTimer) {
       clearTimeout(srClearTimer);
@@ -119,13 +121,13 @@
     }
     sr.textContent = "";
     const commit = () => {
-      if (sr.isConnected) sr.textContent = msg;
+      if (seq === srSeq && sr.isConnected) sr.textContent = msg;
     };
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(commit);
     else setTimeout(commit, 16);
     srClearTimer = setTimeout(() => {
       srClearTimer = null;
-      if (sr.isConnected && sr.textContent === msg) sr.textContent = "";
+      if (seq === srSeq && sr.isConnected && sr.textContent === msg) sr.textContent = "";
     }, 4000);
   }
 
@@ -218,7 +220,7 @@
 
   function isElementVisibleForFocus(el) {
     if (!el || !el.isConnected || el.disabled) return false;
-    if (el.closest && el.closest(".hidden, [hidden]")) return false;
+    if (el.closest && el.closest(".hidden, [hidden], [aria-hidden='true'], [inert]")) return false;
     if (el === document.body || el === document.documentElement) return false;
     const det = el.closest ? el.closest("details:not([open])") : null;
     if (det) {
@@ -366,12 +368,18 @@
   function debounce(fn, ms) {
     const delay = ms == null ? 180 : Number(ms);
     let timer = null;
+    let lastCtx = null;
+    let lastArgs = null;
     const debounced = function() {
-      const ctx = this;
-      const args = arguments;
+      lastCtx = this;
+      lastArgs = arguments;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
+        const ctx = lastCtx;
+        const args = lastArgs;
         timer = null;
+        lastCtx = null;
+        lastArgs = null;
         fn.apply(ctx, args);
       }, delay);
     };
@@ -380,12 +388,18 @@
         clearTimeout(timer);
         timer = null;
       }
+      lastCtx = null;
+      lastArgs = null;
     };
     debounced.flush = function() {
       if (timer) {
         clearTimeout(timer);
         timer = null;
-        fn.apply(null, arguments);
+        const ctx = lastCtx;
+        const args = arguments.length ? arguments : (lastArgs || []);
+        lastCtx = null;
+        lastArgs = null;
+        fn.apply(ctx, args);
       }
     };
     return debounced;
@@ -394,12 +408,36 @@
   function formatWithWbr(str, regex) {
     const raw = String(str == null ? "" : str);
     if (!raw) return "";
-    const escaped = esc(raw);
     let rx = regex instanceof RegExp ? regex : /[/.]/g;
-    if (!rx.global) {
-      rx = new RegExp(rx.source, rx.flags + "g");
+    const flags = rx.flags.includes("g") ? rx.flags : (rx.flags + "g");
+    rx = new RegExp(rx.source, flags);
+    let out = "";
+    let lastIdx = 0;
+    let m;
+    while ((m = rx.exec(raw)) !== null) {
+      if (m[0].length === 0) {
+        rx.lastIndex += 1;
+        continue;
+      }
+      out += esc(raw.slice(lastIdx, m.index)) + esc(m[0]) + "<wbr>";
+      lastIdx = m.index + m[0].length;
     }
-    return escaped.replace(rx, "$&<wbr>");
+    out += esc(raw.slice(lastIdx));
+    return out;
+  }
+
+  function buildSafeMarkdownFence(content, lang) {
+    const body = String(content == null ? "" : content);
+    const matches = body.match(/`{3,}/g);
+    let maxLen = 2;
+    if (matches) {
+      for (const m of matches) {
+        if (m.length > maxLen) maxLen = m.length;
+      }
+    }
+    const fence = "`".repeat(maxLen + 1);
+    const info = lang ? String(lang).trim() : "";
+    return fence + info + "\n" + body + (body.endsWith("\n") ? "" : "\n") + fence;
   }
 
   function ensureSearchHaystack(item, extraParts) {
@@ -736,7 +774,8 @@
     const sel = "a[href], button:not(:disabled), input:not(:disabled):not([type='hidden']), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex='-1'])";
     return Array.from(root.querySelectorAll(sel)).filter((el) => {
       if (el.disabled || el.getAttribute("aria-hidden") === "true") return false;
-      if (el.closest(".hidden, [hidden]")) return false;
+      if (el.tabIndex < 0 || String(el.getAttribute("tabindex") || "").trim() === "-1") return false;
+      if (el.closest(".hidden, [hidden], [aria-hidden='true'], [inert]")) return false;
       const det = el.closest("details:not([open])");
       if (det && el !== det.querySelector(":scope > summary")) return false;
       if (typeof window.getComputedStyle === "function") {
@@ -1038,7 +1077,7 @@
     const fillCls = pct === 0 ? "progress-fill zero-sliver" : ("progress-fill " + barCls);
     const aria = label || (pct.toFixed(0) + "%");
     return "<svg class='progress-track' viewBox='0 0 " + W + " " + H + "' width='100%' height='" + H + "' preserveAspectRatio='none' role='img' aria-label='" + esc(aria) + "'>" +
-      "<rect class='" + fillCls + "' x='0' y='0' width='" + drawW.toFixed(2) + "' height='" + H + "'></rect>" +
+      "<rect class='" + esc(fillCls) + "' x='0' y='0' width='" + drawW.toFixed(2) + "' height='" + H + "'></rect>" +
     "</svg>";
   }
 
