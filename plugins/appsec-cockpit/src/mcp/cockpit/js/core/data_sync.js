@@ -101,6 +101,66 @@
     return gateObj === state.tabData.gate && gateObj.exit_code === 0;
   }
 
+  const VERIFY_FIX_OPEN_STATUSES = new Set([
+    "open",
+    "still_open",
+    "still-open",
+    "unfixed",
+    "not_fixed",
+    "not-fixed",
+    "fail",
+    "failed",
+    "vulnerable",
+    "reintroduced",
+    "reopened",
+    "regressed",
+    "partial",
+    "blocked",
+    "error",
+    "unverified",
+    "incomplete"
+  ]);
+
+  function resolveVerifyFixOutcome(vf) {
+    if (!vf || typeof vf !== "object") {
+      return {
+        closed: false,
+        verdictClosed: false,
+        verdict: "open",
+        toastText: "Fix still open",
+        toastKind: "warning"
+      };
+    }
+    const flags = [vf.verified_fixed, vf.closed_structurally, vf.verified, vf.closed];
+    const hasExplicitFalse = flags.some((v) => v === false);
+    const hasExplicitTrue = flags.some((v) => v === true);
+    const hasExplicitFlag = flags.some((v) => typeof v === "boolean");
+    const closed = hasExplicitFalse
+      ? false
+      : (hasExplicitFlag ? hasExplicitTrue : vf.exit_code === 0);
+    const rawVerdict = vf.closure_status || vf.verdict || vf.status || "";
+    const rawLow = String(rawVerdict).trim().toLowerCase();
+    const explicitOpenStatus = VERIFY_FIX_OPEN_STATUSES.has(rawLow);
+    const isReintroduced = Boolean(vf.reintroduced) || rawLow === "reintroduced";
+    const verdictClosed = Boolean(closed && !isReintroduced && !explicitOpenStatus && vf.ok !== false);
+    const verdict = rawVerdict || (isReintroduced ? "reintroduced" : (closed ? "closed" : "open"));
+    let toastText = "Fix verified closed";
+    let toastKind = "success";
+    if (!verdictClosed) {
+      toastKind = "warning";
+      if (isReintroduced) {
+        toastText = "Fix reintroduced";
+      } else if (typeof vf.exit_code === "number" && vf.exit_code !== 0) {
+        toastText = "Fix still open (exit " + vf.exit_code + ")";
+      } else if (vf.ok === false && !hasExplicitFalse && !explicitOpenStatus) {
+        toastText = "Fix verification failed";
+      } else {
+        toastText = "Fix still open";
+      }
+    }
+    return { closed, verdictClosed, verdict, toastText, toastKind };
+  }
+
   function normalizeAsvsVersion(raw) {
     const v = String(raw || "").trim().toLowerCase();
     if (v === "4" || v === "4.0" || v === "v4" || v === "asvs_v4") return "asvs_v4";
@@ -1419,8 +1479,8 @@
 
       if (isVerifyFix) {
         restorePostureStatus();
-        const closed = parsed.verified_fixed === true || parsed.closed_structurally === true || parsed.verified === true || parsed.closed === true || parsed.exit_code === 0;
-        showToast(closed ? "Fix verified closed" : "Fix still open (exit 2)", closed ? "success" : "warning");
+        const vfOutcome = resolveVerifyFixOutcome(parsed);
+        showToast(vfOutcome.toastText, vfOutcome.toastKind);
       } else if (isThreatIntel || isCiInit || isEnsureEngine || isThreatModel) {
         restorePostureStatus();
       } else if (parsed.blocked === true || parsed.exit_code === 2 || gateDecisionClass(parsed.decision) === "danger") {

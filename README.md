@@ -349,7 +349,7 @@ Hook manifests ([plugins/appsec-cockpit/hooks/hooks.json](plugins/appsec-cockpit
 | --- | :---: | :---: | :---: | --- |
 | `SessionStart` | `session-start` | `session-start` | `session-start` | Advertises active external `$APPSEC_STATE_DIR` and read-only target custody context cleanly when AppSec state exists. |
 | `UserPromptSubmit` | `user-prompt` | `user-prompt` | — (uses always-on `rules/AGENTS.md`) | Injects concise boundary reminder per user prompt only when a legacy `.appsec-audit` directory exists inside the target repository (`SessionStart` advertises external `$APPSEC_STATE_DIR`). |
-| `PreToolUse` (Shell / Bash) | `pre-bash` (`^(Bash)$`) | `pre-bash` (`^(Bash\|exec_command\|shell\|shell_command\|local_shell\|write_stdin\|terminal\|command)$`) | `pre-bash` (`^(run_command\|send_command_input\|manage_task)$`) | Denies raw credential exfiltration (including quoted subshells, wrapper flags, here-strings, piped interpreters, globs, and PowerShell `-enc` payloads) and commands writing AppSec state into `--project`. |
+| `PreToolUse` (Shell / Bash) | `pre-bash` (`^(Bash)$`) | `pre-bash` (`^(Bash\|exec_command\|shell\|shell_command\|local_shell\|write_stdin\|terminal\|command)$`) | `pre-bash` (`^(run_command\|run_workflow\|send_command_input\|manage_task)$`) | Denies raw credential exfiltration (including quoted subshells, wrapper flags, here-strings, piped interpreters, globs, and PowerShell `-enc` payloads) and commands writing AppSec state into `--project`. |
 | `PreToolUse` (Read / Search) | `pre-read-edit` (`^(Read\|Grep\|Glob)$`) | `pre-read-edit` (`^(Read\|Grep\|Glob\|read_file\|grep_search\|find_by_name\|view_file\|view_file_outline\|view_code_item\|grep_files\|find_files\|list_dir)$`) | `pre-read-edit` (`^(read_file\|view_file\|view_file_outline\|view_code_item\|grep_search\|find_by_name\|list_dir)$`) | Denies direct reads/searches targeting `.ssh`/`.aws`/`.docker`/`.kube` and raw `.env*`, `*.pem` (non-public/private keys), `*.key`, `credentials.json`, and related credential files (canonicalizing symlinks and `file://` URIs), while allowing `.env.example`/templates and verified public certs. |
 | `PreToolUse` (Write / Edit) | `pre-write-edit` (`^(Write\|Edit\|MultiEdit\|NotebookEdit)$`) | `pre-write-edit` (`^(Edit\|MultiEdit\|Write\|NotebookEdit\|apply_patch\|write_file\|edit_file\|multi_edit\|notebook_edit)$`) | `pre-write-edit` (`^(write_to_file\|write_file\|replace_file_content\|edit_file\|multi_replace_file_content\|notebook_edit)$`) | Blocks both writes inside repo audit state paths across all `workspacePaths` and direct writes/edits to sensitive secret files, while permitting artifacts under external `$APPSEC_STATE_DIR`. |
 
@@ -403,7 +403,7 @@ appsec-plugins/
 │   ├── .gitignore / LICENSE / README.md
 │   ├── src/                                   # Rust MCP server (18 tools: 14 model + 4 UI-only + ui:// MCP App), tri-host hooks & engine locator
 │   │   └── mcp/cockpit/                       # Modular MCP App UI (`shell.html`, `styles.css`, `js/core/*.js`, `js/diff.js`, `js/tabs/*.js`, `js/init.js` — 13 JS modules)
-│   └── tests/                                 # `plugin_contracts.rs` & zero-Node `cockpit_js_tests.py` (44 headless Chromium suites: 39 unit + 5 iframe host harness + assembled shell smoke across all 13 modules)
+│   └── tests/                                 # `plugin_contracts.rs` & zero-Node `cockpit_js_tests.py` (51 headless Chromium suites: 43 unit + 8 iframe host harness + assembled shell smoke across all 13 modules)
 ├── .gitignore
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md

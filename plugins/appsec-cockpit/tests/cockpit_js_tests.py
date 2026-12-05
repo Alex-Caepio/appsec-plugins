@@ -2682,6 +2682,67 @@ JS_TEST_SUITE = r"""
     assertEq(auVfCall.arguments.project, "/workspace/au-proj", "triggerVerifyFixFormRun includes project parameter");
   });
 
+  await test("data_sync.js: appsec_verify_fix immediate toast honors explicit false, reintroduced, ok=false, and open status over exit_code===0", () => {
+    resetHarnessState();
+    const toastEl = document.getElementById("ui-toast");
+    const runVerifyToast = (payload, toolName) => {
+      applyToolResult({ structuredContent: payload }, toolName);
+      return {
+        text: toastEl.textContent,
+        cls: toastEl.className,
+        isSuccess: toastEl.classList.contains("success"),
+        isWarning: toastEl.classList.contains("warning")
+      };
+    };
+
+    const base = { project: "/workspace/vf-toast", rule_id: "r.sqli", file: "src/app.py", exit_code: 0 };
+    for (const [label, extra] of [
+      ["verified_fixed=false", { verified_fixed: false }],
+      ["closed_structurally=false", { closed_structurally: false }],
+      ["verified=false", { verified: false }],
+      ["closed=false", { closed: false }],
+      ["mixed verified_fixed=true closed=false", { verified_fixed: true, closed: false }],
+      ["reintroduced=true", { reintroduced: true }],
+      ["reintroduced=true with verified_fixed=true", { verified_fixed: true, reintroduced: true }],
+      ["ok=false", { ok: false }],
+      ["ok=false with verified_fixed=true", { verified_fixed: true, ok: false }]
+    ]) {
+      const res = runVerifyToast(Object.assign({}, base, extra), "appsec_verify_fix");
+      assertTrue(
+        res.text !== "Fix verified closed" && !res.text.toLowerCase().includes("verified closed"),
+        label + " must not emit 'Fix verified closed' toast (got: " + res.text + ")"
+      );
+      assertTrue(res.isWarning && !res.isSuccess, label + " emits warning toast");
+    }
+
+    const reintroRes = runVerifyToast(Object.assign({}, base, { reintroduced: true }), "appsec_verify_fix");
+    assertTrue(reintroRes.text.toLowerCase().includes("reintroduced"), "reintroduced=true toast mentions reintroduced");
+
+    for (const st of ["open", "still_open", "unfixed", "failed", "reintroduced", "not_fixed", "reopened", "partial", "blocked", "error"]) {
+      const res = runVerifyToast(Object.assign({}, base, { closure_status: st }), "appsec_verify_fix");
+      assertTrue(
+        res.text !== "Fix verified closed" && !res.text.toLowerCase().includes("verified closed"),
+        "open status '" + st + "' with exit_code===0 must not emit 'Fix verified closed' (got: " + res.text + ")"
+      );
+      assertTrue(res.isWarning && !res.isSuccess, "open status '" + st + "' emits warning toast");
+    }
+
+    const untaggedRes = runVerifyToast(Object.assign({}, base, { verified_fixed: false }));
+    assertTrue(untaggedRes.text !== "Fix verified closed" && untaggedRes.isWarning, "untagged verify_fix verified_fixed=false emits warning toast");
+
+    const exit2Res = runVerifyToast({ project: "/workspace/vf-toast", rule_id: "r.sqli", file: "src/app.py", exit_code: 2, ok: false, verified_fixed: false }, "appsec_verify_fix");
+    assertEq(exit2Res.text, "Fix still open (exit 2)", "exit_code=2 preserves 'Fix still open (exit 2)' toast");
+    assertTrue(exit2Res.isWarning, "exit_code=2 emits warning toast");
+
+    const closedFlagRes = runVerifyToast(Object.assign({}, base, { verified_fixed: true }), "appsec_verify_fix");
+    assertEq(closedFlagRes.text, "Fix verified closed", "verified_fixed=true emits 'Fix verified closed'");
+    assertTrue(closedFlagRes.isSuccess, "verified_fixed=true emits success toast");
+
+    const closedExit0Res = runVerifyToast(Object.assign({}, base), "appsec_verify_fix");
+    assertEq(closedExit0Res.text, "Fix verified closed", "uncontradicted exit_code===0 emits 'Fix verified closed'");
+    assertTrue(closedExit0Res.isSuccess, "uncontradicted exit_code===0 emits success toast");
+  });
+
   } catch (fatalErr) {
     recordFail("Test runner fatal", fatalErr);
   } finally {

@@ -30,7 +30,7 @@ cargo fmt --manifest-path plugins/appsec-cockpit/Cargo.toml --check
 cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked
 
-# 2. Zero-Node headless Chromium JS unit & integration tests across shell.html + styles.css + all 13 JS modules (44 suites: 39 unit + 5 iframe)
+# 2. Zero-Node headless Chromium JS unit & integration tests across shell.html + styles.css + all 13 JS modules (51 suites: 43 unit + 8 iframe)
 #    (skips cleanly without --require-browser if Chromium/Chrome is absent)
 python3 -B plugins/appsec-cockpit/tests/cockpit_js_tests.py --require-browser --verbose
 
