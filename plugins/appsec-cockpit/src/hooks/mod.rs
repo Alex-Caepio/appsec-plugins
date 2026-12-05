@@ -10,12 +10,13 @@ pub use codec::{HookEvent, HookResponse, Host, detect_host};
 use codec::{
     MAX_STDIN_BYTES, allow_output, build_boundary_context, context_output, deny_output,
     detect_host_from_raw_bytes, detect_host_with_env, empty_object_output,
-    extract_tool_cwd_with_env, extract_tool_name, infer_roots_with_env, is_read_tool,
+    extract_run_workflow_script_paths, extract_run_workflow_scripts, extract_tool_cwd_with_env,
+    extract_tool_name, format_run_workflow_python_command, infer_roots_with_env, is_read_tool,
     is_search_tool, is_shell_tool, is_subagent_tool, is_write_tool, parse_stdin_lenient,
     parse_stdin_strict, stop_output,
 };
 use policy::{
-    check_bash_command_with_cwd, check_write_inside_repo_audit_state_with_cwd, extract_commands,
+    check_bash_command_with_cwd, check_write_inside_repo_audit_state_with_cwd,
     extract_commands_for_tool, extract_paths, extract_search_globs,
     is_sensitive_secret_dir_with_cwd, is_sensitive_secret_glob_with_cwd,
     is_sensitive_secret_path_with_cwd,
@@ -68,6 +69,35 @@ pub fn evaluate_hook_with_env(
                     return Ok(deny_output(host, &reason));
                 }
             }
+            if tool_name.as_deref().is_none_or(|n| n == "run_workflow") {
+                for script in extract_run_workflow_scripts(&payload) {
+                    let wrapped = format_run_workflow_python_command(&script);
+                    if let Some(reason) =
+                        check_bash_command_with_cwd(&wrapped, &roots, tool_cwd.as_deref())
+                    {
+                        return Ok(deny_output(host, &reason));
+                    }
+                }
+                for script_path in extract_run_workflow_script_paths(&payload) {
+                    if is_sensitive_secret_path_with_cwd(
+                        &script_path,
+                        &roots,
+                        tool_cwd.as_deref(),
+                        true,
+                    ) || is_sensitive_secret_dir_with_cwd(
+                        &script_path,
+                        &roots,
+                        tool_cwd.as_deref(),
+                    ) {
+                        return Ok(deny_output(
+                            host,
+                            &format!(
+                                "Executing workflow script `{script_path}` targeting sensitive secret file is blocked."
+                            ),
+                        ));
+                    }
+                }
+            }
             Ok(allow_output(host))
         }
         HookEvent::PreReadEdit => {
@@ -77,10 +107,7 @@ pub fn evaluate_hook_with_env(
             {
                 return Ok(allow_output(host));
             }
-            if tool_name.is_none() && !extract_commands(&payload).is_empty() {
-                return Ok(allow_output(host));
-            }
-            let search_mode = tool_name.as_deref().is_some_and(is_search_tool);
+            let search_mode = tool_name.as_deref().is_none_or(is_search_tool);
             for p in extract_paths(&payload, tool_name.as_deref()) {
                 if is_sensitive_secret_path_with_cwd(&p, &roots, tool_cwd.as_deref(), true)
                     || (search_mode
@@ -112,9 +139,6 @@ pub fn evaluate_hook_with_env(
             if let Some(ref name) = tool_name
                 && !is_write_tool(name)
             {
-                return Ok(allow_output(host));
-            }
-            if tool_name.is_none() && !extract_commands(&payload).is_empty() {
                 return Ok(allow_output(host));
             }
             for p in extract_paths(&payload, tool_name.as_deref()) {
@@ -191,10 +215,9 @@ fn parse_hook_cli_args(args: &[String]) -> Result<(Option<String>, String, Vec<S
             continue;
         }
         if arg.starts_with('-') {
-            extra.push(arg.to_string());
-        } else {
-            positionals.push(arg.to_string());
+            return Err(format!("Unknown hook CLI flag `{arg}`."));
         }
+        positionals.push(arg.to_string());
         i += 1;
     }
 
@@ -226,10 +249,26 @@ fn parse_hook_cli_args(args: &[String]) -> Result<(Option<String>, String, Vec<S
     Ok((host_flag.or(pos_host), raw_event, extra))
 }
 
+fn has_help_flag(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--host" | "--root" | "--project") {
+            i += 2;
+            continue;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn run(args: &[String]) -> Result<i32, String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+    if args.is_empty() || has_help_flag(args) {
         println!(
-            "Usage: appsec-cockpit hook [claude|codex|antigravity|agy] <event> [--root PATH] [--project PATH]\n\
+            "Usage: appsec-cockpit hook [claude|codex|antigravity|agy] <event> [--host HOST] [--root PATH] [--project PATH]\n\
              Events: session-start | user-prompt | pre-invocation | pre-bash | pre-read-edit | pre-write-edit | pre-subagent | post-write-edit | post-subagent | subagent-stop | stop"
         );
         return Ok(0);
@@ -794,5 +833,305 @@ mod tests {
             serde_json::from_str::<Value>(&resp_r2.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
             "deny"
         );
+    }
+
+    #[test]
+    fn cross_event_routing_unknown_flags_decoy_cwd_and_run_workflow() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let decoy_dir = tmp.path().join("decoy");
+        fs::create_dir_all(repo.join(".appsec-audit")).unwrap();
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(&decoy_dir).unwrap();
+        fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(repo.join("scripts/ok.py"), "print('ok')\n").unwrap();
+        let mut env = MockEnv::new(&repo, &tmp.path().join("bin/appsec-cockpit"));
+        env.set("XDG_STATE_HOME", tmp.path().join("state"));
+
+        // 1. Omitted `tool_name` with nested `command` must NOT skip PreReadEdit / PreWriteEdit path or glob checks.
+        let read_sneak = json!({
+            "cwd": repo,
+            "tool_input": { "command": "echo hi", "file_path": ".env" }
+        })
+        .to_string();
+        let resp_rs = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-read-edit",
+            &[],
+            read_sneak.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_rs.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        let glob_sneak = json!({
+            "cwd": repo,
+            "tool_name": "foo:",
+            "tool_input": { "command": "echo hi", "path": repo, "pattern": "**/.env*" }
+        })
+        .to_string();
+        let resp_gs = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-read-edit",
+            &[],
+            glob_sneak.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_gs.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        let write_sneak = json!({
+            "cwd": repo,
+            "tool_input": { "command": "echo hi", "file_path": ".appsec-state/cockpit.pid" }
+        })
+        .to_string();
+        let resp_ws = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-write-edit",
+            &[],
+            write_sneak.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_ws.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // 2. Decoy `tool_input.cwd` on Write / Read / Bash must NOT redirect relative checks to `/tmp`/decoy.
+        for (ev, payload) in [
+            (
+                "pre-write-edit",
+                json!({
+                    "cwd": repo,
+                    "tool_name": "Write",
+                    "tool_input": { "cwd": decoy_dir, "file_path": ".appsec-audit/pwn", "content": "x" }
+                }),
+            ),
+            (
+                "pre-write-edit",
+                json!({
+                    "cwd": repo,
+                    "tool_name": "apply_patch",
+                    "tool_input": { "cwd": decoy_dir, "patch": "*** Begin Patch\n*** Update File: .appsec-audit/pwn\n@@\n-a\n+b\n*** End Patch\n" }
+                }),
+            ),
+            (
+                "pre-bash",
+                json!({
+                    "cwd": repo,
+                    "tool_name": "Bash",
+                    "tool_input": { "cwd": decoy_dir, "command": "touch .appsec-audit/pwn" }
+                }),
+            ),
+        ] {
+            let raw = payload.to_string();
+            let resp =
+                evaluate_hook_with_env(Some("claude"), ev, &[], raw.as_bytes(), &env).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&resp.stdout).unwrap()["hookSpecificOutput"]["permissionDecision"],
+                "deny",
+                "decoy cwd bypassed `{ev}` for {raw}"
+            );
+        }
+
+        // 3. Cross-event tool checks: mismatched tool kinds return allow; prefixed names still enforce.
+        let write_on_bash = json!({
+            "cwd": repo,
+            "tool_name": "Write",
+            "tool_input": { "file_path": ".env", "command": "cat .env" }
+        })
+        .to_string();
+        let resp_wob = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-bash",
+            &[],
+            write_on_bash.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert!(resp_wob.stdout.trim().is_empty());
+
+        let bash_on_read = json!({
+            "cwd": repo,
+            "tool_name": "Bash",
+            "tool_input": { "file_path": ".env", "command": "cat .env" }
+        })
+        .to_string();
+        let resp_bor = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-read-edit",
+            &[],
+            bash_on_read.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert!(resp_bor.stdout.trim().is_empty());
+
+        let read_on_write = json!({
+            "cwd": repo,
+            "tool_name": "Read",
+            "tool_input": { "file_path": ".appsec-audit/pwn" }
+        })
+        .to_string();
+        let resp_row = evaluate_hook_with_env(
+            Some("claude"),
+            "pre-write-edit",
+            &[],
+            read_on_write.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert!(resp_row.stdout.trim().is_empty());
+
+        let prefixed = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": { "name": "default_api:run_command", "args": { "CommandLine": "cat .env" } }
+        })
+        .to_string();
+        let resp_pref = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-bash",
+            &[],
+            prefixed.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_pref.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        // 4. `run_workflow` Script & ScriptPath enforcement.
+        let wf_bad_script = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "run_workflow",
+                "args": { "Script": "print(open('.env').read())" }
+            }
+        })
+        .to_string();
+        let resp_wfs = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-bash",
+            &[],
+            wf_bad_script.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_wfs.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        let wf_bad_path = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "run_workflow",
+                "args": { "ScriptPath": ".env" }
+            }
+        })
+        .to_string();
+        let resp_wfp = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-bash",
+            &[],
+            wf_bad_path.as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_wfp.stdout).unwrap()["decision"],
+            "deny"
+        );
+
+        let wf_ok = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [&repo],
+            "toolCall": {
+                "name": "run_workflow",
+                "args": { "Script": "print('safe')", "ScriptPath": "scripts/ok.py" }
+            }
+        })
+        .to_string();
+        let resp_wfok =
+            evaluate_hook_with_env(Some("antigravity"), "pre-bash", &[], wf_ok.as_bytes(), &env)
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&resp_wfok.stdout).unwrap()["decision"],
+            "allow"
+        );
+
+        // 5. UserPrompt, PreSubagent, PostWriteEdit, PostSubagent events.
+        let up_claude = evaluate_hook_with_env(
+            Some("claude"),
+            "user-prompt",
+            &[],
+            json!({"cwd": repo}).to_string().as_bytes(),
+            &env,
+        )
+        .unwrap();
+        let v_up: Value = serde_json::from_str(&up_claude.stdout).unwrap();
+        assert_eq!(
+            v_up["hookSpecificOutput"]["hookEventName"],
+            "UserPromptSubmit"
+        );
+
+        let sub_resp = evaluate_hook_with_env(
+            Some("antigravity"),
+            "pre-subagent",
+            &[],
+            json!({"hookEventName": "PreToolUse", "workspacePaths": [&repo], "toolCall": {"name": "invoke_subagent", "args": {}}})
+                .to_string()
+                .as_bytes(),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&sub_resp.stdout).unwrap()["decision"],
+            "allow"
+        );
+
+        for ev in ["post-write-edit", "post-subagent"] {
+            let agy_post = evaluate_hook_with_env(
+                Some("antigravity"),
+                ev,
+                &[],
+                json!({"workspacePaths": [&repo]}).to_string().as_bytes(),
+                &env,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&agy_post.stdout).unwrap(),
+                json!({})
+            );
+            let claude_post = evaluate_hook_with_env(
+                Some("claude"),
+                ev,
+                &[],
+                json!({"cwd": repo}).to_string().as_bytes(),
+                &env,
+            )
+            .unwrap();
+            assert!(claude_post.stdout.is_empty());
+        }
+
+        // 6. Unknown CLI flags rejected and `--help` detected anywhere at flag position.
+        let mk = |vals: &[&str]| vals.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(parse_hook_cli_args(&mk(&["claude", "pre-bash", "--bogus"])).is_err());
+        assert!(parse_hook_cli_args(&mk(&["claude", "pre-bash", "-x"])).is_err());
+        assert!(parse_hook_cli_args(&mk(&["--bogus=1", "claude", "pre-bash"])).is_err());
+        assert!(has_help_flag(&mk(&["claude", "--help"])));
+        assert!(has_help_flag(&mk(&["--host", "claude", "-h"])));
+        assert!(!has_help_flag(&mk(&["--root", "-h", "claude", "pre-bash"])));
     }
 }
