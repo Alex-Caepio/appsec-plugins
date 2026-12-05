@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "appsec-cockpit",
-      "description": "Read-only polyglot AppSec Cockpit for Claude Code, Codex CLI, and Antigravity: 18 MCP tools (14 model + 4 app-only UI helpers), built-in Cockpit MCP App UI (ui://appsec-cockpit/cockpit.html), OWASP ASVS 4.0/5.0, Top 10:2021, API Top 10:2023, LLM Top 10, 5-family MCP red-team, OCI/ELF & IaC/CI-CD audits, KEV/EPSS/VEX PR differential gate, sandboxed remediation with DSSE closure attestations, and multi-repo portfolio rollup.",
+      "description": "Read-only polyglot AppSec Cockpit for Claude Code, Codex CLI, and Antigravity: 18 MCP tools (14 model + 4 app-only UI helpers) + Cockpit MCP App resource (ui://appsec-cockpit/cockpit.html; rendered natively in MCP App hosts such as Antigravity) on main ([Unreleased]), OWASP ASVS 4.0/5.0, Top 10:2021, API Top 10:2023, LLM Top 10, 5-family MCP red-team, OCI/ELF & IaC/CI-CD audits, KEV/EPSS/VEX PR differential gate, sandboxed remediation with DSSE closure attestations, and multi-repo portfolio rollup. Note: prebuilt v0.1.1 linux-x86_64 binaries ship the legacy 14-tool surface without the built-in MCP App UI; build from source (cargo build --release --locked) for main features.",
       "version": "0.1.1",
       "author": {
         "name": "Alex-Caepio",

@@ -102,7 +102,7 @@ Aggregates AppSec posture across standalone or monorepo projects (`Repositories`
   - Maps findings and proofs across **OWASP Top 10:2021**, **API Top 10:2023**, **ASVS 4.0** & **5.0**, **WSTG**, **NIST SSDF**, **PCI-DSS v4.0**, **SOC 2**, and **ISO/IEC 27001:2022**.
   - **CISA KEV**, **FIRST EPSS**, and **OSV** synchronization with severity SLA enforcement and PR/CI gating (`appsec gate` returning exit code `2` on policy breach), plus ready-to-use GitHub Actions and GitLab CI workflows (`appsec ci-init` / `appsec_ci_init`).
 - **Closed-Loop Remediation & Cryptographic DSSE Attestations**:
-  - Generates branchless unified fix diffs, verifies sink closure in a detached temporary sandbox copy in external `$APPSEC_STATE_DIR`, signs **Ed25519 DSSE / in-toto** closure & portfolio attestations, and renders visual split-pane diffs and remediation telemetry directly inside the built-in Cockpit MCP App UI (`infra-engine appsec` CLI).
+  - Generates branchless unified fix diffs via `infra-engine appsec`, verifies sink closure in a detached temporary sandbox copy in external `$APPSEC_STATE_DIR`, signs **Ed25519 DSSE / in-toto** closure & portfolio attestations, and renders visual split-pane diffs and remediation telemetry directly inside the built-in Cockpit MCP App UI.
   - Post-audit developer-approved patch application, test verification, and PR handoff workflows are documented separately in the skills (`references/`) after explicit user consent.
 
 ---
@@ -111,8 +111,8 @@ Aggregates AppSec posture across standalone or monorepo projects (`Repositories`
 
 > **Important (`v0.1.1` Release vs. `main` `[Unreleased]` Source Builds)**:
 > - Prebuilt `v0.1.1` binaries (`linux-x86_64`) and `appsec-cockpit-antigravity.zip` provide the **legacy 14-tool surface without the built-in MCP App UI** (`appsec_threat_model`, `appsec_ui_*`, and `ui://appsec-cockpit/cockpit.html` are `[Unreleased]` on `main`).
-> - Thin Git installs (`claude plugin install`, `codex plugin add`, `agy plugin install .../tree/main/...`) pull `main` manifests/skills while `run-appsec-cockpit` downloads `v0.1.1` on `linux-x86_64` unless a local `target/release/appsec-cockpit` exists, and `PreToolUse` hooks enforce fail-closed checks without running `cargo build`.
-> - **For `main` (`[Unreleased]`) 18-tool + built-in Cockpit UI features (or non-`linux-x86_64` hosts)**, build from source before opening a session: `cargo build --release --locked` (or `./antigravity/build-antigravity.sh --install --dist-dir ./dist` for Antigravity) and pre-warm with `<plugin-root>/scripts/run-appsec-cockpit status`.
+> - Thin Git installs (`claude plugin install`, `codex plugin add`, `agy plugin install .../tree/main/...`) pull `main` manifests/skills while `run-appsec-cockpit` downloads `v0.1.1` on `linux-x86_64` unless a local `target/release/appsec-cockpit` exists; hook runs (`SessionStart`, `UserPromptSubmit`, and `PreToolUse`) skip `cargo build`, and `PreToolUse` fails closed with deny JSON until a verified binary exists.
+> - **For `main` (`[Unreleased]`) 18-tool + built-in Cockpit UI features (or non-`linux-x86_64` hosts)**, build from source before opening a session: `cargo build --release --locked` (or `./antigravity/build-antigravity.sh --install --dist-dir ./dist` for Antigravity, adding `--infra-engine-bin /path/to/infra-engine` / `APPSEC_INFRA_ENGINE` or `--allow-path-fallback` on offline or non-`linux-x86_64` hosts because `infra-engine` has no published non-`linux-x86_64` release archive and `$PATH` is skipped by default) and pre-warm with `<plugin-root>/scripts/run-appsec-cockpit status`.
 
 ### 1. Claude Code
 
@@ -167,7 +167,7 @@ agy plugin install https://github.com/Alex-Caepio/appsec-plugins/tree/main/antig
 agy plugin list
 ```
 
-> **`main` (`[Unreleased]`) 18-Tool + Built-In UI & Non-`linux-x86_64` Platforms (`linux-aarch64`, `darwin-arm64`, `darwin-x86_64`)**: Build and install locally from a git clone via `./antigravity/build-antigravity.sh --install --dist-dir ./dist` (auto-compiles `appsec-cockpit` via `cargo build --release --locked` and packages a matching `infra-engine`), or set `APPSEC_COCKPIT_BIN` and `APPSEC_INFRA_ENGINE`.
+> **`main` (`[Unreleased]`) 18-Tool + Built-In UI & Non-`linux-x86_64` Platforms (`linux-aarch64`, `darwin-arm64`, `darwin-x86_64`)**: Build and install locally from a git clone via `./antigravity/build-antigravity.sh --install --dist-dir ./dist` (auto-compiles `appsec-cockpit` via `cargo build --release --locked` and resolves `infra-engine` via `ensure-engine` on online `linux-x86_64` hosts; on **offline** or **non-`linux-x86_64`** hosts — where no prebuilt `infra-engine` release checksum/archive is published and `$PATH` is skipped by default — pass `--infra-engine-bin /path/to/infra-engine` / `APPSEC_INFRA_ENGINE`, stage a matching tarball + `SHA256SUMS.txt` in `dist/` or the cache, or pass `--allow-path-fallback`), or set `APPSEC_COCKPIT_BIN` and `APPSEC_INFRA_ENGINE`.
 
 Or perform a clean archive install/upgrade using the self-contained offline `.zip` bundle from GitHub Release `v0.1.1` (**`linux-x86_64`**, legacy **14-tool** surface without the built-in MCP App UI; includes prebuilt `bin/appsec-cockpit`, `bin/infra-engine`, and `bin/SHA256SUMS.txt`; prefer `./antigravity/build-antigravity.sh --install` on a local clone for `main`'s 18-tool + built-in UI features, or replace the target directory cleanly so stale files from older versions are removed):
 
@@ -185,6 +185,7 @@ Validate or build/install cleanly from a local clone (see [`antigravity/README.m
 ```bash
 python3 scripts/check-manifests.py
 python3 scripts/sync-skills.py --check
+# Add `--infra-engine-bin /path/to/infra-engine` (or `--allow-path-fallback`) on offline or non-linux-x86_64 hosts:
 ./antigravity/build-antigravity.sh --install --dist-dir ./dist
 agy plugin list
 ```
@@ -195,7 +196,7 @@ When installed from Git (Claude Code / Codex CLI / Antigravity source install), 
 
 | Order (`run-appsec-cockpit`) | Target / Source | Behavior |
 | :---: | --- | --- |
-| 1 | `APPSEC_COCKPIT_BIN` | Executes explicit `APPSEC_COCKPIT_BIN` override directly. |
+| 1 | `APPSEC_COCKPIT_BIN` | Runs non-symlink (`! -L`) explicit override after checking host `uname -s`/`uname -m` compatibility and optional `.sha256` sidecar (if present). |
 | 2 | Bundled `./bin/appsec-cockpit` | Runs non-symlink (`! -L`) bundled binary after verifying host `uname -s`/`uname -m` compatibility and sidecar `.sha256` / `bin/SHA256SUMS.txt` digest. |
 | 3 | Source-checkout `target/release/appsec-cockpit` | When `Cargo.toml` is present and the non-symlink binary matches host OS/arch, prefers local `target/release/appsec-cockpit` over cached/Release binaries (auto-rebuilding via `cargo build --release --locked` when stale only on non-hook runs with `CARGO_PKG_NAME` unset). |
 | 4 | `$XDG_DATA_HOME/appsec-cockpit/v0.1.1/bin/` | Reuses non-symlink cached binary (`~/.local/share/appsec-cockpit/v0.1.1/bin/appsec-cockpit`) with mandatory `.sha256` sidecar verification. |
@@ -218,6 +219,7 @@ Useful environment overrides:
 - `APPSEC_INFRA_ENGINE` — path to an existing `infra-engine` executable.
 - `APPSEC_COCKPIT_APP_HTML` — optional path to a regular, non-symlink assembled HTML file (with non-symlink parent directories, opened with `O_NOFOLLOW`) overriding the embedded MCP App UI (`ui://appsec-cockpit/cockpit.html`) during UI development (substitutes `__APPSEC_VERSION__` and runs `verify_cockpit_html_invariants`, falling back to the embedded build with `_meta.appsec.override_fallback` diagnostic metadata if unsafe or unreadable).
 - `APPSEC_OFFLINE=1` — enforce strictly offline mode (disables remote HTTPS Release downloads while still permitting explicit local `file://` bundles, and passes `--offline` to Cargo fallback).
+- `APPSEC_TOOL_TIMEOUT_SECS` — override the base `infra-engine` execution timeout in seconds (integer clamped to `1`–`3600`, default `300`; per-call `timeout` arguments extend it to `max(base, timeout + 15)` when higher).
 
 ---
 
@@ -226,7 +228,7 @@ Useful environment overrides:
 Every platform layer enforces four core security invariants across `plugins/appsec-cockpit/src/`, `plugins/appsec-cockpit/hooks/`, and [antigravity/appsec-cockpit/rules/AGENTS.md](antigravity/appsec-cockpit/rules/AGENTS.md) (see [SECURITY.md](SECURITY.md) for threat-model and disclosure details):
 
 1. **External State Custody (Zero Writes in Target Repo)**
-   - Default external state path: `$XDG_STATE_HOME/appsec-cockpit/projects/<sha256_prefix16>` or `~/.local/state/appsec-cockpit/projects/<sha256_prefix16>` (with legacy read fallback to `~/.local/share/appsec-cockpit/state/<sha256_prefix16>`).
+   - Default external state path: `$XDG_STATE_HOME/appsec-cockpit/projects/<sha256_prefix16>` or `~/.local/state/appsec-cockpit/projects/<sha256_prefix16>` (with active read/write fallback to an existing non-symlink legacy `~/.local/share/appsec-cockpit/state/<sha256_prefix16>` directory when `XDG_STATE_HOME` is unset and `~/.local/state/...` does not yet exist, and per-user temp fallback under `<temp_dir>/appsec-cockpit-uid-<uid>/` on Unix only when both `XDG_STATE_HOME` and `HOME` are unset).
    - Passing a `state_dir` or `out` file path inside the audited repository (`--project`), or via symlinks pointing outside allowed boundaries (`symlink_metadata` checked before canonicalization), fails closed before spawning scanners or writing files.
    - `PreToolUse` (`pre-write-edit`) blocks both writes into `.appsec-audit`, `.appsec-state`, `appsec-state`, and Cockpit/SQLite state filenames inside target workspaces (`workspacePaths`) AND direct writes/edits (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`apply_patch`/`write_file`/`edit_file`) targeting sensitive secret files (`.env*`, `*.key`, `*.pem`, etc.), while `disallowedTools` (Claude Code) and `AGENTS.md`/`SKILL.md` custody rules keep non-secret repository files untouched during audits.
 2. **Redacted Secret Handling**
@@ -249,12 +251,12 @@ In **Google Antigravity**, the MCP server also exposes resource `ui://appsec-coc
 
 | # | MCP Tool | Read-Only | Key Parameters & Behavior |
 | --- | --- | :---: | --- |
-| 1 | `appsec_status` | Yes | Returns `appsec-cockpit` version, resolved `infra-engine` path & SHA-256, external `$APPSEC_STATE_DIR` (`state_dir`), and embedded project posture (`project?`, `state_dir?`). |
+| 1 | `appsec_status` | Yes | Returns `appsec-cockpit` version, resolved `infra-engine` path & source, external `$APPSEC_STATE_DIR` (`state_dir`), and embedded project posture (`project?`, `state_dir?`). |
 | 2 | `appsec_ensure_engine` | No | Verifies local `infra-engine` availability or downloads & SHA-256-verifies Release binary (`check_only?` only; returns `ready` + `engine_ready`; accepts no `project` arg). |
 | 3 | `appsec_scan` | No (writes state/`out`/`publish`; target untouched) | Deterministic 13-language code-graph, taint sink, redacted secret, SBOM/SPDX, VEX, and preset scan (`project`, `state_dir?`, `base?`, `target?`, `baseline?`, `new_only?`, `presets?`, `vex?`, `ignore_vex_not_affected?`, `publish?`, `standard?`, `format?`, `out?`, `summary_only?`, `min_severity?`, `limit?`, `offset?`). |
 | 4 | `appsec_domain_audit` | Yes | Audits AI/MCP configs (`LLM01`–`LLM10`), CI/CD pipelines, and IaC configurations (`project`, `state_dir?`, `mode?: ai_mcp\|iac_cicd\|all`, `summary_only?`, `min_severity?`, `limit?`, `offset?`). |
-| 5 | `appsec_redteam` | No (when `probe_live`) | Runs sandboxed 5-family MCP adversarial probes (`no_sandbox?` forces `static_fallback`); live stdio probing spawns allowlisted servers (`project`, `state_dir?`, `probe_live?`, `no_sandbox?`, `stdio_allowlist?`, `families?`, `target_servers?`, `timeout?`, `summary_only?`, `min_severity?`, `limit?`, `offset?`). |
-| 6 | `appsec_crosswalk` | Yes | Exports ASVS 4.0/5.0 to `nist_ssdf`, `pci_dss_v4`, `soc2`, `iso_27001` compliance crosswalk (`project`, `state_dir?`, `asvs_version?`, `standard?`, `framework?`, `format?: json\|md`, `summary_only?`, `min_severity?`, `limit?`, `offset?`). |
+| 5 | `appsec_redteam` | No (`readOnlyHint: false`; target untouched; spawns allowlisted servers only when `probe_live: true`) | Runs sandboxed 5-family MCP adversarial probes (`no_sandbox?` forces `static_fallback`); live stdio probing spawns allowlisted servers (`project`, `state_dir?`, `probe_live?`, `no_sandbox?`, `stdio_allowlist?`, `families?`, `target_servers?`, `timeout?`, `summary_only?`, `min_severity?`, `limit?`, `offset?`). |
+| 6 | `appsec_crosswalk` | Yes | Exports ASVS 4.0/5.0 to `nist_ssdf`, `pci_dss_v4`, `soc2`, `iso_27001`, or `all` compliance crosswalk (`project`, `state_dir?`, `asvs_version?`, `standard?`, `framework?: nist_ssdf\|pci_dss_v4\|soc2\|iso_27001\|all`, `format?: json\|md`, `summary_only?`, `min_severity?`, `limit?`, `offset?`). |
 | 7 | `appsec_sarif` | No (writes when `out` is set) | Exports secret-masked, provenance-pinned SARIF 2.1.0 (`project`, `state_dir?`, `base?`, `target?`, `baseline?`, `new_only?`, `vex?`, `ignore_vex_not_affected?`, `presets?`, `standard?`, `out?`). |
 | 8 | `appsec_verify_fix` | Yes | Checks structural fix closure & regressions (`project`, `state_dir?`, `finding_id?`, `rule_id?`, `file?`, `target?`, `commit?`, `timeout?`). |
 | 9 | `appsec_remediate` | No | Generates branchless unified diff (`--project` untouched), runs optional detached sandbox verification (`verify`), and signs Ed25519 DSSE closure attestation (`dsse`) (`project`, `finding_id`, `state_dir?`, `verify?`, `dsse?`, `out?`). |
@@ -264,7 +266,7 @@ In **Google Antigravity**, the MCP server also exposes resource `ui://appsec-coc
 | 13 | `appsec_ci_init` | No | Generates GitHub Actions or GitLab CI AppSec PR-gating YAML workflow with external-only `out` custody validation and optional Gate policy flags (rejects in-repo `out` paths; use `dry_run: true` to preview) (`platform: github\|gitlab`, `project?`, `out?`, `dry_run?`, `fail_on?`, `fail_on_kev?`, `fail_on_sla_breach?`, `fail_on_epss?`, `deny_license?`, `max_open?`). |
 | 14 | `appsec_threat_model` | Yes | Inspects `attack_surface_summary`, AI/MCP/IaC trust surfaces, and STRIDE distribution read-only without modifying `<target>` (`project`, `state_dir?`, `scope?`, `refresh?`). |
 
-**UI-only helpers (`_meta.ui.visibility: ["app"]`)**: `appsec_ui_findings_page` (`kind: findings|secret_receipts|portfolio|crosswalk|domain_audit|redteam`, server-side `sort`/`sort_dir`, filters, `offset`/`limit`), `appsec_ui_state_get` / `appsec_ui_state_set` (bounded `<= 64 KiB` `<state_dir>/cockpit-ui-state.json` persistence for `savedPresets`, `gatePolicy`, `uiPrefs`), and `appsec_ui_history` (`limit?` 1–100; baseline/VEX/git-ref discovery & `posture_snapshots` sparklines).
+**UI-only helpers (`_meta.ui.visibility: ["app"]`)**: `appsec_ui_findings_page` (`kind: findings|secret_receipts|portfolio|crosswalk|domain_audit|redteam`, server-side `sort`/`sort_dir`, filters, `offset`/`limit`), `appsec_ui_state_get` / `appsec_ui_state_set` (bounded `<= 64 KiB` `<state_dir>/cockpit-ui-state.json` persistence for `savedPresets`, `gatePolicy`, `uiPrefs`), and `appsec_ui_history` (`limit?` 1–100; baseline/VEX/git-ref discovery & `snapshots` backed by `posture_snapshots` for sparklines).
 
 ---
 
@@ -275,18 +277,20 @@ Both `appsec-cockpit` (or `<plugin-root>/scripts/run-appsec-cockpit`, residing i
 ### Wrapper Commands (`appsec-cockpit`)
 
 ```text
-appsec-cockpit mcp [--project PATH]
-appsec-cockpit hook <claude|claude-code|codex|codex-cli|antigravity|agy> <event> [--host HOST] [--root PATH | --project PATH]
+appsec-cockpit mcp [--project PATH | --root PATH]
+appsec-cockpit hook [claude|claude-code|codex|codex-cli|antigravity|agy] <event> [--root PATH | --project PATH]
+appsec-cockpit hook --host <HOST> <event> [--root PATH | --project PATH]
 appsec-cockpit ensure-engine [--check-only] [--json]
-appsec-cockpit status [--project PATH] [--state-dir PATH] [--json]
+appsec-cockpit status [--project PATH | --root PATH] [--state-dir PATH] [--json]
 appsec-cockpit appsec <subcommand> [ARGS...]
+appsec-cockpit --help | --version
 ```
 
 ### `appsec` Engine Subcommands (`13` Subcommands)
 
 | Subcommand | Purpose & Key Flags |
 | --- | --- |
-| `scan` | Code-graph, secret, SBOM/SPDX & preset scan (`--project`, `--base`, `--target`, `--baseline`, `--new-only`, `--vex`, `--ignore-vex-not-affected`, `--format json\|sarif`, `--standard asvs_v4\|asvs_v5`, `--preset`, `--state-dir`, `--out`). |
+| `scan` | Code-graph, secret, SBOM/SPDX & preset scan (`--project`, `--base`, `--target`, `--baseline`, `--new-only`, `--vex`, `--ignore-vex-not-affected`, `--publish`, `--format json\|sarif`, `--standard asvs_v4\|asvs_v5`, `--preset`, `--state-dir`, `--out`). |
 | `domain-audit` | Static AI/MCP & IaC/CI-CD configuration audit (`--project`, `--mode ai_mcp\|iac_cicd\|all`, `--state-dir`, `--out`). |
 | `redteam` | Sandboxed 5-family MCP red-team probes (`--project`, `--allow-sandbox`, `--no-sandbox`, `--execute-stdio-probes`, `--stdio-allowlist`, `--families`, `--target-servers`, `--timeout`, `--state-dir`, `--out`). |
 | `crosswalk` | ASVS 4.0/5.0 compliance mapping (`--project`, `--standard asvs_v4\|asvs_v5`, `--framework nist_ssdf\|pci_dss_v4\|soc2\|iso_27001\|all`, `--format json\|md`, `--state-dir`, `--out`). |
@@ -294,11 +298,11 @@ appsec-cockpit appsec <subcommand> [ARGS...]
 | `verify-fix` | Structural closure & regression check (`--project`, `--rule-id`, `--file`, `--finding-id`, `--target work\|pr:N\|commit:<sha>`, `--commit`, `--timeout`, `--state-dir`, `--out`). |
 | `remediate` | Branchless fix diff, detached sandbox `--verify`, and signed `--dsse` closure attestation (`--project`, `--finding-id`, `--state-dir`, `--verify`, `--dsse`, `--out`). |
 | `gate` | Combined policy gate exiting `0` on pass or `2` on blocker/breach (`--project`, `--base`, `--target`, `--baseline`, `--new-only`, `--vex`, `--ignore-vex-not-affected`, `--fail-on`, `--max-open`, `--fail-on-kev`, `--fail-on-sla-breach`, `--fail-on-epss`, `--deny-license`, `--publish`, `--standard`, `--format json\|sarif`, `--state-dir`, `--out`). |
-| `ci-init` | Emit GitHub Actions or GitLab CI AppSec gating workflow (`--platform github\|gitlab`, `--out`). |
+| `ci-init` | Emit GitHub Actions or GitLab CI AppSec gating workflow (`--platform github\|gitlab`; external `out` file writes and Gate policy flags are handled in Rust by `appsec_ci_init`, while `appsec-cockpit appsec ci-init --out` validates external custody on passthrough). |
 | `poll-integrations` | Poll configured external ticketing/PR integrations and reconcile remediation/status state in `$APPSEC_STATE_DIR` (`--project`, `--state-dir`, `--dry-run`; run `infra-engine appsec poll-integrations --help` for full provider options). |
 | `retry-integrations` | Retry due integration webhook/API deliveries queued in external `$APPSEC_STATE_DIR` (`--state-dir`, `--dry-run`; run `infra-engine appsec retry-integrations --help` for queue/backoff options). |
-| `sync-threat-intel` | Sync CISA KEV, FIRST EPSS, and OSV feeds (`--preset canonical\|offline`, `--bundle`, `--state-dir`). |
-| `portfolio` | Multi-repo risk rollup, SBOM/CVE/license search & optional `--dsse` sign-off (`--project ...`, `--cve`, `--package`, `--deny-license`, `--search`, `--sort`, `--scan`, `--format json\|md\|dsse\|intoto`, `--state-dir`). |
+| `sync-threat-intel` | Sync CISA KEV, FIRST EPSS, and OSV feeds (`--project`, `--state-dir`, `--preset canonical\|offline`, `--feeds`, `--feed`, `--url`, `--bundle`, `--dry-run`). |
+| `portfolio` | Multi-repo risk rollup, SBOM/CVE/license search & optional `--dsse` sign-off (`--project ...`, `--cve`, `--package`, `--deny-license`, `--search`, `--sort`, `--dsse`, `--scan`, `--format json\|md\|dsse\|intoto`, `--state-dir`, `--out`). |
 
 Example headless workflow:
 
@@ -399,7 +403,7 @@ appsec-plugins/
 │   ├── .gitignore / LICENSE / README.md
 │   ├── src/                                   # Rust MCP server (18 tools: 14 model + 4 UI-only + ui:// MCP App), tri-host hooks & engine locator
 │   │   └── mcp/cockpit/                       # Modular MCP App UI (`shell.html`, `styles.css`, `js/core/*.js`, `js/diff.js`, `js/tabs/*.js`, `js/init.js` — 13 JS modules)
-│   └── tests/                                 # `plugin_contracts.rs` & zero-Node `cockpit_js_tests.py` (37 headless Chromium suites + assembled shell smoke across all 13 modules)
+│   └── tests/                                 # `plugin_contracts.rs` & zero-Node `cockpit_js_tests.py` (44 headless Chromium suites: 39 unit + 5 iframe host harness + assembled shell smoke across all 13 modules)
 ├── .gitignore
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
@@ -428,7 +432,8 @@ bash -n plugins/appsec-cockpit/scripts/run-appsec-cockpit antigravity/appsec-coc
 claude plugin validate --strict ./.claude-plugin/marketplace.json
 claude plugin validate --strict ./plugins/appsec-cockpit
 
-# Antigravity bundle & clean --install smoke test (staging into temporary directories)
+# Antigravity bundle & clean --install smoke test (staging into temporary directories;
+# on offline or non-linux-x86_64 hosts, pass --infra-engine-bin /path/to/infra-engine or --allow-path-fallback)
 ./antigravity/build-antigravity.sh --dist-dir /tmp/agy-dist --install /tmp/agy-plugins
 ```
 

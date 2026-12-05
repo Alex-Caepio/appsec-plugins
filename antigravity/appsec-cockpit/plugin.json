@@ -2,7 +2,7 @@
   "name": "appsec-cockpit",
   "displayName": "AppSec Cockpit",
   "version": "0.1.1",
-  "description": "Read-only polyglot AppSec workbench (18 MCP tools: 14 model + 4 app-only UI helpers, built-in Cockpit MCP App UI, 11 skills, 11 read-only subagents): deterministic SAST, redacted secrets & SBOM scans, OWASP Top 10 & ASVS 5.0 verification, MCP red-teaming, closed-loop sandbox remediation with DSSE attestations, portfolio rollup, and PR diff gates.",
+  "description": "Read-only polyglot AppSec workbench (18 MCP tools: 14 model + 4 app-only UI helpers, built-in Cockpit MCP App UI ui://appsec-cockpit/cockpit.html on main [Unreleased], 11 skills, 11 read-only subagents): deterministic SAST, redacted secrets & SBOM scans, OWASP Top 10 & ASVS 5.0 verification, MCP red-teaming, closed-loop sandbox remediation with DSSE attestations, portfolio rollup, and PR diff gates. Note: prebuilt v0.1.1 linux-x86_64 release binaries/zip ship the legacy 14-tool surface without the built-in MCP App UI; build from source via ./antigravity/build-antigravity.sh --install (or cargo build --release --locked) for main features.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run a read-only AppSec posture scan and OWASP ASVS 5.0 audit on this repository",

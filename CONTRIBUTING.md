@@ -9,7 +9,7 @@ Thank you for contributing to **AppSec Cockpit** (`appsec-plugins`). Because thi
   - **Modular MCP App UI (`src/mcp/cockpit/` + `build.rs` + `APPSEC_COCKPIT_APP_HTML`)**:
     - Source assets live under `plugins/appsec-cockpit/src/mcp/cockpit/` (`shell.html`, `styles.css`, `js/core/{state,dom_utils,host_rpc,data_sync,palette}.js`, `js/diff.js`, `js/tabs/{overview,findings,crosswalk,remediation,audits,portfolio}.js`, `js/init.js` — 13 ordered JS modules) and are assembled and safely minified (`minify_css`, `minify_js` preserving multiline template literals, strings, regexes, and ASI boundaries) at compile time by `plugins/appsec-cockpit/build.rs` into `$OUT_DIR/cockpit.assembled.html`.
     - Any new `.js` file added under `src/mcp/cockpit/js/` **must** be registered in `JS_MODULES` in both `build.rs` and `plugins/appsec-cockpit/tests/cockpit_js_tests.py` in deterministic load order; `build.rs` recursively scans `src/mcp/cockpit/js/` and fails compilation if any `.js` file is unlisted, and `cockpit_js_tests.py` asserts `JS_MODULES` parity against `build.rs` plus `shell.html` ID parity against `HARNESS_STUB_DOM`.
-    - For rapid UI iteration without full rebuilds, export `APPSEC_COCKPIT_APP_HTML=/path/to/assembled.html` pointing to a regular, non-symlink file with non-symlink parent directories (`<= 9 MiB`) outside target repositories; `src/mcp/ui.rs` (`load_html_body_with_diagnostic` / `try_load_override_html`) opens via `O_NOFOLLOW`, substitutes `__APPSEC_VERSION__`, and enforces `verify_cockpit_html_invariants` (rejecting `http://`, `https://`, `word-break: break-word`, `word-break: break-all`, and unclosed/unbalanced `<script>`/`</script>` tags with fallback to the embedded HTML and `_meta.appsec.override_fallback` / `override_warning` diagnostics).
+    - For rapid UI iteration without full rebuilds, keep `APPSEC_COCKPIT_APP_HTML=/path/to/assembled.html` outside target repositories (a developer custody convention — `try_load_override_html` does not check for `.git`/target-repo ancestry); `src/mcp/ui.rs` (`try_load_override_html` / `load_html_body_with_diagnostic`) rejects NUL bytes, `..` traversal, sensitive secret files/directories, symlink files and non-system symlink parent directories, non-regular/empty/`> 9 MiB` files, opens via `O_NOFOLLOW` (re-checking opened metadata and reading bounded `9 MiB + 1` bytes), substitutes `__APPSEC_VERSION__`, and enforces `verify_cockpit_html_invariants` (rejecting empty HTML, `http://`, `https://`, `http:`, `https:`, `ws://`, `wss://`, `ws:`, `wss:`, `javascript:`, `vbscript:`, `data:`, `//`, CSS `url(`, `@import`, `word-break: break-word`, `word-break: break-all`, and unclosed/unbalanced `<script>`/`</script>` or `<style>`/`</style>` tags, falling back to the embedded HTML with `_meta.appsec.override_fallback` / `override_warning` diagnostics).
   - Launcher scripts & shared assets: `sync-skills.py --sync` mirrors `scripts/run-appsec-cockpit` (`0755`), `assets/logo.svg`, `LICENSE`, and `.gitignore` from `plugins/appsec-cockpit/` to `antigravity/appsec-cockpit/`, keeping launcher scripts and `.gitignore` byte-for-byte identical.
 - **Canonical skills & agents -> Antigravity sync**:
   - Author skill, `references/`, command, and agent content updates in `plugins/appsec-cockpit/`.
@@ -22,7 +22,7 @@ Thank you for contributing to **AppSec Cockpit** (`appsec-plugins`). Because thi
 
 ## Local Validation Suite
 
-Run all blocking checks locally before opening a pull request (matching `.github/workflows/ci.yml` across `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, plus `windows-compile-check` running `cargo clippy` on `windows-latest`):
+Run all blocking checks locally before opening a pull request (matching `.github/workflows/ci.yml` across `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, plus `windows-compile-check` running `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` on `windows-latest`):
 
 ```bash
 # 1. Rust formatting, strict Clippy, and unit/contract tests (all blocking)
@@ -30,7 +30,7 @@ cargo fmt --manifest-path plugins/appsec-cockpit/Cargo.toml --check
 cargo clippy --manifest-path plugins/appsec-cockpit/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path plugins/appsec-cockpit/Cargo.toml --locked
 
-# 2. Zero-Node headless Chromium JS unit & integration tests across shell.html + styles.css + all 13 JS modules (37 suites)
+# 2. Zero-Node headless Chromium JS unit & integration tests across shell.html + styles.css + all 13 JS modules (44 suites: 39 unit + 5 iframe)
 #    (skips cleanly without --require-browser if Chromium/Chrome is absent)
 python3 -B plugins/appsec-cockpit/tests/cockpit_js_tests.py --require-browser --verbose
 
