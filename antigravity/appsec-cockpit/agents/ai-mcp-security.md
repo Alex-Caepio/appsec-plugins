@@ -3,7 +3,7 @@ name: ai-mcp-security
 description: "Use this agent to audit .mcp.json, .cursor/mcp.json, .vscode/mcp.json, mcp_config.json, .codex/config.toml, .claude/settings*.json, hooks.json, tool schemas, and agent prompts against OWASP LLM Top 10 (LLM01-LLM10), ASVS5-V1.3.1, and 5 MCP Red-Team probe families read-only."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # AI & MCP Security Agent

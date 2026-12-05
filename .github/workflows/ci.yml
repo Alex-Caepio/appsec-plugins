@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -37,23 +39,59 @@ jobs:
         with:
           workspaces: plugins/appsec-cockpit
 
-      - name: Check shell script syntax & launcher parity
+      - name: Check shell script syntax, ShellCheck & launcher parity
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
           bash -n plugins/appsec-cockpit/scripts/run-appsec-cockpit
           bash -n antigravity/appsec-cockpit/scripts/run-appsec-cockpit
           bash -n antigravity/build-antigravity.sh
           cmp -s plugins/appsec-cockpit/scripts/run-appsec-cockpit antigravity/appsec-cockpit/scripts/run-appsec-cockpit
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck plugins/appsec-cockpit/scripts/run-appsec-cockpit antigravity/appsec-cockpit/scripts/run-appsec-cockpit antigravity/build-antigravity.sh
+          elif [[ "${MATRIX_OS}" == "ubuntu-latest" ]]; then
+            echo "error: shellcheck is required on ubuntu-latest" >&2
+            exit 1
+          fi
 
-      - name: Validate manifests, hooks & skill parity (with PyYAML)
+      - name: Validate manifests, hooks & skill parity (stdlib + temp --sync test)
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m venv .venv-ci
-          trap 'rm -rf .venv-ci' EXIT
-          .venv-ci/bin/pip install --quiet pyyaml
-          .venv-ci/bin/python scripts/check-manifests.py
+          python3 scripts/check-manifests.py
+          python3 -c 'import runpy, sys; sys.modules["yaml"] = None; sys.argv = ["scripts/sync-skills.py", "--check"]; runpy.run_path("scripts/sync-skills.py", run_name="__main__")'
+
+          TMP_SYNC="$(mktemp -d)"
+          trap 'rm -rf "${TMP_SYNC}"' EXIT
+          python3 - "${TMP_SYNC}" <<'PY'
+          import pathlib, shutil, subprocess, sys
+
+          root = pathlib.Path(".")
+          dst = pathlib.Path(sys.argv[1])
+          for doc in ("LICENSE", "README.md", "plugins/appsec-cockpit/README.md", "antigravity/README.md", "antigravity/appsec-cockpit/README.md"):
+              (dst / doc).parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(root / doc, dst / doc)
+          for tree in ("plugins/appsec-cockpit/skills", "plugins/appsec-cockpit/agents", "plugins/appsec-cockpit/commands", "plugins/appsec-cockpit/scripts", "plugins/appsec-cockpit/assets", "antigravity/appsec-cockpit/rules"):
+              shutil.copytree(root / tree, dst / tree)
+          for f in ("plugins/appsec-cockpit/LICENSE", "plugins/appsec-cockpit/.gitignore"):
+              shutil.copy2(root / f, dst / f)
+
+          # Seed stale file/dir and stale content to verify pruning + idempotency.
+          stale_dir = dst / "antigravity/appsec-cockpit/skills/stale-skill"
+          stale_dir.mkdir(parents=True, exist_ok=True)
+          (stale_dir / "stale.md").write_text("stale\n", encoding="utf-8")
+          (dst / "antigravity/appsec-cockpit/agents").mkdir(parents=True, exist_ok=True)
+          (dst / "antigravity/appsec-cockpit/agents/ai-mcp-security.md").write_text("drifted\n", encoding="utf-8")
+
+          out1 = subprocess.run([sys.executable, "scripts/sync-skills.py", "--sync", "--root", str(dst)], capture_output=True, text=True, check=True)
+          assert "removed=1" in out1.stdout, out1.stdout
+          assert not stale_dir.exists(), "stale empty directory was not pruned"
+          subprocess.run([sys.executable, "scripts/sync-skills.py", "--check", "--root", str(dst)], check=True)
+          out2 = subprocess.run([sys.executable, "scripts/sync-skills.py", "--sync", "--root", str(dst)], capture_output=True, text=True, check=True)
+          assert "(updated=0, removed=0)" in out2.stdout, out2.stdout
+          PY
 
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
@@ -75,6 +113,8 @@ jobs:
 
       - name: Smoke-test launcher fail-closed PreToolUse & Antigravity packaging
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
           cargo build --manifest-path plugins/appsec-cockpit/Cargo.toml --locked --bin appsec-cockpit
@@ -83,7 +123,7 @@ jobs:
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"]=="deny", d' "${CLAUDE_DENY}"
           CODEX_DENY="$(APPSEC_COCKPIT_BIN=/nonexistent-appsec ./plugins/appsec-cockpit/scripts/run-appsec-cockpit hook codex pre-bash <<< '{"tool_name":"exec_command","tool_input":{"cmd":"cat .env"}}')"
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"]=="deny", d' "${CODEX_DENY}"
-          AGY_DENY="$(APPSEC_COCKPIT_BIN=/nonexistent-appsec ./antigravity/appsec-cockpit/scripts/run-appsec-cockpit hook antigravity pre-bash <<< '{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"cat .env"}}}')"
+          AGY_DENY="$(APPSEC_COCKPIT_BIN=/nonexistent-appsec ./antigravity/appsec-cockpit/scripts/run-appsec-cockpit hook antigravity PRE-BASH <<< '{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"cat .env"}}}')"
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["decision"]=="deny", d' "${AGY_DENY}"
           DIR_DENY="$(APPSEC_COCKPIT_BIN=/tmp ./plugins/appsec-cockpit/scripts/run-appsec-cockpit hook claude pre-bash <<< '{"tool_name":"Bash","tool_input":{"command":"cat .env"}}')"
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"]=="deny", d' "${DIR_DENY}"
@@ -106,12 +146,51 @@ jobs:
           "${TMP_AGY}/plugins/appsec-cockpit/scripts/run-appsec-cockpit" --version >/dev/null
           ls "${TMP_AGY}/dist/"appsec-cockpit-antigravity-*.zip >/dev/null
 
+          # Verify tarball SHA256SUMS.txt verification (and fail-closed on tamper) in build-antigravity.sh.
+          HOST_TARGET="$(python3 -c 'import platform; s=platform.system().lower(); m=platform.machine().lower(); o={"linux":"linux","darwin":"darwin"}.get(s,s); a={"x86_64":"x86_64","amd64":"x86_64","aarch64":"aarch64","arm64":"arm64" if o=="darwin" else "aarch64"}.get(m,m); print(f"{o}-{a}")')"
+          TAR_DIST="${TMP_AGY}/tar-dist"
+          mkdir -p "${TAR_DIST}"
+          tar -C plugins/appsec-cockpit/target/debug -czf "${TAR_DIST}/appsec-cockpit-v0.1.1-${HOST_TARGET}.tar.gz" appsec-cockpit
+          tar -C "${TMP_AGY}" -czf "${TAR_DIST}/infra-engine-v0.1.1-${HOST_TARGET}.tar.gz" infra-engine
+          python3 - "${TAR_DIST}" "${HOST_TARGET}" <<'PY'
+          import hashlib, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          t = sys.argv[2]
+          lines = []
+          for name in (f"appsec-cockpit-v0.1.1-{t}.tar.gz", f"infra-engine-v0.1.1-{t}.tar.gz"):
+              lines.append(f"{hashlib.sha256((d / name).read_bytes()).hexdigest()}  {name}\n")
+          (d / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+          PY
+          ./antigravity/build-antigravity.sh --dist-dir "${TAR_DIST}" --target "${HOST_TARGET}" --no-build --skip-exec-check
+
+          # Tampered tarball checksum must fail closed; --verify-marketplace-sha256 mismatch must fail closed.
+          sed -i.bak 's/^./0/; s/^0/1/' "${TAR_DIST}/SHA256SUMS.txt" 2>/dev/null || python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text("0"*64 + "  appsec-cockpit-v0.1.1-" + sys.argv[2] + ".tar.gz\n")' "${TAR_DIST}/SHA256SUMS.txt" "${HOST_TARGET}"
+          if ./antigravity/build-antigravity.sh --dist-dir "${TAR_DIST}" --target "${HOST_TARGET}" --no-build --skip-exec-check 2>/dev/null; then
+            echo "error: expected tampered SHA256SUMS.txt to fail" >&2
+            exit 1
+          fi
+          if [[ "${HOST_TARGET}" == "linux-x86_64" ]]; then
+            if ./antigravity/build-antigravity.sh --dist-dir "${TMP_AGY}/mkt-fail" --appsec-cockpit-bin plugins/appsec-cockpit/target/debug/appsec-cockpit --infra-engine-bin "${TMP_AGY}/infra-engine" --no-build --verify-marketplace-sha256 2>/dev/null; then
+              echo "error: expected --verify-marketplace-sha256 mismatch to fail" >&2
+              exit 1
+            fi
+          fi
+          if [[ "${MATRIX_OS}" == "ubuntu-latest" ]]; then
+            # Exercise auto cargo build --release --locked path in build-antigravity.sh.
+            ./antigravity/build-antigravity.sh \
+              --dist-dir "${TMP_AGY}/autobuild-dist" \
+              --infra-engine-bin "${TMP_AGY}/infra-engine"
+            test -f "${TMP_AGY}/autobuild-dist/SHA256SUMS.txt"
+          fi
+
   msrv-check:
     name: MSRV Check (Rust 1.89)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust 1.89 toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -132,6 +211,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

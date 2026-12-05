@@ -3,7 +3,7 @@ name: owasp-asvs-wstg
 description: "Use this agent to perform a read-only OWASP Top 10:2021, API Top 10:2023, ASVS 4.0/5.0 (V1-V14 / V1-V17, incl. OAuth2/OIDC V9/V10), WSTG, and Compliance Crosswalk (nist_ssdf, pci_dss_v4, soc2, iso_27001) audit with KEV/EPSS risk triage."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # OWASP ASVS & WSTG Agent

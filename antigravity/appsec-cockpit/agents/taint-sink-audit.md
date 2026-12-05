@@ -3,7 +3,7 @@ name: taint-sink-audit
 description: "Use this agent to trace untrusted sources to dangerous SQL/NoSQL, shell, SSRF, XSS/SSTI, path traversal, XXE, prototype pollution, and deserialization sinks in read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # Taint & Sink Audit Agent

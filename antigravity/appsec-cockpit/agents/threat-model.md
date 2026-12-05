@@ -3,7 +3,7 @@ name: threat-model
 description: "Use this agent to build a read-only, evidence-backed polyglot threat model (assets, multi-service boundaries, Threat Dragon DFD alignment, STRIDE abuse cases) stored under external state_dir."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # Threat Model Agent

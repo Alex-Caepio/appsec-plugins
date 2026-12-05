@@ -3,7 +3,7 @@ name: iac-cicd-supply-chain
 description: "Use this agent to audit Dockerfiles, Compose, Kubernetes/Helm/Kustomize, RBAC/NetworkPolicy/seccomp, Terraform/IAM, SLSA/Sigstore provenance, dependency confusion, SBOM, SCA CVE reachability (KEV/EPSS), SPDX licenses, and GitHub/GitLab CI/CD supply-chain risks (A05:2021, A06:2021, A08:2021) in read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # IaC & CI/CD Supply-Chain Agent

@@ -1,79 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s execfail
+unset CDPATH
 
 VERSION="0.1.1"
 APPSEC_COCKPIT_SHA256="775de0f3025b9b43d8e92bbea342bc61b51a5c6149746b2b0481178b33a199e7"
 INFRA_ENGINE_SHA256="a8054d5c8086c1a8ae8a7ca2b8b148bbbd18dc9b27c29b2f8b1862a96cd0e37a"
 RELEASE_URL_DEFAULT="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-linux-x86_64.tar.gz"
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-export APPSEC_PLUGIN_ROOT="${PLUGIN_ROOT}"
-
-RAW_XDG_DATA_HOME="${XDG_DATA_HOME:-}"
-DATA_HOME=""
-if [[ -n "${RAW_XDG_DATA_HOME}" ]]; then
-  DATA_HOME="${RAW_XDG_DATA_HOME}"
-elif [[ -n "${HOME:-}" ]]; then
-  DATA_HOME="${HOME}/.local/share"
-fi
-
-CACHE_BIN_DIR=""
-CACHE_BIN=""
-CACHE_SHA_FILE=""
-DATA_HOME_ERR=""
-if [[ -z "${DATA_HOME}" ]]; then
-  DATA_HOME_ERR="error: neither XDG_DATA_HOME nor HOME is set."
-elif [[ "${DATA_HOME}" != /* || "/${DATA_HOME}/" == */../* ]]; then
-  DATA_HOME_ERR="error: refusing non-absolute or traversing data directory '${DATA_HOME}'."
-  DATA_HOME=""
-elif [[ -L "${DATA_HOME}" ]]; then
-  DATA_HOME_ERR="error: refusing symlinked data directory '${DATA_HOME}'."
-  DATA_HOME=""
-else
-  CACHE_BIN_DIR="${DATA_HOME}/appsec-cockpit/v${VERSION}/bin"
-  CACHE_BIN="${CACHE_BIN_DIR}/appsec-cockpit"
-  CACHE_SHA_FILE="${CACHE_BIN}.sha256"
-fi
-
-BUNDLED_BIN="${PLUGIN_ROOT}/bin/appsec-cockpit"
-
-OS_NAME="$(uname -s)"
-ARCH_NAME="$(uname -m)"
-TARGET_TRIPLE=""
-TARGET_RELEASE_URL=""
-TARGET_TARBALL_SHA256=""
-case "${OS_NAME}/${ARCH_NAME}" in
-  Linux/x86_64|Linux/amd64)
-    TARGET_TRIPLE="linux-x86_64"
-    TARGET_RELEASE_URL="${RELEASE_URL_DEFAULT}"
-    TARGET_TARBALL_SHA256="${APPSEC_COCKPIT_SHA256}"
-    ;;
-  Linux/aarch64|Linux/arm64)
-    TARGET_TRIPLE="linux-aarch64"
-    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-linux-aarch64.tar.gz"
-    TARGET_TARBALL_SHA256=""
-    ;;
-  Darwin/arm64|Darwin/aarch64)
-    TARGET_TRIPLE="darwin-arm64"
-    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-darwin-arm64.tar.gz"
-    TARGET_TARBALL_SHA256=""
-    ;;
-  Darwin/x86_64|Darwin/amd64)
-    TARGET_TRIPLE="darwin-x86_64"
-    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-darwin-x86_64.tar.gz"
-    TARGET_TARBALL_SHA256=""
-    ;;
-  *)
-    TARGET_TRIPLE="${OS_NAME}-${ARCH_NAME}"
-    ;;
-esac
-
-IS_OFFLINE=0
-case "${APPSEC_OFFLINE:-}" in
-  1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) IS_OFFLINE=1 ;;
-esac
 
 IS_HOOK=0
 IS_PRE_HOOK=0
@@ -101,13 +34,18 @@ if [[ "${1:-}" == "hook" ]]; then
         ;;
       --root=*|--project=*|-*)
         ;;
-      claude|claude-code|codex|codex-cli|antigravity|agy|CLAUDE|CODEX|ANTIGRAVITY|AGY)
-        if [[ -z "${HOOK_HOST_EXPLICIT}" ]]; then
-          HOOK_HOST_EXPLICIT="${arg}"
-        fi
-        ;;
-      pre-bash|bash-guard|pre-read-edit|pre-write-edit|naming-check|pre-subagent|subagent-gate)
-        IS_PRE_HOOK=1
+      *)
+        arg_lc="$(printf '%s' "${arg}" | tr '[:upper:]' '[:lower:]')"
+        case "${arg_lc}" in
+          claude|claude-code|codex|codex-cli|antigravity|agy)
+            if [[ -z "${HOOK_HOST_EXPLICIT}" ]]; then
+              HOOK_HOST_EXPLICIT="${arg}"
+            fi
+            ;;
+          pre-bash|bash-guard|pre-read-edit|pre-write-edit|naming-check|pre-subagent|subagent-gate)
+            IS_PRE_HOOK=1
+            ;;
+        esac
         ;;
     esac
     idx=$((idx + 1))
@@ -148,7 +86,7 @@ resolve_pre_hook_host() {
     printf 'claude'
     return 0
   fi
-  if [[ -n "${CODEX_THREAD_ID:-}" ]]; then
+  if [[ -n "${CODEX_THREAD_ID:-}" || -n "${CODEX_PLUGIN_ROOT:-}" ]]; then
     printf 'codex'
     return 0
   fi
@@ -156,6 +94,7 @@ resolve_pre_hook_host() {
 }
 
 die_or_deny() {
+  trap - EXIT
   local msg="${1:-appsec-cockpit failed to launch.}"
   if [[ "${IS_PRE_HOOK}" -eq 1 ]]; then
     local host escaped
@@ -171,6 +110,101 @@ die_or_deny() {
   echo "${msg}" >&2
   exit 1
 }
+
+on_launcher_exit() {
+  local rc=$?
+  if [[ "${rc}" -ne 0 && "${IS_PRE_HOOK}" -eq 1 ]]; then
+    trap - EXIT
+    die_or_deny "error: unexpected launcher failure (exit ${rc}) while launching appsec-cockpit."
+  fi
+}
+trap 'on_launcher_exit' EXIT
+
+SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+PLUGIN_ROOT="$(cd -- "${SCRIPT_DIR}/.." >/dev/null && pwd)"
+export APPSEC_PLUGIN_ROOT="${PLUGIN_ROOT}"
+
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+EXE_SUFFIX=""
+case "${OS_NAME}" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) EXE_SUFFIX=".exe" ;;
+esac
+
+RAW_XDG_DATA_HOME="${XDG_DATA_HOME:-}"
+DATA_HOME=""
+if [[ -n "${RAW_XDG_DATA_HOME}" ]]; then
+  DATA_HOME="${RAW_XDG_DATA_HOME}"
+elif [[ -n "${HOME:-}" ]]; then
+  DATA_HOME="${HOME}/.local/share"
+fi
+while [[ "${DATA_HOME}" == */ && "${DATA_HOME}" != "/" ]]; do
+  DATA_HOME="${DATA_HOME%/}"
+done
+
+CACHE_BIN_DIR=""
+CACHE_BIN=""
+CACHE_SHA_FILE=""
+DATA_HOME_ERR=""
+if [[ -z "${DATA_HOME}" ]]; then
+  DATA_HOME_ERR="error: neither XDG_DATA_HOME nor HOME is set."
+elif [[ "${DATA_HOME}" == "/" || "${DATA_HOME}" != /* || "/${DATA_HOME}/" == */../* || "/${DATA_HOME}/" == */./* ]]; then
+  DATA_HOME_ERR="error: refusing root, non-absolute, or traversing data directory '${DATA_HOME}'."
+  DATA_HOME=""
+elif [[ -L "${DATA_HOME}" ]]; then
+  DATA_HOME_ERR="error: refusing symlinked data directory '${DATA_HOME}'."
+  DATA_HOME=""
+else
+  CACHE_BIN_DIR="${DATA_HOME}/appsec-cockpit/v${VERSION}/bin"
+  CACHE_BIN="${CACHE_BIN_DIR}/appsec-cockpit${EXE_SUFFIX}"
+  CACHE_SHA_FILE="${CACHE_BIN}.sha256"
+fi
+
+BUNDLED_BIN="${PLUGIN_ROOT}/bin/appsec-cockpit${EXE_SUFFIX}"
+
+TARGET_TRIPLE=""
+TARGET_RELEASE_URL=""
+TARGET_TARBALL_SHA256=""
+case "${OS_NAME}/${ARCH_NAME}" in
+  Linux/x86_64|Linux/amd64)
+    TARGET_TRIPLE="linux-x86_64"
+    TARGET_RELEASE_URL="${RELEASE_URL_DEFAULT}"
+    TARGET_TARBALL_SHA256="${APPSEC_COCKPIT_SHA256}"
+    ;;
+  Linux/aarch64|Linux/arm64)
+    TARGET_TRIPLE="linux-aarch64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-linux-aarch64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  Darwin/arm64|Darwin/aarch64)
+    TARGET_TRIPLE="darwin-arm64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-darwin-arm64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  Darwin/x86_64|Darwin/amd64)
+    TARGET_TRIPLE="darwin-x86_64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-darwin-x86_64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  MINGW*/x86_64|MINGW*/amd64|MSYS*/x86_64|MSYS*/amd64|CYGWIN*/x86_64|CYGWIN*/amd64|Windows_NT/x86_64|Windows_NT/amd64)
+    TARGET_TRIPLE="windows-x86_64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-windows-x86_64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  MINGW*/aarch64|MINGW*/arm64|MSYS*/aarch64|MSYS*/arm64|CYGWIN*/aarch64|CYGWIN*/arm64|Windows_NT/aarch64|Windows_NT/arm64)
+    TARGET_TRIPLE="windows-aarch64"
+    TARGET_RELEASE_URL="https://github.com/Alex-Caepio/appsec-plugins/releases/download/v${VERSION}/appsec-cockpit-v${VERSION}-windows-aarch64.tar.gz"
+    TARGET_TARBALL_SHA256=""
+    ;;
+  *)
+    TARGET_TRIPLE="${OS_NAME}-${ARCH_NAME}"
+    ;;
+esac
+
+IS_OFFLINE=0
+case "${APPSEC_OFFLINE:-}" in
+  1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) IS_OFFLINE=1 ;;
+esac
 
 exec_checked() {
   local bin_path="$1"
@@ -249,21 +283,32 @@ parse_sha256_manifest_file() {
       h = toks[1]
       sub(/^\\/, "", h)
       h = tolower(h)
-      if (h !~ /^[0-9a-f]{64}$/) next
-
-      if (n == 1) {
-        if (allow_bare == 1 && bare == "") bare = h
+      if (length(h) != 64 || h !~ /^[0-9a-f]+$/) {
+        bare_bad = 1
         next
       }
 
+      if (n == 1) {
+        if (allow_bare == 1) {
+          if (bare == "") {
+            bare = h
+          } else if (bare != h) {
+            bare_bad = 1
+          }
+        }
+        next
+      }
+
+      saw_named = 1
       name = line
-      sub(/^\\?[0-9a-fA-F]{64}[[:space:]]+/, "", name)
+      sub(/^\\?[0-9a-fA-F]+[[:space:]]+/, "", name)
       sub(/^[[:space:]]+/, "", name)
       sub(/[[:space:]]+$/, "", name)
       sub(/^\*/, "", name)
+      gsub(/\\/, "/", name)
       while (sub(/^\.\//, "", name) || sub(/^\//, "", name)) {}
 
-      if (!(name == "appsec-cockpit" || name ~ /\/appsec-cockpit$/)) next
+      if (!(name == "appsec-cockpit" || name == "appsec-cockpit.exe" || name ~ /\/appsec-cockpit(\.exe)?$/)) next
 
       lc_name = tolower(name)
       eos = norm_os(lc_name)
@@ -283,7 +328,7 @@ parse_sha256_manifest_file() {
       if (found == 1) exit 0
       if (saw_platform == 0) {
         if (fallback != "") { print fallback; exit 0 }
-        if (allow_bare == 1 && bare != "") { print bare; exit 0 }
+        if (allow_bare == 1 && saw_named == 0 && bare_bad == 0 && bare != "") { print bare; exit 0 }
       }
       exit 1
     }
@@ -432,7 +477,10 @@ dl_lock_is_stale() {
     local lock_pid
     lock_pid="$(tr -cd '0-9' < "${pid_file}" 2>/dev/null || true)"
     if [[ -n "${lock_pid}" ]]; then
-      if kill -0 "${lock_pid}" 2>/dev/null; then
+      if [[ ! "${lock_pid}" =~ ^[0-9]+$ || "${#lock_pid}" -gt 10 ]] || (( 10#${lock_pid} <= 0 )); then
+        return 0
+      fi
+      if LC_ALL=C kill -0 "${lock_pid}" 2>/dev/null; then
         mtime="$(file_mtime_epoch "${lock_dir}" 2>/dev/null || true)"
         now="$(date +%s 2>/dev/null || true)"
         if [[ "${mtime}" =~ ^[0-9]+$ && "${now}" =~ ^[0-9]+$ && $((now - mtime)) -ge "${max_alive_secs}" ]]; then
@@ -441,7 +489,7 @@ dl_lock_is_stale() {
         return 1
       else
         local kill_err=""
-        kill_err="$(kill -0 "${lock_pid}" 2>&1 || true)"
+        kill_err="$(LC_ALL=C kill -0 "${lock_pid}" 2>&1 || true)"
         if [[ "${kill_err}" == *"erm"* || "${kill_err}" == *"PERM"* ]]; then
           mtime="$(file_mtime_epoch "${lock_dir}" 2>/dev/null || true)"
           now="$(date +%s 2>/dev/null || true)"
@@ -486,13 +534,38 @@ run_cargo_release_build() {
     cargo_args+=(--offline)
   fi
   (
-    cd "${cargo_dir}" &&
+    cd -- "${cargo_dir}" >/dev/null &&
       env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u CARGO_TARGET_DIR -u RUSTFLAGS \
           -u CARGO_ENCODED_RUSTFLAGS -u RUSTC \
           -u CARGO_BUILD_RUSTC -u CARGO_BUILD_RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
-          -u CARGO_BUILD_TARGET_DIR -u CARGO_BUILD_RUSTFLAGS \
+          -u CARGO_BUILD_TARGET_DIR -u CARGO_BUILD_TARGET -u CARGO_BUILD_RUSTFLAGS \
         "${cargo_bin}" "${cargo_args[@]}" >&2
   )
+}
+
+dir_mode_octal() {
+  local d="$1"
+  if stat -c '%a' "${d}" >/dev/null 2>&1; then
+    stat -c '%a' "${d}"
+  elif stat -f '%Lp' "${d}" >/dev/null 2>&1; then
+    stat -f '%Lp' "${d}"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode))[2:])' "${d}" 2>/dev/null || true
+  fi
+}
+
+dir_is_owned_non_world_writable() {
+  local d="$1"
+  local mode=""
+  [[ -d "${d}" && ! -L "${d}" ]] || return 1
+  if [[ -z "${EXE_SUFFIX}" && ! -O "${d}" ]]; then
+    return 1
+  fi
+  mode="$(dir_mode_octal "${d}" || true)"
+  if [[ "${mode}" =~ ^[0-7]+$ ]] && (( (8#${mode} & 8#002) != 0 )); then
+    return 1
+  fi
+  return 0
 }
 
 cache_tree_is_safe() {
@@ -502,7 +575,7 @@ cache_tree_is_safe() {
     if [[ -L "${d}" ]]; then
       return 1
     fi
-    if [[ -e "${d}" && ! -d "${d}" ]]; then
+    if [[ -e "${d}" ]] && ! dir_is_owned_non_world_writable "${d}"; then
       return 1
     fi
   done
@@ -522,6 +595,9 @@ ensure_cache_dir_safe() {
       if [[ ! -d "${d}" ]]; then
         die_or_deny "error: cache path '${d}' exists and is not a directory."
       fi
+      if ! dir_is_owned_non_world_writable "${d}"; then
+        die_or_deny "error: refusing untrusted or world-writable cache directory '${d}'."
+      fi
     elif [[ "${d}" == "${DATA_HOME}" ]]; then
       mkdir -p "${d}" 2>/dev/null || die_or_deny "error: failed to create data directory '${d}'."
     else
@@ -529,10 +605,15 @@ ensure_cache_dir_safe() {
         if [[ -L "${d}" || ! -d "${d}" ]]; then
           die_or_deny "error: failed to create private cache directory '${d}'."
         fi
+        if ! dir_is_owned_non_world_writable "${d}"; then
+          die_or_deny "error: refusing untrusted or world-writable cache directory '${d}'."
+        fi
       }
     fi
   done
-  chmod 0700 "${CACHE_BIN_DIR}" 2>/dev/null || die_or_deny "error: failed to secure cache directory '${CACHE_BIN_DIR}'."
+  for d in "${DATA_HOME}/appsec-cockpit" "${DATA_HOME}/appsec-cockpit/v${VERSION}" "${CACHE_BIN_DIR}"; do
+    chmod 0700 "${d}" 2>/dev/null || die_or_deny "error: failed to secure cache directory '${d}'."
+  done
 }
 
 verify_binary_against_sidecar() {
@@ -567,7 +648,16 @@ VERIFY_ERR=""
 
 # 1. Explicit binary override (if provided).
 if [[ -n "${APPSEC_COCKPIT_BIN:-}" ]]; then
+  if [[ -L "${APPSEC_COCKPIT_BIN}" ]]; then
+    die_or_deny "error: refusing symlinked APPSEC_COCKPIT_BIN '${APPSEC_COCKPIT_BIN}'."
+  fi
   if [[ -f "${APPSEC_COCKPIT_BIN}" && -x "${APPSEC_COCKPIT_BIN}" ]]; then
+    if ! binary_matches_host "${APPSEC_COCKPIT_BIN}"; then
+      die_or_deny "error: APPSEC_COCKPIT_BIN '${APPSEC_COCKPIT_BIN}' is incompatible with ${OS_NAME}/${ARCH_NAME}."
+    fi
+    if ! verify_binary_against_sidecar "${APPSEC_COCKPIT_BIN}" 0 0; then
+      die_or_deny "${VERIFY_ERR}"
+    fi
     exec_checked "${APPSEC_COCKPIT_BIN}" "$@"
   fi
   die_or_deny "error: APPSEC_COCKPIT_BIN '${APPSEC_COCKPIT_BIN}' is missing or not executable."
@@ -597,11 +687,11 @@ RELEASE_BIN=""
 if [[ -f "${PLUGIN_ROOT}/Cargo.toml" && ! -L "${PLUGIN_ROOT}/Cargo.toml" ]]; then
   CARGO_DIR="${PLUGIN_ROOT}"
   CARGO_MANIFEST="${CARGO_DIR}/Cargo.toml"
-  RELEASE_BIN="${CARGO_DIR}/target/release/appsec-cockpit"
+  RELEASE_BIN="${CARGO_DIR}/target/release/appsec-cockpit${EXE_SUFFIX}"
 elif [[ -f "${PLUGIN_ROOT}/../../plugins/appsec-cockpit/Cargo.toml" && ! -L "${PLUGIN_ROOT}/../../plugins/appsec-cockpit/Cargo.toml" ]]; then
-  CARGO_DIR="$(cd "${PLUGIN_ROOT}/../../plugins/appsec-cockpit" && pwd)"
+  CARGO_DIR="$(cd -- "${PLUGIN_ROOT}/../../plugins/appsec-cockpit" >/dev/null && pwd)"
   CARGO_MANIFEST="${CARGO_DIR}/Cargo.toml"
-  RELEASE_BIN="${CARGO_DIR}/target/release/appsec-cockpit"
+  RELEASE_BIN="${CARGO_DIR}/target/release/appsec-cockpit${EXE_SUFFIX}"
 fi
 
 TARGET_TREE_SAFE=1
@@ -683,7 +773,7 @@ elif [[ -n "${APPSEC_COCKPIT_URL:-}" ]]; then
   die_or_deny "error: refusing unsupported APPSEC_COCKPIT_URL scheme (expected https:// or file://)."
 fi
 
-if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha256 /dev/null >/dev/null 2>&1; then
+if [[ "${ALLOW_DL}" -eq 1 && -z "${DATA_HOME_ERR}" ]] && command -v curl >/dev/null 2>&1 && compute_sha256 /dev/null >/dev/null 2>&1; then
   CURL_ARGS=(-fsSL --proto "=https" --tlsv1.2)
   if [[ "${DL_URL}" == file://* ]]; then
     CURL_ARGS=(-fsSL --proto "=file")
@@ -729,6 +819,10 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
   trap 'on_dl_exit' EXIT
 
   waited=0
+  max_wait=120
+  if [[ "${IS_HOOK}" -eq 0 ]]; then
+    max_wait=600
+  fi
   while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
     if [[ -L "${LOCK_DIR}" ]]; then
       fail_dl "error: refusing symlinked download lock '${LOCK_DIR}'."
@@ -738,7 +832,10 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
         evict_mtime="$(file_mtime_epoch "${EVICT_LOCK_DIR}" 2>/dev/null || true)"
         evict_now="$(date +%s 2>/dev/null || true)"
         if [[ "${evict_mtime}" =~ ^[0-9]+$ && "${evict_now}" =~ ^[0-9]+$ && $((evict_now - evict_mtime)) -ge 30 ]]; then
-          rm -rf "${EVICT_LOCK_DIR}" >/dev/null 2>&1 || true
+          evict_stale="${CACHE_BIN_DIR}/.dl.evict.stale.$$.${RANDOM:-0}"
+          if [[ ! -e "${evict_stale}" && ! -L "${evict_stale}" ]] && mv "${EVICT_LOCK_DIR}" "${evict_stale}" 2>/dev/null; then
+            rm -rf "${evict_stale}" >/dev/null 2>&1 || true
+          fi
         fi
       fi
       if mkdir "${EVICT_LOCK_DIR}" 2>/dev/null; then
@@ -753,7 +850,7 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
       fi
     fi
     waited=$((waited + 1))
-    if [[ "${waited}" -ge 120 ]]; then
+    if [[ "${waited}" -ge "${max_wait}" ]]; then
       fail_dl "error: timed out waiting for appsec-cockpit download lock (${LOCK_DIR})."
     fi
     sleep 0.25
@@ -769,7 +866,7 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
       fail_dl "${VERIFY_ERR}"
     fi
     DL_FINISHED=1
-    trap - EXIT
+    trap 'on_launcher_exit' EXIT
     cleanup_dl
     exec_checked "${CACHE_BIN}" "$@"
   fi
@@ -783,14 +880,35 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
     if [[ "${ACTUAL_SHA256}" != "${EXPECTED_TARBALL_SHA256}" ]]; then
       fail_dl "error: appsec-cockpit SHA-256 verification failed: expected ${EXPECTED_TARBALL_SHA256}, got ${ACTUAL_SHA256}"
     fi
+    TAR_LIST="$(tar -tzf "${TMP_TAR}" 2>/dev/null)" || fail_dl "error: failed to list downloaded appsec-cockpit archive."
+    while IFS= read -r tar_entry; do
+      [[ -z "${tar_entry}" ]] && continue
+      tar_norm="${tar_entry//\\//}"
+      case "${tar_norm}" in
+        -*|/*|..|../*|*/..|*/../*|[A-Za-z]:*)
+          fail_dl "error: refusing unsafe entry '${tar_entry}' in downloaded appsec-cockpit archive."
+          ;;
+      esac
+    done <<< "${TAR_LIST}"
+    TAR_META="$(tar -tvzf "${TMP_TAR}" 2>/dev/null)" || fail_dl "error: failed to inspect downloaded appsec-cockpit archive."
+    while IFS= read -r tv_entry; do
+      [[ -z "${tv_entry}" ]] && continue
+      case "${tv_entry}" in
+        -*|d*) ;;
+        *) fail_dl "error: refusing non-regular/link entry in downloaded appsec-cockpit archive." ;;
+      esac
+    done <<< "${TAR_META}"
     if ! tar -xzf "${TMP_TAR}" -C "${TMP_DIR}"; then
       fail_dl "error: failed to extract downloaded appsec-cockpit archive."
     fi
+    if [[ -L "${TMP_DIR}/bin" ]]; then
+      fail_dl "error: refusing symlinked bin directory inside extracted archive."
+    fi
     EXTRACTED=""
-    if [[ -f "${TMP_DIR}/appsec-cockpit" && ! -L "${TMP_DIR}/appsec-cockpit" ]]; then
-      EXTRACTED="${TMP_DIR}/appsec-cockpit"
-    elif [[ -f "${TMP_DIR}/bin/appsec-cockpit" && ! -L "${TMP_DIR}/bin/appsec-cockpit" ]]; then
-      EXTRACTED="${TMP_DIR}/bin/appsec-cockpit"
+    if [[ -f "${TMP_DIR}/appsec-cockpit${EXE_SUFFIX}" && ! -L "${TMP_DIR}/appsec-cockpit${EXE_SUFFIX}" ]]; then
+      EXTRACTED="${TMP_DIR}/appsec-cockpit${EXE_SUFFIX}"
+    elif [[ -f "${TMP_DIR}/bin/appsec-cockpit${EXE_SUFFIX}" && ! -L "${TMP_DIR}/bin/appsec-cockpit${EXE_SUFFIX}" ]]; then
+      EXTRACTED="${TMP_DIR}/bin/appsec-cockpit${EXE_SUFFIX}"
     fi
     if [[ -z "${EXTRACTED}" ]]; then
       fail_dl "error: downloaded archive did not contain regular appsec-cockpit binary."
@@ -800,25 +918,29 @@ if [[ "${ALLOW_DL}" -eq 1 ]] && command -v curl >/dev/null 2>&1 && compute_sha25
       fail_dl "error: downloaded appsec-cockpit binary is incompatible with ${OS_NAME}/${ARCH_NAME}."
     fi
     BIN_SHA256="$(compute_sha256 "${EXTRACTED}")" || fail_dl "error: failed to compute SHA-256 of extracted appsec-cockpit binary."
-    printf '%s  appsec-cockpit\n' "${BIN_SHA256}" > "${TMP_DIR}/appsec-cockpit.sha256" || fail_dl "error: failed to write cache SHA-256 sidecar."
+    printf '%s  appsec-cockpit%s\n' "${BIN_SHA256}" "${EXE_SUFFIX}" > "${TMP_DIR}/appsec-cockpit.sha256" || fail_dl "error: failed to write cache SHA-256 sidecar."
     chmod 0600 "${TMP_DIR}/appsec-cockpit.sha256" || fail_dl "error: failed to secure cache SHA-256 sidecar."
     if [[ -L "${CACHE_SHA_FILE}" || -L "${CACHE_BIN}" ]]; then
       fail_dl "error: refusing symlinked cache destination '${CACHE_BIN}'."
     fi
-    mv -f "${TMP_DIR}/appsec-cockpit.sha256" "${CACHE_SHA_FILE}" || fail_dl "error: failed to install cache SHA-256 sidecar."
+    rm -f "${CACHE_SHA_FILE}" >/dev/null 2>&1 || true
     mv -f "${EXTRACTED}" "${CACHE_BIN}" || fail_dl "error: failed to install cached appsec-cockpit binary."
+    if ! mv -f "${TMP_DIR}/appsec-cockpit.sha256" "${CACHE_SHA_FILE}"; then
+      rm -f "${CACHE_BIN}" >/dev/null 2>&1 || true
+      fail_dl "error: failed to install cache SHA-256 sidecar."
+    fi
     DL_FINISHED=1
-    trap - EXIT
+    trap 'on_launcher_exit' EXIT
     cleanup_dl
     exec_checked "${CACHE_BIN}" "$@"
   fi
   DL_FINISHED=1
-  trap - EXIT
+  trap 'on_launcher_exit' EXIT
   cleanup_dl
 fi
 
 # 5. Local Cargo release build fallback (for thin git checkouts when no binary existed yet).
-if [[ -n "${CARGO_MANIFEST}" && "${IS_HOOK}" -eq 0 && "${TARGET_TREE_SAFE}" -eq 1 ]]; then
+if [[ -n "${CARGO_MANIFEST}" && "${IS_HOOK}" -eq 0 && "${TARGET_TREE_SAFE}" -eq 1 && -z "${CARGO_PKG_NAME:-}" ]]; then
   if CARGO_BIN="$(find_cargo_bin)"; then
     if run_cargo_release_build "${CARGO_BIN}" "${CARGO_DIR}"; then
       if [[ ! -L "${CARGO_DIR}/target" && ! -L "${CARGO_DIR}/target/release" && -f "${RELEASE_BIN}" && -x "${RELEASE_BIN}" && ! -L "${RELEASE_BIN}" ]] && binary_matches_host "${RELEASE_BIN}"; then
@@ -828,7 +950,7 @@ if [[ -n "${CARGO_MANIFEST}" && "${IS_HOOK}" -eq 0 && "${TARGET_TREE_SAFE}" -eq 
   fi
 fi
 
-if [[ -n "${DATA_HOME_ERR}" && "${ALLOW_DL}" -eq 0 && -z "${CARGO_MANIFEST}" ]]; then
+if [[ -n "${DATA_HOME_ERR}" ]]; then
   die_or_deny "${DATA_HOME_ERR}"
 elif [[ -z "${TARGET_TARBALL_SHA256}" && "${DL_URL}" != file://* ]]; then
   die_or_deny "error: unable to locate or build appsec-cockpit v${VERSION} (${TARGET_TRIPLE}; no prebuilt Release tarball SHA-256 published for ${TARGET_TRIPLE} yet — set APPSEC_COCKPIT_BIN, build from source checkout with cargo, or set APPSEC_COCKPIT_URL=file://... with APPSEC_COCKPIT_TARBALL_SHA256)."

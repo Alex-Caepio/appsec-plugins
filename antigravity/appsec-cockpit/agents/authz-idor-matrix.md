@@ -3,7 +3,7 @@ name: authz-idor-matrix
 description: "Use this agent to audit broken access control, missing auth middleware, IDOR/BOLA, privilege escalation, multi-tenant isolation, and OpenAPI/GraphQL/gRPC schema-vs-router gaps in strictly read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # AuthZ & IDOR Matrix Agent

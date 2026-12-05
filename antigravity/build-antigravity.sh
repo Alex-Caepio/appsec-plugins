@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." >/dev/null && pwd)"
 
 exec python3 - "${REPO_ROOT}" "$@" <<'PY'
 from __future__ import annotations
@@ -202,7 +203,7 @@ def parse_checksum_entry(
             if allow_bare and fallback is None:
                 fallback = digest
             continue
-        raw_name = parts[-1].lstrip("*")
+        raw_name = parts[-1].lstrip("*").replace("\\", "/")
         while raw_name.startswith("./") or raw_name.startswith("/"):
             if raw_name.startswith("./"):
                 raw_name = raw_name[2:]
@@ -234,8 +235,8 @@ def load_sha256sums(sums_path: pathlib.Path) -> dict[str, str]:
         if len(parts) >= 2:
             digest = parts[0].lstrip("\\").lower()
             if re.fullmatch(r"[0-9a-f]{64}", digest):
-                filename = parts[-1].lstrip("*")
-                sums[pathlib.Path(filename).name] = digest
+                filename = parts[-1].lstrip("*").replace("\\", "/")
+                sums[pathlib.PurePosixPath(filename).name] = digest
     return sums
 
 
@@ -311,12 +312,15 @@ def read_tar_member(tar_path: pathlib.Path, bin_name: str, expected_tar_sha256: 
         members = tf.getmembers()
         for member in members:
             norm = member.name.replace("\\", "/")
-            if norm.startswith("/") or ".." in pathlib.PurePosixPath(norm).parts:
+            if norm.startswith("/") or ".." in pathlib.PurePosixPath(norm).parts or re.match(r"^[A-Za-z]:", norm):
                 raise ValueError(f"Unsafe path in archive {tar_path.name}: {member.name!r}")
             if member.issym() or member.islnk():
                 raise ValueError(f"Refusing link member in archive {tar_path.name}: {member.name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Refusing non-regular member in archive {tar_path.name}: {member.name!r}")
         for member in members:
-            if member.isfile() and pathlib.Path(member.name).name == bin_name:
+            norm = member.name.replace("\\", "/")
+            if member.isfile() and pathlib.PurePosixPath(norm).name == bin_name:
                 f = tf.extractfile(member)
                 if f is not None:
                     return f.read()
@@ -363,7 +367,27 @@ def check_binary_target_arch(
                 f"Packaged '{bin_name}' Mach-O cputype=0x{cputype:x} does not match target '{target}'."
             )
         return
-    if data[:4] in (b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+    # Mach-O universal/fat binary (disambiguate from Java .class 0xcafebabe via nfat_arch + fat_arch cputypes)
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        if not target.startswith("darwin-") or len(data) < 8:
+            raise ValueError(f"Packaged '{bin_name}' is universal Mach-O/0xcafebabe, incompatible with target '{target}'.")
+        endian = "big" if data[:4] == b"\xca\xfe\xba\xbe" else "little"
+        nfat_arch = int.from_bytes(data[4:8], endian)
+        if nfat_arch < 1 or nfat_arch > 32 or len(data) < 8 + 20 * nfat_arch:
+            raise ValueError(
+                f"Packaged '{bin_name}' has invalid Mach-O fat header (nfat_arch={nfat_arch}) for '{target}'."
+            )
+        expected_cpu = {"darwin-x86_64": 0x01000007, "darwin-arm64": 0x0100000C}.get(target)
+        cpus = [
+            int.from_bytes(data[8 + idx * 20 : 12 + idx * 20], endian)
+            for idx in range(nfat_arch)
+        ]
+        if expected_cpu is None or expected_cpu not in cpus:
+            raise ValueError(
+                f"Packaged '{bin_name}' universal Mach-O lacks slice for target '{target}' (cpus={[hex(c) for c in cpus]})."
+            )
+        return
+    if data[:4] in (b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):
         if not target.startswith("darwin-"):
             raise ValueError(f"Packaged '{bin_name}' is Darwin Mach-O, incompatible with target '{target}'.")
         return
@@ -371,6 +395,17 @@ def check_binary_target_arch(
     if data[:2] == b"MZ":
         if not target.startswith("windows-"):
             raise ValueError(f"Packaged '{bin_name}' is Windows PE, incompatible with target '{target}'.")
+        if len(data) < 64:
+            raise ValueError(f"Packaged '{bin_name}' has truncated PE header.")
+        pe_offset = int.from_bytes(data[60:64], "little")
+        if pe_offset + 6 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+            raise ValueError(f"Packaged '{bin_name}' has invalid PE signature.")
+        machine = int.from_bytes(data[pe_offset + 4 : pe_offset + 6], "little")
+        expected_pe = {"windows-x86_64": 0x8664, "windows-aarch64": 0xAA64}.get(target)
+        if expected_pe is None or machine != expected_pe:
+            raise ValueError(
+                f"Packaged '{bin_name}' PE Machine=0x{machine:x} does not match target '{target}'."
+            )
         return
     raise ValueError(f"Unrecognized executable binary format for '{bin_name}' (target '{target}').")
 
@@ -394,32 +429,39 @@ def check_binary_capability(
         tmp_bin.write_bytes(data)
         os.chmod(tmp_bin, 0o755)
         stem = bin_name[:-4] if bin_name.endswith(".exe") else bin_name
-        if stem == "appsec-cockpit":
-            proc = subprocess.run(
-                [str(tmp_bin), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            combined = proc.stdout + proc.stderr
-            if proc.returncode != 0 or "appsec-cockpit" not in combined or expected_version not in combined:
-                raise RuntimeError(
-                    f"Packaged appsec-cockpit failed `--version` check for v{expected_version} "
-                    f"(exit {proc.returncode}): {combined.strip()}"
+        try:
+            if stem == "appsec-cockpit":
+                proc = subprocess.run(
+                    [str(tmp_bin), "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
                 )
-        elif stem == "infra-engine":
-            proc = subprocess.run(
-                [str(tmp_bin), "--help"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            combined = f"{proc.stdout}\n{proc.stderr}"
-            tokens = re.split(r"[^a-zA-Z0-9_-]+", combined)
-            if proc.returncode != 0 or "appsec" not in tokens:
-                raise RuntimeError(
-                    f"Packaged infra-engine does not advertise the `appsec` subcommand (exit {proc.returncode})."
+                combined = proc.stdout + proc.stderr
+                ver_re = rf"(?<!\d){re.escape(expected_version)}(?!\d)"
+                if proc.returncode != 0 or "appsec-cockpit" not in combined or not re.search(ver_re, combined):
+                    raise RuntimeError(
+                        f"Packaged appsec-cockpit failed `--version` check for v{expected_version} "
+                        f"(exit {proc.returncode}): {combined.strip()}"
+                    )
+            elif stem == "infra-engine":
+                proc = subprocess.run(
+                    [str(tmp_bin), "--help"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
                 )
+                combined = f"{proc.stdout}\n{proc.stderr}"
+                tokens = re.split(r"[^a-zA-Z0-9_-]+", combined)
+                if proc.returncode != 0 or "appsec" not in tokens:
+                    raise RuntimeError(
+                        f"Packaged infra-engine does not advertise the `appsec` subcommand (exit {proc.returncode})."
+                    )
+        except PermissionError as exc:
+            raise RuntimeError(
+                f"Failed executing temporary binary {tmp_bin} ({exc}); "
+                "if TMPDIR is mounted noexec, set TMPDIR to an executable directory."
+            ) from exc
 
 
 def binary_is_stale_against_sources(repo_root: pathlib.Path, bin_path: pathlib.Path) -> bool:
@@ -429,9 +471,15 @@ def binary_is_stale_against_sources(repo_root: pathlib.Path, bin_path: pathlib.P
     pkg_dir = repo_root / "plugins" / "appsec-cockpit"
     watch = [pkg_dir / "Cargo.toml", pkg_dir / "Cargo.lock", pkg_dir / "build.rs"]
     src_dir = pkg_dir / "src"
-    if src_dir.is_dir():
-        watch.extend(p for p in src_dir.rglob("*") if p.is_file())
-    return any(p.is_file() and p.stat().st_mtime > bin_mtime for p in watch)
+    if src_dir.is_dir() and not src_dir.is_symlink():
+        for dirpath_str, dirnames, filenames in os.walk(src_dir, followlinks=False):
+            dirpath = pathlib.Path(dirpath_str)
+            dirnames[:] = [d for d in dirnames if not (dirpath / d).is_symlink()]
+            for fname in filenames:
+                p = dirpath / fname
+                if p.is_file() and not p.is_symlink():
+                    watch.append(p)
+    return any(p.is_file() and not p.is_symlink() and p.stat().st_mtime > bin_mtime for p in watch)
 
 
 def find_cargo_bin() -> str | None:
@@ -439,13 +487,18 @@ def find_cargo_bin() -> str | None:
     if which:
         return which
     cargo_home = pathlib.Path(os.environ.get("CARGO_HOME") or (pathlib.Path.home() / ".cargo"))
-    cand = cargo_home / "bin" / "cargo"
+    exe = ".exe" if platform.system().lower().startswith("win") else ""
+    cand = cargo_home / "bin" / f"cargo{exe}"
     return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else None
 
 
-def try_cargo_build_cockpit(repo_root: pathlib.Path) -> pathlib.Path | None:
+def try_cargo_build_cockpit(repo_root: pathlib.Path, exe_suffix: str = "") -> pathlib.Path | None:
     pkg_dir = repo_root / "plugins" / "appsec-cockpit"
     manifest = pkg_dir / "Cargo.toml"
+    target_dir = pkg_dir / "target"
+    release_dir = target_dir / "release"
+    if target_dir.is_symlink() or release_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked Cargo target directory under {target_dir}")
     cargo_bin = find_cargo_bin()
     if not manifest.is_file() or cargo_bin is None:
         return None
@@ -465,34 +518,78 @@ def try_cargo_build_cockpit(repo_root: pathlib.Path) -> pathlib.Path | None:
         "CARGO_BUILD_RUSTC_WRAPPER",
         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
         "CARGO_BUILD_RUSTFLAGS",
     ):
         clean_env.pop(var, None)
     print(f"Building appsec-cockpit from source: {' '.join(cmd)}")
     subprocess.run(cmd, cwd=pkg_dir, env=clean_env, check=True)
-    built = pkg_dir / "target" / "release" / "appsec-cockpit"
+    if target_dir.is_symlink() or release_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked Cargo target directory under {target_dir}")
+    built = release_dir / f"appsec-cockpit{exe_suffix}"
     return built if built.is_file() and not built.is_symlink() else None
+
+
+def _path_without_binary(raw_path: str, names: tuple[str, ...]) -> str:
+    kept: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        p = pathlib.Path(entry)
+        if not p.is_dir():
+            continue
+        if any((p / name).exists() for name in names):
+            continue
+        kept.append(entry)
+    return os.pathsep.join(kept)
 
 
 def ensure_engine_via_cockpit(
     cockpit_bytes: bytes,
     cached_bin_dir: pathlib.Path,
+    target: str,
     *,
     allow_path_fallback: bool = False,
-) -> pathlib.Path | None:
+) -> tuple[pathlib.Path, bool] | None:
     offline_env = os.environ.get("APPSEC_OFFLINE", "").strip().lower()
     if offline_env in {"1", "true", "yes", "on"}:
         return None
+    exe_suffix = ".exe" if target.startswith("windows-") else ""
     with tempfile.TemporaryDirectory(prefix="agy-ensure-engine-") as tmpdir:
-        tmp_cockpit = pathlib.Path(tmpdir) / "appsec-cockpit"
+        stage_bin_dir = pathlib.Path(tmpdir) / "bin"
+        stage_bin_dir.mkdir(mode=0o700)
+        tmp_cockpit = stage_bin_dir / f"appsec-cockpit{exe_suffix}"
         tmp_cockpit.write_bytes(cockpit_bytes)
         os.chmod(tmp_cockpit, 0o755)
-        proc = subprocess.run(
-            [str(tmp_cockpit), "ensure-engine", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
+        clean_env = os.environ.copy()
+        for var in (
+            "PLUGIN_ROOT",
+            "APPSEC_PLUGIN_ROOT",
+            "CLAUDE_PLUGIN_ROOT",
+            "ANTIGRAVITY_PLUGIN_ROOT",
+            "CODEX_PLUGIN_ROOT",
+            "APPSEC_INFRA_ENGINE",
+            "APPSEC_INFRA_ENGINE_URL",
+        ):
+            clean_env.pop(var, None)
+        if not allow_path_fallback:
+            clean_env["PATH"] = _path_without_binary(
+                clean_env.get("PATH", ""),
+                ("infra-engine", "infra-engine.exe", "infra-engine.cmd", "infra-engine.bat"),
+            )
+        try:
+            proc = subprocess.run(
+                [str(tmp_cockpit), "ensure-engine", "--json"],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=180,
+            )
+        except PermissionError as exc:
+            raise RuntimeError(
+                f"Failed executing temporary binary {tmp_cockpit} ({exc}); "
+                "if TMPDIR is mounted noexec, set TMPDIR to an executable directory."
+            ) from exc
         if proc.returncode != 0:
             return None
         try:
@@ -500,15 +597,16 @@ def ensure_engine_via_cockpit(
         except json.JSONDecodeError:
             info = {}
         source = info.get("source")
-        if source == "path" and not allow_path_fallback:
+        if source == "path_env" and not allow_path_fallback:
             return None
         ep = info.get("engine_path")
         if isinstance(ep, str):
             p = pathlib.Path(ep)
             if not p.is_symlink() and p.is_file():
-                return p
-    cand = cached_bin_dir / "infra-engine"
-    return cand if not cand.is_symlink() and cand.is_file() else None
+                need_sidecar = not (source == "path_env" and allow_path_fallback)
+                return p, need_sidecar
+    cand = cached_bin_dir / f"infra-engine{exe_suffix}"
+    return (cand, True) if not cand.is_symlink() and cand.is_file() else None
 
 
 def resolve_binary_bytes(
@@ -577,7 +675,8 @@ def resolve_binary_bytes(
         return finalize(data, str(path), allow_shebang=True)
 
     if prefer_cargo_rebuild and cargo_fallback_fn is not None:
-        built = cargo_fallback_fn()
+        built_res = cargo_fallback_fn()
+        built = built_res[0] if isinstance(built_res, tuple) else built_res
         if built is not None and built.is_file() and not built.is_symlink():
             return finalize(built.read_bytes(), str(built), allow_shebang=False)
 
@@ -587,6 +686,13 @@ def resolve_binary_bytes(
             raise ValueError(f"Refusing symlinked candidate binary for {bin_name}: {path}")
         if path.is_file():
             data = path.read_bytes()
+            try:
+                check_binary_target_arch(bin_name, data, target, allow_shebang=False)
+            except ValueError:
+                # Skip wrong-architecture host binaries when cross-targeting unless explicitly specified.
+                if target != detect_host_target():
+                    continue
+                raise
             need_sidecar = (
                 require_candidate_sidecar
                 and expected_bin_sha256 is None
@@ -599,13 +705,7 @@ def resolve_binary_bytes(
                 target,
                 require_sidecar=need_sidecar,
             )
-            try:
-                return finalize(data, str(path), allow_shebang=False)
-            except ValueError:
-                # Skip wrong-architecture host binaries when cross-targeting unless explicitly specified.
-                if target != detect_host_target():
-                    continue
-                raise
+            return finalize(data, str(path), allow_shebang=False)
 
     for tar_path in tar_paths:
         known_tar = KNOWN_TARBALL_SHA256.get(tar_path.name)
@@ -624,7 +724,11 @@ def resolve_binary_bytes(
             return finalize(data, f"{tar_path}!{bin_name}", allow_shebang=False)
 
     if cargo_fallback_fn is not None:
-        built = cargo_fallback_fn()
+        built_res = cargo_fallback_fn()
+        if isinstance(built_res, tuple):
+            built, need_fb_sidecar = built_res
+        else:
+            built, need_fb_sidecar = built_res, True
         if built is not None and built.is_file() and not built.is_symlink():
             data = built.read_bytes()
             if require_candidate_sidecar and expected_bin_sha256 is None and built not in unverified_set:
@@ -633,7 +737,7 @@ def resolve_binary_bytes(
                     bin_name,
                     data,
                     target,
-                    require_sidecar=True,
+                    require_sidecar=need_fb_sidecar,
                 )
             return finalize(data, str(built), allow_shebang=False)
 
@@ -650,6 +754,15 @@ def resolve_binary_bytes(
     raise FileNotFoundError(f"Missing compiled binary '{bin_name}'. Checked: {searched}")
 
 
+def _assert_no_symlink_under(path: pathlib.Path, root: pathlib.Path) -> None:
+    rel = path.relative_to(root)
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink path component: {cur}")
+
+
 def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[str, dict]:
     ext_dir = repo_root / "antigravity" / name
     plugin_json_path = ext_dir / "plugin.json"
@@ -659,6 +772,18 @@ def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[
     agents_md_path = ext_dir / "rules" / "AGENTS.md"
     launcher_path = ext_dir / "scripts" / "run-appsec-cockpit"
     canon_launcher_path = repo_root / "plugins" / name / "scripts" / "run-appsec-cockpit"
+    cargo_toml_path = repo_root / "plugins" / name / "Cargo.toml"
+
+    for req_path in (
+        ext_dir,
+        plugin_json_path,
+        mcp_json_path,
+        hooks_json_path,
+        marketplace_path,
+        agents_md_path,
+        launcher_path,
+    ):
+        _assert_no_symlink_under(req_path, repo_root)
 
     plugin_meta = json.loads(plugin_json_path.read_text(encoding="utf-8"))
     mcp_meta = json.loads(mcp_json_path.read_text(encoding="utf-8"))
@@ -667,16 +792,28 @@ def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[
 
     if plugin_meta.get("name") != name:
         raise ValueError(f"{plugin_json_path}: expected name '{name}', got {plugin_meta.get('name')!r}")
+    plugin_ver = plugin_meta.get("version")
+    if not isinstance(plugin_ver, str) or not plugin_ver.strip():
+        raise ValueError(f"{plugin_json_path}: missing or invalid `version`")
+
     if "mcpServers" not in mcp_meta or not mcp_meta["mcpServers"]:
         raise ValueError(f"{mcp_json_path}: missing mcpServers")
     if not isinstance(hooks_meta, dict) or not hooks_meta:
         raise ValueError(f"{hooks_json_path}: expected non-empty hook object")
+
     logo_rel = plugin_meta.get("logo")
-    if logo_rel:
-        logo_path = (ext_dir / logo_rel).resolve()
-        logo_path.relative_to(ext_dir.resolve())
-        if not logo_path.is_file():
-            raise ValueError(f"{plugin_json_path}: missing logo asset '{logo_rel}'")
+    if not isinstance(logo_rel, str) or not logo_rel.strip():
+        raise ValueError(f"{plugin_json_path}: missing `logo`")
+    logo_rel_path = pathlib.Path(logo_rel)
+    if logo_rel_path.is_absolute():
+        raise ValueError(f"{plugin_json_path}: `logo` must be a relative path, got {logo_rel!r}")
+    if not logo_rel.endswith((".svg", ".png")):
+        raise ValueError(f"{plugin_json_path}: `logo` must be .svg or .png, got {logo_rel!r}")
+    logo_path = (ext_dir / logo_rel_path).resolve()
+    logo_path.relative_to(ext_dir.resolve())
+    _assert_no_symlink_under(logo_path, ext_dir.resolve())
+    if not logo_path.is_file():
+        raise ValueError(f"{plugin_json_path}: missing logo asset '{logo_rel}'")
 
     if not agents_md_path.is_file():
         raise ValueError(f"Missing Antigravity rule file: {agents_md_path}")
@@ -691,46 +828,83 @@ def validate_antigravity_manifests(repo_root: pathlib.Path, name: str) -> tuple[
     if canon_launcher_path.is_file() and launcher_path.read_bytes() != canon_launcher_path.read_bytes():
         raise ValueError(f"Launcher parity drift between {canon_launcher_path} and {launcher_path}")
 
+    launch_ver_m = re.search(r'^VERSION="([^"]+)"', launcher_path.read_text(encoding="utf-8"), re.MULTILINE)
+    if not launch_ver_m or launch_ver_m.group(1) != plugin_ver:
+        raise ValueError(
+            f"Version mismatch between {plugin_json_path} ({plugin_ver!r}) and {launcher_path} ({launch_ver_m.group(1) if launch_ver_m else None!r})"
+        )
+    if cargo_toml_path.is_file() and not cargo_toml_path.is_symlink():
+        cargo_ver_m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml_path.read_text(encoding="utf-8"), re.MULTILINE)
+        if not cargo_ver_m or cargo_ver_m.group(1) != plugin_ver:
+            raise ValueError(
+                f"Version mismatch between {plugin_json_path} ({plugin_ver!r}) and {cargo_toml_path} ({cargo_ver_m.group(1) if cargo_ver_m else None!r})"
+            )
+
     sync_script = repo_root / "scripts" / "sync-skills.py"
     if sync_script.is_file():
         subprocess.run([sys.executable, str(sync_script), "--check"], cwd=repo_root, check=True)
 
+    owner = market_meta.get("owner")
+    if not isinstance(owner, dict) or not str(owner.get("name", "")).strip() or not str(owner.get("url", "")).startswith("https://"):
+        raise ValueError(f"{marketplace_path}: missing valid `owner` object")
+
     market_entry = next(
-        (p for p in market_meta.get("plugins", []) if p.get("name") == name),
+        (p for p in market_meta.get("plugins", []) if isinstance(p, dict) and p.get("name") == name),
         None,
     )
     if market_entry is None:
         raise ValueError(f"{marketplace_path}: missing plugin entry for '{name}'")
-    if market_entry.get("version") != plugin_meta.get("version"):
+    market_ver = market_entry.get("version")
+    if not isinstance(market_ver, str) or not market_ver.strip() or market_ver != plugin_ver:
         raise ValueError(
-            f"Version mismatch between {plugin_json_path} ({plugin_meta.get('version')}) "
-            f"and {marketplace_path} ({market_entry.get('version')})"
+            f"Version mismatch between {plugin_json_path} ({plugin_ver!r}) "
+            f"and {marketplace_path} ({market_ver!r})"
         )
-    return str(plugin_meta.get("version", "0.1.1")), market_entry
+    src_obj = market_entry.get("source")
+    if (
+        not isinstance(src_obj, dict)
+        or src_obj.get("source") != "url"
+        or not str(src_obj.get("url", "")).startswith("https://")
+        or not re.fullmatch(r"[0-9a-f]{64}", str(src_obj.get("sha256", "")))
+    ):
+        raise ValueError(f"{marketplace_path}: invalid plugin `source` object")
+    return plugin_ver, market_entry
 
 
-def load_gitignore_rules(gitignore_path: pathlib.Path) -> tuple[set[str], list[str]]:
+def load_gitignore_rules(gitignore_path: pathlib.Path) -> tuple[set[str], list[str], set[str]]:
     dir_names = set(DEFAULT_IGNORED_DIRS)
     glob_patterns = list(DEFAULT_IGNORED_GLOBS)
+    negated_names: set[str] = set()
     if not gitignore_path.is_file() or gitignore_path.is_symlink():
-        return dir_names, glob_patterns
+        return dir_names, glob_patterns, negated_names
     for raw_line in gitignore_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("!"):
+        line = raw_line.strip().replace("\\", "/")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("!"):
+            negated_names.add(line[1:].lstrip("/"))
             continue
         if line.endswith("/"):
             dir_names.add(line.rstrip("/").lstrip("/"))
         else:
             glob_patterns.append(line.lstrip("/"))
-    return dir_names, glob_patterns
+    return dir_names, glob_patterns, negated_names
 
 
-def is_ignored_entry(rel_parts: tuple[str, ...], rel_posix: str, ignored_dirs: set[str], ignored_globs: list[str]) -> bool:
+def is_ignored_entry(
+    rel_parts: tuple[str, ...],
+    rel_posix: str,
+    ignored_dirs: set[str],
+    ignored_globs: list[str],
+    negated_names: set[str] | None = None,
+) -> bool:
     if any(part in SKIP_NAMES or part in ignored_dirs for part in rel_parts[:-1]):
         return True
     name = rel_parts[-1]
     if name in SKIP_NAMES or name in ignored_dirs:
         return True
+    if negated_names and (rel_posix in negated_names or name in negated_names):
+        return False
     for pat in ignored_globs:
         if "/" in pat:
             if fnmatch.fnmatchcase(rel_posix, pat):
@@ -748,26 +922,44 @@ def collect_plugin_entries(
     search_dist_dir: pathlib.Path | None = None,
 ):
     src_dir = repo_root / "antigravity" / name
+    _assert_no_symlink_under(src_dir, repo_root)
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Missing Antigravity extension directory: {src_dir}")
 
-    ignored_dirs, ignored_globs = load_gitignore_rules(src_dir / ".gitignore")
+    ignored_dirs, ignored_globs, negated_names = load_gitignore_rules(src_dir / ".gitignore")
     entries: list[tuple[str, bytes, bool]] = []
-    for path in sorted(src_dir.rglob("*")):
-        rel_path = path.relative_to(src_dir)
-        rel = rel_path.as_posix()
-        if is_ignored_entry(rel_path.parts, rel, ignored_dirs, ignored_globs):
-            continue
-        if rel.startswith("bin/"):
-            continue
-        if path.is_symlink():
-            raise ValueError(f"Refusing symlink inside Antigravity plugin tree: {path}")
-        if not path.is_file():
-            continue
-        is_exec = rel.startswith(("scripts/", "bin/")) or (
-            rel.startswith("skills/") and "/scripts/" in rel
-        )
-        entries.append((rel, path.read_bytes(), is_exec))
+    for dirpath_str, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        dirpath = pathlib.Path(dirpath_str)
+        clean_dirnames: list[str] = []
+        for dname in sorted(dirnames):
+            dpath = dirpath / dname
+            rel_d = dpath.relative_to(src_dir)
+            rel_d_posix = rel_d.as_posix()
+            if rel_d_posix == "bin" or rel_d_posix.startswith("bin/"):
+                continue
+            if is_ignored_entry(rel_d.parts, rel_d_posix, ignored_dirs, ignored_globs, negated_names):
+                continue
+            if dpath.is_symlink():
+                raise ValueError(f"Refusing symlink inside Antigravity plugin tree: {dpath}")
+            clean_dirnames.append(dname)
+        dirnames[:] = clean_dirnames
+
+        for fname in sorted(filenames):
+            path = dirpath / fname
+            rel_path = path.relative_to(src_dir)
+            rel = rel_path.as_posix()
+            if rel.startswith("bin/"):
+                continue
+            if is_ignored_entry(rel_path.parts, rel, ignored_dirs, ignored_globs, negated_names):
+                continue
+            if path.is_symlink():
+                raise ValueError(f"Refusing symlink inside Antigravity plugin tree: {path}")
+            if not path.is_file():
+                continue
+            is_exec = rel.startswith(("scripts/", "bin/")) or (
+                rel.startswith("skills/") and "/scripts/" in rel
+            )
+            entries.append((rel, path.read_bytes(), is_exec))
 
     search_dirs: list[pathlib.Path] = []
     if search_dist_dir is not None:
@@ -798,9 +990,29 @@ def collect_plugin_entries(
                 engine_tars.append(cand_e)
 
     exe_suffix = ".exe" if args.target.startswith("windows-") else ""
-    target_release_bin = repo_root / "plugins" / "appsec-cockpit" / "target" / "release" / f"appsec-cockpit{exe_suffix}"
+    pkg_dir = repo_root / "plugins" / "appsec-cockpit"
+    target_dir = pkg_dir / "target"
+    release_dir = target_dir / "release"
+    if target_dir.is_symlink() or release_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked Cargo target directory under {target_dir}")
+    target_release_bin = release_dir / f"appsec-cockpit{exe_suffix}"
     can_build_host = (not args.no_build) and (args.target == detect_host_target())
-    prefer_rebuild = can_build_host and binary_is_stale_against_sources(repo_root, target_release_bin)
+    is_stale_release = binary_is_stale_against_sources(repo_root, target_release_bin)
+    prefer_rebuild = can_build_host and is_stale_release
+    if (
+        args.appsec_cockpit_bin is None
+        and not os.environ.get("APPSEC_COCKPIT_BIN")
+        and args.target == detect_host_target()
+        and target_release_bin.is_file()
+        and not target_release_bin.is_symlink()
+        and is_stale_release
+        and (args.no_build or find_cargo_bin() is None)
+    ):
+        print(
+            f"Warning: {target_release_bin} is stale against Cargo/src files and cannot be rebuilt "
+            "(cargo unavailable or --no-build set).",
+            file=sys.stderr,
+        )
 
     cockpit_bin_name = f"appsec-cockpit{exe_suffix}"
     cockpit_bytes, cockpit_src, cockpit_sha = resolve_binary_bytes(
@@ -823,14 +1035,21 @@ def collect_plugin_entries(
         require_candidate_sidecar=True,
         unverified_paths={target_release_bin},
         allow_path_fallback=args.allow_path_fallback,
-        cargo_fallback_fn=(lambda: try_cargo_build_cockpit(repo_root)) if can_build_host else None,
+        cargo_fallback_fn=(lambda: try_cargo_build_cockpit(repo_root, exe_suffix)) if can_build_host else None,
         prefer_cargo_rebuild=prefer_rebuild,
     )
     entries.append((f"bin/{cockpit_bin_name}", cockpit_bytes, True))
 
     engine_bin_name = f"infra-engine{exe_suffix}"
     engine_fallback_fn = (
-        (lambda: ensure_engine_via_cockpit(cockpit_bytes, cached_bin_dir, allow_path_fallback=args.allow_path_fallback))
+        (
+            lambda: ensure_engine_via_cockpit(
+                cockpit_bytes,
+                cached_bin_dir,
+                args.target,
+                allow_path_fallback=args.allow_path_fallback,
+            )
+        )
         if can_build_host
         else None
     )
@@ -993,8 +1212,13 @@ def main():
                 compat_zip = dist_dir / f"{name}-antigravity.zip"
                 copy_file_atomic(qualified_zip, compat_zip)
                 print(f"{digest}  {compat_zip.name} ({compat_zip.stat().st_size} bytes)")
+            if args.verify_marketplace_sha256:
+                if args.target != "linux-x86_64" or not emit_compat:
+                    raise ValueError(
+                        "--verify-marketplace-sha256 is only valid for linux-x86_64 with compatibility zip enabled."
+                    )
             expected_market_sha = str(market_entry.get("source", {}).get("sha256", "")).lower()
-            if expected_market_sha and expected_market_sha != digest:
+            if expected_market_sha and expected_market_sha != digest and (args.verify_marketplace_sha256 or emit_compat):
                 msg = (
                     f"Note: antigravity/marketplace.json source.sha256 ({expected_market_sha}) "
                     f"differs from newly built archive ({digest})."

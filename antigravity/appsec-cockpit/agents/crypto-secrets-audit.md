@@ -3,7 +3,7 @@ name: crypto-secrets-audit
 description: "Use this agent to audit password hashing, JWT/tokens, CSPRNG, TLS, and secret hygiene using redacted appsec_scan and appsec_domain_audit receipts without raw secret reads."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # Crypto & Secrets Audit Agent

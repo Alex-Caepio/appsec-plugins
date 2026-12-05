@@ -3,7 +3,7 @@ name: business-logic-race
 description: "Use this agent to audit concurrency races (TOCTOU, double-spend), idempotency gaps, numeric/quota abuse, and workflow state-machine bypasses in read-only mode."
 subagent: true
 mainAgent: false
-tools: [read_file, write_file, run_command]
+tools: [read_file, write_file]
 ---
 
 # Business Logic & Race Audit Agent
