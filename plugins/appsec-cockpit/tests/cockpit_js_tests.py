@@ -59,112 +59,17 @@ JS_MODULES = (
     "js/init.js",
 )
 
-HARNESS_STUB_DOM = """
-<main id="app">
-  <div class="header">
-    <div class="brand">
-      <span>AppSec Cockpit</span>
-      <span id="status-pill" class="pill" role="status" aria-live="polite">Ready</span>
-    </div>
-    <div class="header-meta">
-      <div id="pinned-ctx-slot" class="hidden"></div>
-      <div id="ai-threads-slot" class="hidden"></div>
-      <div id="meta-line" class="header-meta"></div>
-      <div class="header-kbd-actions">
-        <button type="button" id="cmd-palette-btn" class="kbd-trigger">Commands</button>
-        <button type="button" id="fullscreen-btn" class="kbd-trigger" aria-pressed="false">Fullscreen</button>
-        <button type="button" id="shortcuts-btn" class="kbd-trigger">?</button>
-      </div>
-    </div>
-  </div>
-  <div id="loading-shell" class="loading-shell">
-    <div id="loading-bar" class="loading-bar hidden" aria-hidden="true"><div class="loading-bar-fill"></div></div>
-    <div id="loading-progress-note" class="loading-progress-note hidden" aria-live="polite"></div>
-    <button type="button" id="loading-cancel-btn" class="compact danger hidden" title="Cancel running operation">Cancel</button>
-  </div>
-  <div id="banner" class="banner hidden" role="alert" aria-live="assertive"></div>
-  <div id="controls" class="toolbar hidden">
-    <input id="project-input" type="text" />
-    <button type="button" class="cta busy-lock" data-tool="appsec_scan">Scan</button>
-    <details id="more-tools-menu" class="menu-dropdown">
-      <summary class="menu-trigger" aria-haspopup="menu" aria-expanded="false">Tools</summary>
-      <div class="menu-popover" role="menu">
-        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_gate">Gate</button>
-        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_domain_audit">Domain Audit</button>
-        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_redteam">Red-Team</button>
-        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_crosswalk" data-asvs="asvs_v5">ASVS Crosswalk</button>
-        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_portfolio">Portfolio</button>
-        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_status">Status</button>
-        <button type="button" role="menuitem" id="tool-ensure-engine-btn" class="busy-lock" data-tool="appsec_ensure_engine">Ensure Engine</button>
-        <button type="button" role="menuitem" id="tool-diff-scan-btn" class="busy-lock">Diff Scan…</button>
-        <button type="button" role="menuitem" class="busy-lock" data-tool="appsec_sarif">Export SARIF</button>
-        <button type="button" role="menuitem" id="tool-export-report-btn">Export Report…</button>
-      </div>
-    </details>
-  </div>
-  <div id="diff-scan-bar" class="card hidden">
-    <input id="diff-base-input" type="text" list="git-ref-list" />
-    <input id="diff-target-input" type="text" />
-    <input id="diff-baseline-input" type="text" list="baseline-path-list" />
-    <input id="diff-vex-input" type="text" list="vex-path-list" />
-    <input id="diff-new-only" type="checkbox" checked />
-    <input id="diff-ignore-vex" type="checkbox" />
-    <button type="button" id="diff-scan-run-btn" class="busy-lock">Run Diff Scan</button>
-    <button type="button" id="diff-scan-close-btn">Cancel</button>
-  </div>
-  <div id="sarif-export-bar" class="banner info hidden"></div>
-  <div id="report-export-bar" class="banner info hidden"></div>
-  <div id="tabs" class="tabs" role="tablist">
-    <button id="tab-btn-overview" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-tab="overview">Overview</button>
-    <button id="tab-btn-findings" class="tab" role="tab" aria-selected="false" aria-controls="tab-findings" tabindex="-1" data-tab="findings">Findings <span id="tab-count-findings" class="tab-count hidden"></span></button>
-    <button id="tab-btn-crosswalk" class="tab" role="tab" aria-selected="false" aria-controls="tab-crosswalk" tabindex="-1" data-tab="crosswalk">ASVS &amp; Crosswalk <span id="tab-count-crosswalk" class="tab-count hidden"></span></button>
-    <button id="tab-btn-remediation" class="tab" role="tab" aria-selected="false" aria-controls="tab-remediation" tabindex="-1" data-tab="remediation">Remediation &amp; DSSE <span id="tab-count-remediation" class="tab-count hidden"></span></button>
-    <button id="tab-btn-audits" class="tab" role="tab" aria-selected="false" aria-controls="tab-audits" tabindex="-1" data-tab="audits">Audits &amp; Verify <span id="tab-count-audits" class="tab-count hidden"></span></button>
-    <button id="tab-btn-portfolio" class="tab" role="tab" aria-selected="false" aria-controls="tab-portfolio" tabindex="-1" data-tab="portfolio">Portfolio <span id="tab-count-portfolio" class="tab-count hidden"></span></button>
-  </div>
-  <section id="tab-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></section>
-  <section id="tab-findings" class="hidden" role="tabpanel" aria-labelledby="tab-btn-findings"></section>
-  <section id="tab-crosswalk" class="hidden" role="tabpanel" aria-labelledby="tab-btn-crosswalk"></section>
-  <section id="tab-remediation" class="hidden" role="tabpanel" aria-labelledby="tab-btn-remediation"></section>
-  <section id="tab-audits" class="hidden" role="tabpanel" aria-labelledby="tab-btn-audits"></section>
-  <section id="tab-portfolio" class="hidden" role="tabpanel" aria-labelledby="tab-btn-portfolio"></section>
-  <div id="sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-  <datalist id="baseline-path-list"></datalist>
-  <datalist id="vex-path-list"></datalist>
-  <datalist id="git-ref-list"></datalist>
-</main>
-<div id="ui-toast" class="ui-toast hidden" role="status" aria-live="polite"></div>
-<div id="cmd-palette-backdrop" class="modal-backdrop hidden" role="presentation">
-  <div id="cmd-palette" class="modal-dialog cmd-palette" role="dialog" aria-modal="true" aria-labelledby="cmd-palette-title">
-    <div class="modal-header">
-      <span id="cmd-palette-title">Command Palette</span>
-      <button type="button" id="cmd-palette-close-btn" aria-label="Close command palette">×</button>
-    </div>
-    <input id="cmd-palette-input" type="text" role="combobox" aria-autocomplete="list" aria-controls="cmd-palette-list" aria-expanded="false" autocomplete="off" />
-    <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
-  </div>
-</div>
-<div id="shortcuts-backdrop" class="modal-backdrop hidden" role="presentation">
-  <div id="shortcuts-dialog" class="modal-dialog shortcuts-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-dialog-title">
-    <div class="modal-header">
-      <span id="shortcuts-dialog-title">Keyboard Shortcuts</span>
-      <button type="button" id="shortcuts-close-btn" aria-label="Close keyboard shortcuts">×</button>
-    </div>
-    <div id="shortcuts-body" class="shortcuts-body" tabindex="0"></div>
-  </div>
-</div>
-<div id="copy-fallback-backdrop" class="modal-backdrop hidden" role="presentation">
-  <div id="copy-fallback-dialog" class="modal-dialog copy-fallback-dialog" role="dialog" aria-modal="true" aria-labelledby="copy-fallback-title">
-    <div class="modal-header">
-      <span id="copy-fallback-title">Copy Text</span>
-      <button type="button" id="copy-fallback-close-btn" aria-label="Close copy dialog">×</button>
-    </div>
-    <textarea id="copy-fallback-text" class="copy-fallback-text" readonly></textarea>
-    <button type="button" id="copy-fallback-select-btn">Select All</button>
-  </div>
-</div>
-<pre id="js-test-results"></pre>
-""".strip()
+def extract_shell_body_markup(shell_src: str) -> str:
+    body_m = re.search(
+        r"<body>\s*(.*?)\s*<script>",
+        shell_src,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if not body_m:
+        raise AssertionError("Unable to extract <body>...<script> markup from shell.html")
+    body_markup = body_m.group(1).replace("__APPSEC_VERSION__", "test").strip()
+    return f"{body_markup}\n<pre id=\"js-test-results\"></pre>"
+
 
 JS_TEST_SUITE = r"""
   const results = { ok: false, passed: 0, failed: 0, cases: [], errors: [] };
@@ -226,7 +131,12 @@ JS_TEST_SUITE = r"""
     state.stateDir = "";
     state.toolName = null;
     state.toolInput = {};
-    state.hostInputsByTool = {};
+    state.hostOrigin = "";
+    if (state.appliedHostVars instanceof Set) state.appliedHostVars.clear();
+    if (state._cancelledHostReqIds instanceof Set) state._cancelledHostReqIds.clear();
+    if (state._hostToolRuns instanceof Map) state._hostToolRuns.clear();
+    state.laneSeq = createSafeMap();
+    state.hostInputsByTool = createSafeMap();
     state.lastHostToolInput = null;
     state.payload = null;
     state.contextEpoch = (state.contextEpoch || 0) + 1;
@@ -248,14 +158,20 @@ JS_TEST_SUITE = r"""
     state._pageSupportsSort = true;
     state._uiInitialized = false;
     state._gatePolicyUserModified = false;
+    state._gatePolicyLoadedFromPrefs = false;
     state._hydratedGatePolicyRef = null;
     state.gatePolicy = createDefaultGatePolicy();
+    state.threatIntelUi = createDefaultThreatIntelUi();
+    state.ovCiOpen = false;
+    state.ovCiPlatform = "github";
+    state.ovCiFailOn = "high";
+    state.reportBarOpen = false;
     state.uiPrefs = { drawerWidth: 400 };
     state.savedPresets = DEFAULT_SAVED_PRESETS.map(clonePreset);
     state.historySnapshots = [];
     state.historyArtifacts = { baselines: [], vex_docs: [], git_refs: [], artifacts: [] };
     populateHistoryDatalists();
-    state.staleTabs = {};
+    state.staleTabs = createSafeMap();
     state.pinnedContext = [];
     state.lastAiConversationId = "";
     state.activeAiConversationId = "";
@@ -266,9 +182,11 @@ JS_TEST_SUITE = r"""
     state.portfolioTargets = [];
     state.lastSarifExport = null;
     state.lastSarifTruncated = false;
+    if (typeof renderSarifExportBar === "function") renderSarifExportBar();
+    if (typeof renderReportExportBar === "function") renderReportExportBar();
     state._lastJsonCrosswalk = null;
-    state.remediationByFindingId = {};
-    state.crosswalkVersions = {};
+    state.remediationByFindingId = createSafeMap();
+    state.crosswalkVersions = createSafeMap();
     state._lruOrders = { rem: [], cw: [] };
     if (typeof invalidateDiffCache === "function") invalidateDiffCache();
     state.tabData = {
@@ -2027,23 +1945,27 @@ JS_TEST_SUITE = r"""
     assertTrue(btns.every((b) => !b.disabled), "setBusy(-1) re-enables all #controls tool buttons");
   });
 
-  await test("DOM XSS payloads are escaped across findings.js (including pagerHtml), audits.js, and remediation.js", () => {
+  await test("DOM XSS payloads are escaped across all modules, executive HTML report, and markdown tables", () => {
     resetHarnessState();
     window.__xssTriggered = false;
     const xssImg = "<img src=x onerror=\"window.__xssTriggered=true\">";
-    const xssSvg = "<svg onload=\"window.__xssTriggered=true\">";
+    const xssSvg = "<svg class=\"xss-injected\" onload=\"window.__xssTriggered=true\"><text data-tip=\"t\">tip</text></svg>";
     const xssCloseTa = "</textarea><scr" + "ipt>window.__xssTriggered=true</scr" + "ipt>";
+    const xssAttrBreak = "' onmouseover=\"window.__xssTriggered=true\" data-x='";
+    const xssJsUri = "javascript:window.__xssTriggered=true";
+    const xssDataUri = "data:text/html,<scr" + "ipt>window.__xssTriggered=true</scr" + "ipt>";
 
     const assertNoUnsafeDom = (container, label) => {
       assertTrue(window.__xssTriggered === false, label + ": no XSS execution");
-      const bad = container.querySelectorAll("img, script, iframe, object, embed, [onerror], [onload]");
-      assertEq(bad.length, 0, label + ": no injected unsafe elements or event attributes");
+      const bad = container.querySelectorAll("img, script, iframe, object, embed, svg.xss-injected, [onerror], [onload], [onmouseover], [onfocus], a[href^='javascript:'], a[href^='data:']");
+      assertEq(bad.length, 0, label + ": no injected unsafe elements, event attrs, or javascript:/data: links");
     };
 
     // 1. findings.js: findings table, detail drawer, and tampered pagerHtml counters
-    state.projectPath = "/workspace/xss-repo";
+    state.projectPath = "/workspace/xss-repo-" + xssAttrBreak;
+    state.stateDir = "/tmp/state-" + xssAttrBreak;
     state.tabData.scan = {
-      project: "/workspace/xss-repo",
+      project: state.projectPath,
       total_findings: xssImg,
       findings_count: 1,
       truncated: true,
@@ -2061,16 +1983,16 @@ JS_TEST_SUITE = r"""
       items: [
         {
           id: "XSS-1",
-          rule_id: "xss." + xssImg,
+          rule_id: "xss." + xssImg + xssAttrBreak,
           severity: "high",
           title: "Title " + xssSvg,
           message: "Msg " + xssCloseTa,
           claim: "Claim " + xssImg,
-          file: "src/" + xssImg + ".js",
+          file: xssJsUri + "/src/" + xssImg + ".js",
           line: 12,
           source_tool: "tool" + xssSvg,
           status: "open" + xssImg,
-          evidence: "Ev " + xssSvg,
+          evidence: "Ev " + xssDataUri,
           remediation_draft: "Rem " + xssImg,
           tags: ["CWE-79-" + xssSvg],
           vex: { state: "under_investigation-" + xssImg }
@@ -2100,7 +2022,7 @@ JS_TEST_SUITE = r"""
     state.findingsView.pageResult = null;
     state.findingsView.selectedId = null;
     state.tabData.scan = {
-      project: "/workspace/xss-repo",
+      project: state.projectPath,
       findings_count: 0,
       total_findings: 0,
       findings: [],
@@ -2111,7 +2033,7 @@ JS_TEST_SUITE = r"""
             id: "SR-XSS",
             path: ".env." + xssImg,
             line: 7,
-            key_name: "KEY_" + xssSvg,
+            key_name: "KEY_" + xssSvg + xssAttrBreak,
             detector: "det_" + xssImg,
             sha256_prefix_8: "abc" + xssCloseTa,
             redacted_match: "match_" + xssSvg,
@@ -2130,20 +2052,20 @@ JS_TEST_SUITE = r"""
 
     // 2. audits.js: verifyFix, domainAudit (table + expanded + markdown_report), redteam (table + expanded + probe panel)
     state.tabData.verifyFix = {
-      project: "/workspace/xss-repo",
+      project: state.projectPath,
       closed: false,
       rule_id: "rule_" + xssImg,
       file: "src/" + xssSvg + ".rs",
       finding_id: "VF-" + xssImg,
       verdict: "open-" + xssSvg,
-      target: "pr:" + xssImg,
+      target: "pr:" + xssAttrBreak,
       message: "Verify msg " + xssCloseTa,
       checks: [{ kind: "taint-" + xssImg, target: "t-" + xssSvg, reason: "Reason " + xssImg, passed: false }]
     };
     state.tabData.domainAudit = {
-      project: "/workspace/xss-repo",
+      project: state.projectPath,
       mode: "all-" + xssImg,
-      markdown_report: "# Heading " + xssImg + "\n\n- Bullet " + xssSvg,
+      markdown_report: "# Heading " + xssImg + "\n\n| Col " + xssAttrBreak + " | Link |\n|---|---|\n| " + xssSvg + " | [bad](" + xssJsUri + ") [bad2](" + xssDataUri + ") |\n\n- Bullet " + xssSvg,
       summary: { ai_mcp_configs: ["mcp-" + xssImg + ".json"], iac_cicd_files: ["ci-" + xssSvg + ".yml"] },
       checks: [
         {
@@ -2160,7 +2082,7 @@ JS_TEST_SUITE = r"""
       ]
     };
     state.tabData.redteam = {
-      project: "/workspace/xss-repo",
+      project: state.projectPath,
       sandbox_mode: "static-" + xssImg,
       sandbox_note: "Note " + xssSvg,
       servers: [{ name: "srv-" + xssImg, transport: "stdio-" + xssSvg }],
@@ -2184,9 +2106,10 @@ JS_TEST_SUITE = r"""
     assertNoUnsafeDom(auEl, "audits table + expanded + probe panel");
     const daMdBtn = document.getElementById("au-da-md-toggle-btn");
     if (daMdBtn) daMdBtn.click();
-    assertNoUnsafeDom(auEl, "audits markdown_report viewer");
+    assertNoUnsafeDom(auEl, "audits markdown_report viewer + markdown table");
 
-    // 3. remediation.js: diff, regression checks, verification_plan, rationale/rollback, DSSE + inspect banner
+    // 3. remediation.js & diff.js: diff (unified + split headers), regression checks, DSSE + inspect banner
+    const xssDiff = "--- a/src/" + xssImg + xssAttrBreak + ".ts\n+++ b/src/" + xssSvg + ".ts\n@@ -1,1 +1,1 @@\n-" + xssImg + "\n+" + xssSvg + "\n";
     state.tabData.remediation = {
       finding_id: "REM-" + xssImg,
       target_file: "src/" + xssSvg + ".ts",
@@ -2195,7 +2118,7 @@ JS_TEST_SUITE = r"""
       status: "ok-" + xssImg,
       sandbox_verified: true,
       out: "/tmp/" + xssImg + ".json",
-      patch_diff: "--- a/src/" + xssImg + ".ts\n+++ b/src/" + xssImg + ".ts\n@@ -1,1 +1,1 @@\n-" + xssImg + "\n+" + xssSvg + "\n",
+      patch_diff: xssDiff,
       regression_checks: [{ name: "chk-" + xssImg, kind: "unit-" + xssSvg, detail: "det-" + xssCloseTa, passed: true }],
       verification_plan: ["Step " + xssImg, { step: "ObjStep " + xssSvg }],
       rationale: "Why " + xssImg,
@@ -2213,6 +2136,550 @@ JS_TEST_SUITE = r"""
     const verDsseBtn = document.getElementById("rem-verify-dsse-btn");
     if (verDsseBtn) verDsseBtn.click();
     assertNoUnsafeDom(remEl, "remediation DSSE check banner");
+    const diffSplitContainer = document.createElement("div");
+    diffSplitContainer.innerHTML = renderUnifiedDiff(xssDiff, "src/" + xssAttrBreak + ".ts", { viewMode: "split", wrapLines: false });
+    assertNoUnsafeDom(diffSplitContainer, "diff.js split headers");
+
+    // 4. overview.js: status/gate/scan/threatModel/ciInit/historySnapshots
+    state.tabData.status = {
+      ok: true,
+      engine_ready: true,
+      infra_engine: { path: "/bin/engine-" + xssAttrBreak + xssImg, source: "env:" + xssSvg }
+    };
+    state.tabData.gate = {
+      gate_passed: false,
+      blocked: true,
+      exit_code: 2,
+      decision: "blocked-" + xssImg,
+      violations: [{ id: "V-1", rule_id: "r." + xssAttrBreak, file: xssJsUri, message: "Gate " + xssSvg, severity: "critical" }]
+    };
+    state.tabData.threatModel = {
+      ok: true,
+      attack_surface_summary: { entrypoints: 2, routes: 2, unguarded_routes: 1 },
+      stride_counts: { Tampering: 1 },
+      top_threats: [{ title: "Threat " + xssAttrBreak + xssSvg, stride: "Tampering", severity: "high", cwe: ["CWE-89-" + xssImg], file: "src/" + xssAttrBreak }],
+      threat_model_files: [{ path: ".appsec/tm-" + xssImg + ".json", format: "json" }]
+    };
+    state.tabData.ciInit = { ok: true, template: "name: Gate " + xssImg + "\n# " + xssCloseTa };
+    state.ovCiOpen = true;
+    state.historySnapshots = [
+      { timestamp: "2026-01-01T00:00:00Z", total_findings: 5, critical: 1, high: 2 },
+      { timestamp: "2026-01-02T00:00:00Z", total_findings: 3, critical: 0, high: 1 }
+    ];
+    selectTab("overview", { skipRender: true });
+    renderOverview();
+    assertNoUnsafeDom(document.getElementById("tab-overview"), "overview.js full render");
+
+    // 5. crosswalk.js: controls, delta banner, expanded row
+    state.tabData.crosswalk = {
+      standard: "asvs_v5-" + xssAttrBreak,
+      summary: { total_controls: 1, satisfied: 0, partial: 0, gap: 1, readiness_pct: 0 },
+      delta: { new_gaps: ["GAP-" + xssImg], removed: ["REM-" + xssSvg] },
+      controls: [
+        {
+          control_id: "V5.1-" + xssAttrBreak,
+          framework: "asvs_v5",
+          framework_title: "ASVS " + xssImg,
+          status: "gap",
+          status_reason: "Reason " + xssSvg,
+          requirement: "Req " + xssCloseTa,
+          open_finding_ids: ["F-" + xssImg],
+          asvs_v5_ids: ["ASVS5-" + xssAttrBreak],
+          cwe_ids: ["CWE-" + xssSvg]
+        }
+      ]
+    };
+    state.crosswalkFilter.expanded = new Set(["asvs_v5::V5.1-" + xssAttrBreak]);
+    selectTab("crosswalk", { skipRender: true });
+    renderCrosswalk();
+    assertNoUnsafeDom(document.getElementById("tab-crosswalk"), "crosswalk.js table + delta + expanded");
+
+    // 6. portfolio.js: projects, denied_license_components, SBOM matches, scatter/sparkline SVG
+    state.tabData.portfolio = {
+      projects_total: 2,
+      projects: [
+        { project_id: "p1-" + xssAttrBreak, name: "Repo " + xssImg, path: "/repos/" + xssSvg, open_findings: 4, critical: 2, asvs_readiness_pct: 40, risk_score: 80, top_rule: "r." + xssAttrBreak, denied_license_components: [{ name: "pkg-" + xssImg, license: "GPL-" + xssSvg }] },
+        { project_id: "p2", name: "Repo2 " + xssSvg, path: "/repos/two", open_findings: 1, critical: 0, asvs_readiness_pct: 90, risk_score: 10 }
+      ],
+      cross_repo_sbom_matches: [{ package: "lib-" + xssImg, ecosystem: "npm-" + xssAttrBreak, cves: ["CVE-" + xssSvg], licenses: ["AGPL-" + xssImg], project_names: ["Repo " + xssSvg] }]
+    };
+    selectTab("portfolio", { skipRender: true });
+    renderPortfolio();
+    assertNoUnsafeDom(document.getElementById("tab-portfolio"), "portfolio.js table + scatter + sbom");
+
+    // 7. core/palette.js, core/host_rpc.js, core/data_sync.js (SARIF/Report bars + buildExecutiveReport HTML), dom_utils.js markdown table
+    state.savedPresets.push({ id: "custom:xss", name: "Preset " + xssImg + xssAttrBreak, severity: "all", triage: "all", search: "" });
+    openCommandPalette();
+    assertNoUnsafeDom(document.getElementById("cmd-palette"), "palette.js list");
+    closeCommandPalette(false);
+
+    state.pinnedContext = [{ key: "pin:" + xssAttrBreak, kind: "finding-" + xssImg, label: "Pin " + xssSvg, resourceName: "file-" + xssAttrBreak, text: xssCloseTa }];
+    state.aiConversations = [{ id: "conv-" + xssAttrBreak, label: "Thread " + xssImg, startedAt: Date.now() }];
+    updateMetaLine();
+    assertNoUnsafeDom(document.getElementById("pinned-ctx-slot"), "host_rpc.js updatePinnedCtxSlot");
+    assertNoUnsafeDom(document.getElementById("ai-threads-slot"), "host_rpc.js updateAiThreadsSlot");
+    assertNoUnsafeDom(document.getElementById("meta-line"), "host_rpc.js updateMetaLine");
+
+    state.lastSarifExport = { version: "2.1.0", runs: [{ results: [{ ruleId: "r." + xssImg, message: { text: xssSvg } }] }] };
+    renderSarifExportBar();
+    assertNoUnsafeDom(document.getElementById("sarif-export-bar"), "data_sync.js renderSarifExportBar");
+    state.reportBarOpen = true;
+    renderReportExportBar();
+    assertNoUnsafeDom(document.getElementById("report-export-bar"), "data_sync.js renderReportExportBar");
+
+    state.tabData.scan.truncated = true;
+    const execHtml = buildExecutiveReport("html");
+    const parsedDoc = new DOMParser().parseFromString(execHtml, "text/html");
+    assertNoUnsafeDom(parsedDoc.body, "data_sync.js buildExecutiveReport(html)");
+
+    const execMd = buildExecutiveReport("md");
+    assertTrue(execMd.includes("## Executive Summary & Release Gate") && execMd.includes("Truncated Source Data"), "buildExecutiveReport(md) renders summary and truncation warning");
+
+    const mdTableBox = document.createElement("div");
+    mdTableBox.innerHTML = renderSafeMarkdown(
+      "| Header " + xssAttrBreak + " | Target " + xssImg + " |\n|---|---|\n| " + xssSvg + " | " + xssDataUri + " |\n\n[link](" + xssJsUri + ")"
+    );
+    assertNoUnsafeDom(mdTableBox, "dom_utils.js renderSafeMarkdown table rawHeaders data-label + URI links");
+  });
+
+  // --- Wave 2 UI Core/Shell & Tab Regression Suites ---
+
+  await test("Wave 2 core: diff.js ---/+++ inside hunks, dom_utils.js tabindex=-1 focus trap, palette.js Verify Fix & secret_receipts exclusion", async () => {
+    resetHarnessState();
+    const diffWithInlineDashes = [
+      "diff --git a/src/a.txt b/src/a.txt",
+      "--- a/src/a.txt",
+      "+++ b/src/a.txt",
+      "@@ -1,3 +1,3 @@",
+      " keep",
+      "--- old marker inside hunk",
+      "+++ new marker inside hunk",
+      " after",
+      "diff --git a/src/empty-old.txt b/src/empty-new.txt",
+      "rename from src/empty-old.txt",
+      "rename to src/empty-new.txt"
+    ].join("\n");
+    const groups = parseUnifiedDiffGroups(diffWithInlineDashes, "fallback.txt");
+    assertEq(groups.length, 2, "---/+++ inside hunk must NOT split file group; empty rename group preserved");
+    assertEq(groups[0].path, "src/a.txt", "first group keeps original path");
+    assertEq(groups[0].dels, 1, "inline --- counted as del");
+    assertEq(groups[0].adds, 1, "inline +++ counted as add");
+    assertEq(groups[1].path, "src/empty-new.txt", "second rename-only group kept visible");
+
+    // getFocusableElements skips tabindex="-1", [aria-hidden="true"], and [inert].
+    const trapHost = document.createElement("div");
+    trapHost.innerHTML =
+      "<button id='f-ok' type='button'>OK</button>" +
+      "<button id='f-neg' type='button' tabindex='-1'>Neg</button>" +
+      "<div aria-hidden='true'><button id='f-hidden' type='button'>Hidden</button></div>" +
+      "<div inert><button id='f-inert' type='button'>Inert</button></div>";
+    document.body.appendChild(trapHost);
+    const focusables = getFocusableElements(trapHost).map((el) => el.id);
+    assertEq(focusables, ["f-ok"], "getFocusableElements excludes tabindex=-1, aria-hidden, and inert");
+    document.body.removeChild(trapHost);
+
+    // Palette excludes secret_receipts, runs Verify Fix with findFindingRecordById, and restores focus.
+    state.projectPath = "/workspace/pal-repo";
+    state.tabData.scan = {
+      project: "/workspace/pal-repo",
+      findings: [{ id: "PAL-1", rule_id: "r.pal", file: "src/pal.rs", severity: "high" }],
+      secret_audit: { receipts_count: 1, receipts: [{ id: "SEC-ONLY", path: ".env", key_name: "K" }] }
+    };
+    state.findingsView.pageResult = { cached: true, kind: "secret_receipts", items: [{ id: "SEC-PAGE", path: ".env", key_name: "K2" }] };
+    const palFindings = getCachedPaletteFindings();
+    assertEq(palFindings.length, 1, "getCachedPaletteFindings excludes secret_receipts pageResult");
+
+    const triggerBtn = document.getElementById("cmd-palette-btn");
+    triggerBtn.focus();
+    openCommandPalette(triggerBtn);
+    closeCommandPalette(true);
+    assertEq(document.activeElement && document.activeElement.id, "cmd-palette-btn", "closeCommandPalette restores focus");
+
+    state.findingsView.selectedId = "PAL-1";
+    const rpcCalls = [];
+    window.__rpcResponder = (msg) => {
+      if (msg.method === "tools/call") rpcCalls.push(msg.params);
+      return { result: { structuredContent: { ok: true, closed: true } } };
+    };
+    openCommandPalette(triggerBtn);
+    const items = collectCommandPaletteItems("Verify Fix");
+    const vfIdx = items.findIndex((it) => it.label === "Verify Fix");
+    assertTrue(vfIdx >= 0, "Verify Fix palette action present");
+    const paletteList = document.getElementById("cmd-palette-list");
+    const palOpt = Array.from(paletteList.querySelectorAll("[role='option']")).find((el) => el.textContent.includes("Verify Fix"));
+    assertTrue(Boolean(palOpt), "Verify Fix option rendered in palette list");
+    palOpt.click();
+    await flushMicrotasks();
+    const vfCall = rpcCalls.find((c) => c.name === "appsec_verify_fix");
+    assertTrue(Boolean(vfCall), "Palette Verify Fix triggered appsec_verify_fix");
+    assertEq(vfCall.arguments.finding_id, "PAL-1", "Verify Fix passed selected finding_id");
+    assertEq(vfCall.arguments.rule_id, "r.pal", "Verify Fix resolved rule_id via findFindingRecordById");
+    assertEq(vfCall.arguments.file, "src/pal.rs", "Verify Fix resolved file via findFindingRecordById");
+  });
+
+  await test("Wave 2 core: putCrosswalkVersion __proto__ guard, appsec_portfolio syncProjectContext isolation, and host_rpc helpers", async () => {
+    resetHarnessState();
+    // 1. putCrosswalkVersion rejects __proto__/constructor/prototype keys.
+    putCrosswalkVersion("__proto__", "asvs_v5", { polluted: true });
+    putCrosswalkVersion("proj-1", "__proto__", { polluted: true });
+    putCrosswalkVersion("proj-1", "constructor", { polluted: true });
+    putCrosswalkVersion("proj-1", "prototype", { polluted: true });
+    assertEq(({}).polluted, undefined, "Object.prototype not polluted by putCrosswalkVersion");
+    putCrosswalkVersion("proj-1", "asvs_v5", { ok: true });
+    assertEq(state.crosswalkVersions["proj-1"].asvs_v5.ok, true, "safe crosswalk key stored on null-prototype map");
+
+    // 2. appsec_portfolio does not overwrite active projectPath/stateDir/portfolioFilter, and ""->resolved stateDir preserves scan & gatePolicy.
+    state.projectPath = "/workspace/main-repo";
+    state.stateDir = "";
+    state.gatePolicy = { fail_on: "critical", fail_on_kev: false, fail_on_sla_breach: true, fail_on_epss: "0.9", deny_license: "GPL-3.0", max_open: "2", baseline: "", new_only: false, base: "", target: "", vex: "", ignore_vex_not_affected: false };
+    state._gatePolicyUserModified = true;
+    state.tabData.scan = { project: "/workspace/main-repo", findings_count: 1, findings: [{ id: "KEEP-1", rule_id: "r", severity: "high" }] };
+    applyToolResult(
+      { structuredContent: { ok: true, project: "/workspace/other-portfolio-repo", state_dir: "/tmp/port-state", projects_total: 1, projects: [{ name: "other" }] } },
+      { toolName: "appsec_portfolio" }
+    );
+    assertEq(state.projectPath, "/workspace/main-repo", "appsec_portfolio did not hijack state.projectPath");
+    assertEq(state.stateDir, "", "appsec_portfolio did not hijack state.stateDir");
+    assertEq(state.tabData.scan.findings[0].id, "KEEP-1", "appsec_portfolio preserved active scan");
+
+    syncProjectContext("/workspace/main-repo", "/tmp/resolved-state");
+    assertEq(state.stateDir, "/tmp/resolved-state", "same-project stateDir discovered");
+    assertEq(state.tabData.scan.findings[0].id, "KEEP-1", "same-project stateDir discovery preserved scan");
+    assertEq(state.gatePolicy.fail_on, "critical", "same-project stateDir discovery preserved gatePolicy");
+
+    // 3. hostOrigin pinning in unit harness via MessageEvent origin check.
+    window.__postedOrigins = [];
+    const initPromise = sendRequest("ui/initialize", { protocolVersion: "2026-01-26" }, { timeoutMs: 2000 });
+    const initReq = window.__postedRpc[window.__postedRpc.length - 1];
+    window.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", id: initReq.id, result: { hostCapabilities: { serverTools: true, message: true } } },
+      origin: "https://trusted.example",
+      source: window
+    }));
+    await initPromise;
+    assertEq(state.hostOrigin, "https://trusted.example", "state.hostOrigin pinned from ui/initialize response");
+
+    const beforeSpoof = window.__postedRpc.length;
+    window.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", id: "spoof-ping", method: "ping" },
+      origin: "https://evil.example",
+      source: window
+    }));
+    assertEq(window.__postedRpc.length, beforeSpoof, "spoofed origin rejected after hostOrigin pinned");
+
+    window.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", id: "valid-ping", method: "ping" },
+      origin: "https://trusted.example",
+      source: window
+    }));
+    assertEq(window.__postedRpc[window.__postedRpc.length - 1].id, "valid-ping", "matching hostOrigin ping answered");
+    assertEq(window.__postedOrigins[window.__postedOrigins.length - 1], "https://trusted.example", "postRpc targets pinned hostOrigin");
+    state.hostOrigin = "";
+
+    // 4. openFileInAuxPane (-32601 fallback), sendAiMessage, and sendRequest synchronous throw cleanup.
+    window.__rpcResponder = (msg) => {
+      if (msg.method === "com.google.antigravity/toggle-aux-pane") {
+        return { error: { code: -32601, message: "Method not found" } };
+      }
+      if (msg.method === "ui/message") {
+        return { result: { _meta: { "com.google.antigravity/message": { conversationId: "conv-new-1" } } } };
+      }
+      return { result: {} };
+    };
+    await openFileInAuxPane("src/app.rs", { baseDir: "/workspace/main-repo" });
+    assertEq(state.auxPaneSupported, false, "openFileInAuxPane disables auxPaneSupported on -32601");
+    assertTrue(!document.getElementById("copy-fallback-backdrop").classList.contains("hidden"), "copy fallback modal opened on -32601");
+    closeCopyFallbackModal(false);
+
+    await sendAiMessage("Fix this issue", { newThread: true, label: "Fix Thread" });
+    assertEq(state.activeAiConversationId, "conv-new-1", "sendAiMessage updated activeAiConversationId");
+    assertTrue(document.getElementById("ai-threads-slot").textContent.includes("AI Threads (1)"), "sendAiMessage rendered #ai-threads-slot");
+
+    const origPostMsg = window.postMessage;
+    window.postMessage = () => { throw new Error("boom sync postMessage"); };
+    const pendingBefore = state.pending.size;
+    let threw = false;
+    try {
+      await sendRequest("tools/call", { name: "appsec_status" }, { cancellable: true });
+    } catch (e) {
+      threw = String(e.message).includes("boom sync postMessage");
+    } finally {
+      window.postMessage = origPostMsg;
+    }
+    assertTrue(threw, "sendRequest propagates synchronous postRpc error");
+    assertEq(state.pending.size, pendingBefore, "sendRequest cleans up state.pending on synchronous throw");
+    assertTrue(document.getElementById("loading-bar").classList.contains("hidden"), "sendRequest resets loading indicator on synchronous throw");
+
+    // 5. sendRequest timeout emits notifications/cancelled and cleans up pending map.
+    window.__rpcResponder = null;
+    window.__resetPostedRpc();
+    let timedOutErr = "";
+    try {
+      await sendRequest("tools/call", { name: "appsec_status" }, { cancellable: true, timeoutMs: 20 });
+    } catch (e) {
+      timedOutErr = String(e && e.message);
+    }
+    assertTrue(timedOutErr.includes("Request timed out"), "sendRequest rejects on timeout");
+    assertEq(state.pending.size, 0, "sendRequest deletes pending entry on timeout");
+    assertTrue(window.__postedRpc.some((m) => m.method === "notifications/cancelled"), "sendRequest emits notifications/cancelled on timeout");
+  });
+
+  await test("Wave 2 tabs: overview, findings, remediation, crosswalk, portfolio, and audits regression contracts", async () => {
+    resetHarnessState();
+    const calls = [];
+    window.__rpcResponder = (msg) => {
+      if (msg.method === "tools/call") calls.push(msg.params);
+      if (msg.method === "ui/open-link") calls.push({ _method: "ui/open-link", params: msg.params });
+      return { result: { structuredContent: { ok: true, items: [], total: 0, cached: true } } };
+    };
+
+    // 1. overview.js: preserve user-edited gatePolicy/threatIntelUi/ovCiOpen across syncOverviewProjectFromInput, refresh: true on #ov-run-threat-model-btn, array t.cwe, and ui/open-link.
+    state.projectPath = "/workspace/ov-a";
+    state.gatePolicy.fail_on = "critical";
+    state._gatePolicyUserModified = true;
+    state.threatIntelUi.preset = "custom";
+    state.ovCiOpen = true;
+    state.ovCiPlatform = "gitlab";
+    state.tabData.threatModel = {
+      ok: true,
+      top_threats: [{ title: "Multi CWE Threat", severity: "high", cwe: ["CWE-89", "CWE-79"] }]
+    };
+    state.tabData.status = { ok: true, engine_ready: true };
+    selectTab("overview", { skipRender: true });
+    renderOverview();
+    assertTrue(document.getElementById("ov-threat-model-card").textContent.includes("CWE-89, CWE-79"), "overview.js formatTagVal renders array t.cwe cleanly");
+
+    // Test #ov-run-threat-model-btn refresh: true.
+    document.getElementById("ov-run-threat-model-btn").click();
+    await flushMicrotasks();
+    const tmCall = calls.find((c) => c.name === "appsec_threat_model");
+    assertTrue(Boolean(tmCall && tmCall.arguments.refresh === true), "#ov-run-threat-model-btn passes refresh: true");
+
+    // Test user-edited gatePolicy/threatIntelUi/ovCiPlatform preservation across project-input change via #ov-gp-run-btn, #ov-ti-run-btn, #ov-ci-gen-btn.
+    state.gatePolicy.fail_on = "critical";
+    state._gatePolicyUserModified = true;
+    renderOverview();
+    document.getElementById("project-input").value = "/workspace/ov-b";
+    document.getElementById("ov-gp-run-btn").click();
+    await flushMicrotasks();
+    assertEq(state.projectPath, "/workspace/ov-b", "syncOverviewProjectFromInput switched to ov-b");
+    assertEq(state.gatePolicy.fail_on, "critical", "overview #ov-gp-run-btn preserves user gatePolicy across project switch");
+
+    state.threatIntelUi.preset = "offline";
+    state.ovCiOpen = true;
+    state.ovCiPlatform = "gitlab";
+    renderOverview();
+    document.getElementById("project-input").value = "/workspace/ov-c";
+    document.getElementById("ov-ti-run-btn").click();
+    await flushMicrotasks();
+    assertEq(state.threatIntelUi.preset, "offline", "overview #ov-ti-run-btn preserves threatIntelUi across project switch");
+    assertEq(state.gatePolicy.fail_on, "critical", "overview #ov-ti-run-btn preserves user gatePolicy across project switch");
+
+    state.ovCiOpen = true;
+    state.ovCiPlatform = "gitlab";
+    state.ovCiFailOn = "critical";
+    renderOverview();
+    document.getElementById("project-input").value = "/workspace/ov-d";
+    document.getElementById("ov-ci-gen-btn").click();
+    await flushMicrotasks();
+    assertEq(state.ovCiOpen, true, "overview #ov-ci-gen-btn preserves ovCiOpen across project switch");
+    assertEq(state.ovCiPlatform, "gitlab", "overview #ov-ci-gen-btn preserves ovCiPlatform across project switch");
+
+    // Test ui/open-link delegation on .open-url-btn (loopback allowed, remote refused).
+    const ovContainer = document.getElementById("tab-overview");
+    const urlHolder = document.createElement("div");
+    urlHolder.innerHTML =
+      "<button type='button' id='test-loopback-url' class='open-url-btn' data-url='http://127.0.0.1:8080/docs'>Docs</button>" +
+      "<button type='button' id='test-remote-url' class='open-url-btn' data-url='https://evil.example/docs'>Evil</button>";
+    ovContainer.appendChild(urlHolder);
+    calls.length = 0;
+    document.getElementById("test-remote-url").click();
+    document.getElementById("test-loopback-url").click();
+    await flushMicrotasks();
+    const openLinkCalls = calls.filter((c) => c._method === "ui/open-link");
+    assertEq(openLinkCalls.length, 1, "ui/open-link sent only for loopback URL");
+    assertEq(openLinkCalls[0].params.url, "http://127.0.0.1:8080/docs", "ui/open-link URL matches loopback button");
+
+    // 2. findings.js: scoped #fv-vex-box-drawer vs #fv-vex-box-batch, WeakMap rows across re-sort, Next offset by returned.
+    state.projectPath = "/workspace/find-w2";
+    state.tabData.scan = {
+      project: "/workspace/find-w2",
+      findings_count: 100,
+      total_findings: 100,
+      truncated: true,
+      ui_page_available: true,
+      findings: []
+    };
+    state.findingsView.pageResult = {
+      cached: true,
+      kind: "findings",
+      offset: 0,
+      limit: 50,
+      returned: 20,
+      total: 100,
+      filtered_total: 100,
+      has_more: true,
+      items: [
+        { id: "F-1", rule_id: "r.alpha", severity: "low", file: "a.rs", title: "A" },
+        { id: "F-2", rule_id: "r.beta", severity: "critical", file: "b.rs", title: "B" }
+      ]
+    };
+    state.findingsView.selectedId = "F-1";
+    state.findingsView._vexDraft = { open: true, scope: "drawer", format: "openvex", justification: "vulnerable_code_not_in_execute_path", items: [] };
+    selectTab("findings", { skipRender: true });
+    renderFindings();
+    assertTrue(Boolean(document.getElementById("fv-vex-box-drawer")), "drawer VEX box uses scoped ID #fv-vex-box-drawer");
+    assertTrue(!document.getElementById("fv-vex-box-batch"), "batch VEX box not rendered in drawer scope");
+    assertTrue(Boolean(document.getElementById("fv-vex-just-sel-drawer")), "drawer justification select uses scoped ID");
+
+    // Switching to batch VEX draft renders #fv-vex-box-batch / #fv-vex-just-sel-batch and hides #fv-vex-box-drawer.
+    const rowCheck = document.querySelector("#tab-findings tbody .fv-row-check");
+    rowCheck.checked = true;
+    rowCheck.dispatchEvent(new Event("change", { bubbles: true }));
+    document.getElementById("fv-batch-vex-btn").click();
+    assertTrue(Boolean(document.getElementById("fv-vex-box-batch")), "batch VEX box uses scoped ID #fv-vex-box-batch");
+    assertTrue(Boolean(document.getElementById("fv-vex-just-sel-batch")), "batch justification select uses scoped ID");
+    assertTrue(!document.getElementById("fv-vex-box-drawer"), "drawer VEX box removed when scope switches to batch");
+
+    // WeakMap row key assigns stable `__obj_` key for metadata-less findings and preserves tr.selected-row across local re-sort.
+    const anonObj = { severity: "low" };
+    const wmKeyA = findingRowKey(anonObj, 0);
+    const wmKeyB = findingRowKey(anonObj, 9);
+    assertTrue(wmKeyA.startsWith("__obj_") && wmKeyA === wmKeyB, "findingRowKey assigns stable WeakMap __obj_ key independent of row index");
+
+    state.tabData.scan = {
+      project: "/workspace/find-w2",
+      findings_count: 2,
+      total_findings: 2,
+      findings: [
+        { id: "F-1", rule_id: "r.alpha", severity: "low", file: "a.rs", title: "A" },
+        { id: "F-2", rule_id: "r.beta", severity: "critical", file: "b.rs", title: "B" }
+      ]
+    };
+    state.findingsView.pageResult = null;
+    state.findingsView.selectedId = "F-1";
+    state.findingsView.sort = { key: "severity", dir: "desc" };
+    renderFindings();
+    const selRow = document.querySelector("#tab-findings tbody tr.selected-row");
+    assertTrue(Boolean(selRow && selRow.textContent.includes("r.alpha")), "tr.selected-row preserves selected finding F-1 after local re-sort");
+
+    // Restore server-backed pageResult and verify Next offset advances by returned (20), not limit (50).
+    state.tabData.scan = {
+      project: "/workspace/find-w2",
+      findings_count: 100,
+      total_findings: 100,
+      truncated: true,
+      ui_page_available: true,
+      findings: []
+    };
+    state.findingsView.pageResult = {
+      cached: true,
+      kind: "findings",
+      offset: 0,
+      limit: 50,
+      returned: 20,
+      total: 100,
+      filtered_total: 100,
+      has_more: true,
+      items: [
+        { id: "F-1", rule_id: "r.alpha", severity: "low", file: "a.rs", title: "A" },
+        { id: "F-2", rule_id: "r.beta", severity: "critical", file: "b.rs", title: "B" }
+      ]
+    };
+    renderFindings();
+    calls.length = 0;
+    document.getElementById("findings-next-btn").click();
+    await flushMicrotasks();
+    const nextPageCall = calls.find((c) => c.name === "appsec_ui_findings_page");
+    assertTrue(Boolean(nextPageCall), "Next button triggers appsec_ui_findings_page");
+    assertEq(nextPageCall.arguments.offset, 20, "findings Next advances offset by returned (20), not limit (50)");
+
+    // 3. remediation.js: structural DSSE validation + fail-closed Sandbox Verified + null regression_checks.
+    const badDsse = resolveDsseBadge({ verification: "verified", signatures: [], payloadType: "", payload: "not-b64" }, { finding_id: "R1" }, { strictStructure: true });
+    assertEq(badDsse.isVerified, false, "resolveDsseBadge rejects unsigned/incomplete DSSE even if verification=verified");
+    assertEq(badDsse.isFailed, true, "resolveDsseBadge marks malformed DSSE as failed");
+
+    state.tabData.remediation = {
+      finding_id: "R-FAIL",
+      target_file: "src/x.rs",
+      sandbox_verified: false,
+      status: "ok",
+      regression_checks: [null, { name: "unit", passed: true }]
+    };
+    selectTab("remediation", { skipRender: true });
+    renderRemediation();
+    assertTrue(!document.getElementById("tab-remediation").textContent.includes("Sandbox Verified"), "sandbox_verified: false fails closed despite status=ok");
+
+    // 4. crosswalk.js: Next offset by returned & count-less summary.
+    state.tabData.crosswalk = {
+      standard: "asvs_v5",
+      summary: { readiness_pct: 50 },
+      controls: []
+    };
+    state.crosswalkFilter.pageResult = {
+      cached: true,
+      kind: "crosswalk",
+      offset: 0,
+      limit: 100,
+      returned: 25,
+      total: 80,
+      filtered_total: 80,
+      has_more: true,
+      items: [{ control_id: "V1.1", framework: "asvs_v5", status: "satisfied", requirement: "Req 1" }]
+    };
+    selectTab("crosswalk", { skipRender: true });
+    renderCrosswalk();
+    calls.length = 0;
+    const cwNext = document.getElementById("cw-page-next-btn");
+    assertTrue(Boolean(cwNext), "#cw-page-next-btn rendered");
+    cwNext.click();
+    await flushMicrotasks();
+    const cwPageCall = calls.find((c) => c.name === "appsec_ui_findings_page");
+    assertTrue(Boolean(cwPageCall), "crosswalk Next triggers appsec_ui_findings_page");
+    assertEq(cwPageCall.arguments.offset, 25, "crosswalk Next advances offset by returned (25), not limit (100)");
+
+    // 5. portfolio.js: _serverFiltered stays false on error, loadMorePortfolioProjects forwards sort/sort_dir.
+    state.tabData.portfolio = {
+      projects_total: 2,
+      projects: [{ project_id: "p1", name: "Repo1", path: "/repos/1", open_findings: 2, risk_score: 50 }],
+      truncated: true
+    };
+    state.portfolioFilter.search = "abc";
+    state.portfolioFilter.sort = "risk_desc";
+    window.__rpcResponder = () => ({ result: { isError: true, content: [{ type: "text", text: "boom" }] } });
+    selectTab("portfolio", { skipRender: true });
+    await runPortfolioQuery(false, false);
+    assertTrue(!state.tabData.portfolio._serverFiltered, "runPortfolioQuery does not mark _serverFiltered on error");
+
+    calls.length = 0;
+    window.__rpcResponder = (msg) => {
+      if (msg.method === "tools/call") calls.push(msg.params);
+      return { result: { structuredContent: { cached: true, kind: "portfolio", items: [], total: 2, has_more: false } } };
+    };
+    await loadMorePortfolioProjects();
+    const portMoreCall = calls.find((c) => c.name === "appsec_ui_findings_page" && c.arguments.kind === "portfolio");
+    assertTrue(Boolean(portMoreCall), "loadMorePortfolioProjects invokes appsec_ui_findings_page");
+    assertEq(portMoreCall.arguments.sort, "risk", "loadMorePortfolioProjects forwards sort");
+    assertEq(portMoreCall.arguments.sort_dir, "desc", "loadMorePortfolioProjects forwards sort_dir");
+
+    // 6. audits.js: resolveVerifyFixClosure explicit false overrides exit_code===0, triggerVerifyFixFormRun sends project.
+    assertEq(resolveVerifyFixClosure({ exit_code: 0, verified: false }).closed, false, "exit_code===0 does not override explicit verified: false");
+    assertEq(resolveVerifyFixClosure({ exit_code: 0, closed: false }).closed, false, "exit_code===0 does not override explicit closed: false");
+    assertEq(resolveVerifyFixClosure({ exit_code: 0, verified_fixed: false }).closed, false, "exit_code===0 does not override explicit verified_fixed: false");
+    assertEq(resolveVerifyFixClosure({ exit_code: 0 }).closed, true, "exit_code===0 closes only when no explicit false flag");
+
+    calls.length = 0;
+    document.getElementById("project-input").value = "/workspace/au-proj";
+    state.projectPath = "/workspace/au-proj";
+    state.auditFilter.vfFormOpen = true;
+    selectTab("audits", { skipRender: true });
+    renderAudits();
+    document.getElementById("au-vf-rule-inp").value = "r.sqli";
+    document.getElementById("au-vf-file-inp").value = "src/app.py";
+    await triggerVerifyFixFormRun(state.auditFilter);
+    const auVfCall = calls.find((c) => c.name === "appsec_verify_fix");
+    assertTrue(Boolean(auVfCall), "triggerVerifyFixFormRun called appsec_verify_fix");
+    assertEq(auVfCall.arguments.project, "/workspace/au-proj", "triggerVerifyFixFormRun includes project parameter");
   });
 
   } catch (fatalErr) {
@@ -2286,28 +2753,32 @@ def load_cockpit_assets(cockpit_dir: pathlib.Path) -> tuple[str, str, list[tuple
     if "/* __COCKPIT_CSS__ */" not in shell_src or "/* __COCKPIT_JS__ */" not in shell_src:
         raise AssertionError("shell.html missing CSS/JS template markers")
 
+    if "http-equiv=\"Content-Security-Policy\"" not in shell_src:
+        raise AssertionError("shell.html missing Content-Security-Policy meta tag")
+
+    shell_body = extract_shell_body_markup(shell_src)
     shell_ids = set(re.findall(r"""id=["']([^"']+)["']""", shell_src))
-    stub_ids = set(re.findall(r"""id=["']([^"']+)["']""", HARNESS_STUB_DOM))
-    missing_ids = sorted(shell_ids - stub_ids)
+    body_ids = set(re.findall(r"""id=["']([^"']+)["']""", shell_body))
+    missing_ids = sorted(shell_ids - body_ids)
     if missing_ids:
         raise AssertionError(
-            f"HARNESS_STUB_DOM missing shell.html IDs: {missing_ids}"
+            f"Extracted shell.html body markup missing IDs: {missing_ids}"
         )
 
     shell_tools = set(re.findall(r"""data-tool=["']([^"']+)["']""", shell_src))
-    stub_tools = set(re.findall(r"""data-tool=["']([^"']+)["']""", HARNESS_STUB_DOM))
-    missing_tools = sorted(shell_tools - stub_tools)
+    body_tools = set(re.findall(r"""data-tool=["']([^"']+)["']""", shell_body))
+    missing_tools = sorted(shell_tools - body_tools)
     if missing_tools:
         raise AssertionError(
-            f"HARNESS_STUB_DOM missing shell.html data-tool buttons: {missing_tools}"
+            f"Extracted shell.html body markup missing data-tool buttons: {missing_tools}"
         )
 
     shell_tabs = set(re.findall(r"""data-tab=["']([^"']+)["']""", shell_src))
-    stub_tabs = set(re.findall(r"""data-tab=["']([^"']+)["']""", HARNESS_STUB_DOM))
-    missing_tabs = sorted(shell_tabs - stub_tabs)
+    body_tabs = set(re.findall(r"""data-tab=["']([^"']+)["']""", shell_body))
+    missing_tabs = sorted(shell_tabs - body_tabs)
     if missing_tabs:
         raise AssertionError(
-            f"HARNESS_STUB_DOM missing shell.html data-tab buttons: {missing_tabs}"
+            f"Extracted shell.html body markup missing data-tab buttons: {missing_tabs}"
         )
 
     css_src = (cockpit_dir / "styles.css").read_text(encoding="utf-8")
@@ -2337,7 +2808,8 @@ def load_cockpit_assets(cockpit_dir: pathlib.Path) -> tuple[str, str, list[tuple
     return shell_src, css_src, modules
 
 
-def build_harness_html(css_src: str, js_modules: list[tuple[str, str]]) -> str:
+def build_harness_html(shell_src: str, css_src: str, js_modules: list[tuple[str, str]]) -> str:
+    shell_body = extract_shell_body_markup(shell_src)
     joined_js = "\n\n".join(f"// === {rel} ===\n{src}" for rel, src in js_modules)
     return (
         "<!DOCTYPE html>\n"
@@ -2346,17 +2818,19 @@ def build_harness_html(css_src: str, js_modules: list[tuple[str, str]]) -> str:
         f"<style>\n{css_src}\n</style>\n"
         "</head>\n"
         "<body>\n"
-        f"{HARNESS_STUB_DOM}\n"
+        f"{shell_body}\n"
         "<script>\n"
         "window.__cockpitJsFatal = null;\n"
         "window.__postedRpc = [];\n"
+        "window.__postedOrigins = [];\n"
         "window.__rpcResponder = null;\n"
-        "window.__resetPostedRpc = function() { window.__postedRpc.length = 0; };\n"
+        "window.__resetPostedRpc = function() { window.__postedRpc.length = 0; window.__postedOrigins.length = 0; };\n"
         "(function() {\n"
         "  var origPost = window.postMessage.bind(window);\n"
         "  window.postMessage = function(msg, targetOrigin, transfer) {\n"
         "    if (msg && typeof msg === 'object' && msg.jsonrpc === '2.0') {\n"
         "      window.__postedRpc.push(msg);\n"
+        "      window.__postedOrigins.push(targetOrigin || '*');\n"
         "      if (typeof window.__rpcResponder === 'function' && msg.id !== undefined && msg.method) {\n"
         "        try {\n"
         "          var reply = window.__rpcResponder(msg);\n"
@@ -2412,7 +2886,7 @@ def run_chromium_harness(browser: str, html_doc: str) -> dict:
             "--no-default-browser-check",
             "--disable-extensions",
             f"--user-data-dir={profile_dir}",
-            "--virtual-time-budget=250",
+            "--virtual-time-budget=2500",
             "--dump-dom",
             html_path.as_uri(),
         ]
@@ -2665,6 +3139,72 @@ def run_assembled_iframe_host_harness(
         "        const gateCall = await waitFor(() => hostMessages.slice(beforeTools).find((m) => m && m.method === 'tools/call' && m.params && m.params.name === 'appsec_gate'), 'appsec_gate tools/call');\n"
         "        assertEq(gateCall.params.arguments.project, '/workspace/iframe-repo', '#controls button sent project over window.parent.postMessage');\n"
         "      });\n"
+        "      await runCase('iframe: rejects malformed parent JSON-RPC frames and invalid tool-result payloads cleanly', async () => {\n"
+        "        const beforeCount = hostMessages.length;\n"
+        "        cWin.postMessage(null, '*');\n"
+        "        cWin.postMessage('not-an-object', '*');\n"
+        "        cWin.postMessage(42, '*');\n"
+        "        cWin.postMessage({ jsonrpc: '1.0', id: 'bad-ver-ping', method: 'ping' }, '*');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', id: 'unknown-resp-99', result: { ok: true } }, '*');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', id: 'unknown-err-99', error: { code: -32000, message: 'err' } }, '*');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', method: 'ping' }, '*');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: 'bad-params' }, '*');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { toolName: 'appsec_scan', isError: true, content: [{ type: 'text', text: '{invalid-json' }] } }, '*');\n"
+        "        await new Promise((r) => setTimeout(r, 30));\n"
+        "        const unexpected = hostMessages.slice(beforeCount).filter((m) => m && m.id === 'bad-ver-ping');\n"
+        "        assertEq(unexpected.length, 0, 'wrong jsonrpc version ping ignored');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', id: 'post-malformed-ping', method: 'ping' }, '*');\n"
+        "        const alive = await waitFor(() => hostMessages.find((m) => m && m.id === 'post-malformed-ping'), 'cockpit responsive after malformed frames');\n"
+        "        assertEq(alive.result, {}, 'ping succeeds after malformed frames');\n"
+        "      });\n"
+        "      await runCase('iframe: sanitizes CSS variable injection in host-context-changed', async () => {\n"
+        "        cWin.postMessage({\n"
+        "          jsonrpc: '2.0',\n"
+        "          method: 'ui/notifications/host-context-changed',\n"
+        "          params: {\n"
+        "            styles: {\n"
+        "              variables: {\n"
+        "                '--bg-canvas': 'url(https://evil.example/bg.png)',\n"
+        "                '--fg-primary': 'image-set(url(x) 1x)',\n"
+        "                '--accent': 'red; background: url(x)',\n"
+        "                '--bad-brace': 'red } body { display: none',\n"
+        "                '--safe-host-var': '#123456'\n"
+        "              }\n"
+        "            }\n"
+        "          }\n"
+        "        }, '*');\n"
+        "        await waitFor(() => cDoc.documentElement.style.getPropertyValue('--safe-host-var') === '#123456', 'safe host CSS var applied');\n"
+        "        assertEq(cDoc.documentElement.style.getPropertyValue('--bg-canvas'), '', 'url() CSS var rejected');\n"
+        "        assertEq(cDoc.documentElement.style.getPropertyValue('--fg-primary'), '', 'image-set() CSS var rejected');\n"
+        "        assertEq(cDoc.documentElement.style.getPropertyValue('--accent'), '', 'semicolon CSS var rejected');\n"
+        "        assertEq(cDoc.documentElement.style.getPropertyValue('--bad-brace'), '', 'brace CSS var rejected');\n"
+        "      });\n"
+        "      await runCase('iframe: discards stale contextEpoch responses across rapid project switch', async () => {\n"
+        "        let releaseEpochA = null;\n"
+        "        const origHandler = autoRespondMethods.has('tools/call');\n"
+        "        autoRespondMethods.delete('tools/call');\n"
+        "        const deferredCalls = [];\n"
+        "        const onMsg = (ev) => {\n"
+        "          const m = ev.data;\n"
+        "          if (ev.source === cockpit.contentWindow && m && m.method === 'tools/call') {\n"
+        "            deferredCalls.push(m);\n"
+        "          }\n"
+        "        };\n"
+        "        window.addEventListener('message', onMsg);\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { requestId: 'ep-a', toolName: 'appsec_scan', arguments: { project: '/workspace/epoch-a' } } }, '*');\n"
+        "        await waitFor(() => cDoc.getElementById('project-input').value === '/workspace/epoch-a', 'project switched to epoch-a');\n"
+        "        cDoc.querySelector(\"#controls button[data-tool='appsec_scan']\").click();\n"
+        "        const reqA = await waitFor(() => deferredCalls.find((m) => m.params && m.params.arguments && m.params.arguments.project === '/workspace/epoch-a'), 'epoch-a tools/call emitted');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { requestId: 'ep-b', toolName: 'appsec_scan', arguments: { project: '/workspace/epoch-b' } } }, '*');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { requestId: 'ep-b', toolName: 'appsec_scan', structuredContent: { project: '/workspace/epoch-b', findings_count: 1, total_findings: 1, findings: [{ id: 'EP-B-1', rule_id: 'epoch.b.rule', severity: 'low', file: 'b.py' }] } } }, '*');\n"
+        "        await waitFor(() => cDoc.getElementById('tab-findings').textContent.includes('epoch.b.rule'), 'epoch-b finding rendered');\n"
+        "        cWin.postMessage({ jsonrpc: '2.0', id: reqA.id, result: { structuredContent: { project: '/workspace/epoch-a', findings_count: 1, total_findings: 1, findings: [{ id: 'EP-A-1', rule_id: 'stale.epoch.a', severity: 'critical', file: 'a.py' }] } } }, '*');\n"
+        "        await new Promise((r) => setTimeout(r, 40));\n"
+        "        assertTrue(cDoc.getElementById('tab-findings').textContent.includes('epoch.b.rule'), 'epoch-b finding preserved');\n"
+        "        assertTrue(!cDoc.getElementById('tab-findings').textContent.includes('stale.epoch.a'), 'stale epoch-a response discarded');\n"
+        "        window.removeEventListener('message', onMsg);\n"
+        "        if (origHandler) autoRespondMethods.add('tools/call');\n"
+        "      });\n"
         "    } catch (fatalErr) {\n"
         "      recordFail('Iframe host harness fatal', fatalErr);\n"
         "    } finally {\n"
@@ -2691,7 +3231,7 @@ def run_assembled_iframe_host_harness(
             "--no-default-browser-check",
             "--disable-extensions",
             f"--user-data-dir={profile_dir}",
-            "--virtual-time-budget=2000",
+            "--virtual-time-budget=5000",
             "--dump-dom",
             html_path.as_uri(),
         ]
@@ -2755,7 +3295,7 @@ def main(argv: list[str] | None = None) -> int:
 
     iframe_report = run_assembled_iframe_host_harness(browser, shell_src, css_src, js_modules)
 
-    html_doc = build_harness_html(css_src, js_modules)
+    html_doc = build_harness_html(shell_src, css_src, js_modules)
     unit_report = run_chromium_harness(browser, html_doc)
 
     all_cases = list(iframe_report.get("cases", [])) + list(unit_report.get("cases", []))

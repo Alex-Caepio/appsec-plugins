@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(run_command|send_command_input|manage_task)$",
+        "matcher": "^(run_command|run_workflow|send_command_input|manage_task)$",
         "hooks": [
           {
             "type": "command",

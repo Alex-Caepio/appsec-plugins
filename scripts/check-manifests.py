@@ -636,7 +636,7 @@ def validate_antigravity_hooks(data: dict) -> None:
                 rel,
                 cfg["PreToolUse"],
                 [
-                    ("pre-bash", {"run_command", "send_command_input", "manage_task"}, False),
+                    ("pre-bash", {"run_command", "run_workflow", "send_command_input", "manage_task"}, False),
                     (
                         "pre-read-edit",
                         {

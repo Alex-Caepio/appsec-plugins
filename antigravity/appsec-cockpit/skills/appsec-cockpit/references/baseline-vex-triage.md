@@ -10,34 +10,36 @@ Use this workflow when establishing clean security baselines, authoring justifie
 
 ## 2. Promoting a Clean Baseline Snapshot & File-Based Triage
 
-1. Run `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos) and `appsec_domain_audit` (`project: "<repo-root>"`) to confirm current posture.
+1. Run `appsec_scan` (`project: "<repo-root>"`, `standard: "asvs_v5"`, `summary_only: true` first on large repos — when `total_findings > 0` or `total_receipts > 0`, follow up with paged `appsec_scan` `summary_only: false` or `appsec_sarif`) and `appsec_domain_audit` (`project: "<repo-root>"`) to confirm current posture.
 2. Triage all `Critical`, `High`, KEV-listed, and `reintroduced` findings first—never sweep unresolved blockers into a baseline silently.
 3. Export a provenance-pinned baseline SARIF into `<state_dir>/artifacts/baseline.sarif` via `appsec_sarif`:
-   - Pass `out: "<state_dir>/artifacts/baseline.sarif"`.
+   - Pass `project: "<repo-root>"`, `out: "<state_dir>/artifacts/baseline.sarif"`.
    - Inspect the baseline's rule/finding summary before relying on it so accepted `Medium`/`Low` items are explicitly documented.
 4. Subsequent differential PR reviews and policy gates pass:
    - `baseline: "<state_dir>/artifacts/baseline.sarif"` and `new_only: true`
    - Any finding matching the baseline disappears from net-new blockers, while any **newly introduced** or **`reintroduced`** finding fails `appsec_gate`.
 5. **Headless / file-based per-finding triage**:
    - **CVEs / SCA findings**: Author an OpenVEX or CycloneDX VEX `not_affected` document (below) and pass `vex` + `ignore_vex_not_affected: true` to `appsec_scan`, `appsec_sarif`, or `appsec_gate`.
-   - **SAST / IaC / Secret false positives or reviewed exceptions**: Record each human-verified decision (finding ID, `file:line`, justification, reviewer) in `<state_dir>/artifacts/triage-decisions.md`, promote the clean snapshot to `baseline.sarif` (`--baseline` + `--new-only`), and combine with `min_severity` / `fail_on` rather than mutating SQLite or auto-approving `suppression`/`accepted_risk`.
+   - **SAST / IaC / Secret false positives or reviewed exceptions**: Record each human-verified decision (finding ID, `file:line`, justification, reviewer, commit SHA, review cadence/expiry) in `<state_dir>/artifacts/triage-decisions.md`, promote the clean snapshot to `baseline.sarif`, and combine MCP args (`baseline: "<state_dir>/artifacts/baseline.sarif"`, `new_only: true`, plus `min_severity` on `appsec_scan` / `fail_on` on `appsec_gate` — or CLI flags `--baseline`, `--new-only`, `--min-severity`, `--fail-on`) rather than mutating SQLite or auto-approving `suppression`/`accepted_risk`.
 
 ## 3. Authoring Justified OpenVEX / CycloneDX VEX (`not_affected`)
 
-Never mark a CVE or finding `not_affected` without verified reachability/mitigation evidence and human review.
+Never mark a CVE or finding `not_affected` without verified reachability/mitigation evidence and human review. Pin waivers to a review cadence / commit SHA so stale waivers do not silently outlive code changes.
 
-### Valid `not_affected` Justifications
-- `component_not_present`: Package/binary listed only in unused template/optional extras and absent from built artifact/lockfile.
-- `vulnerable_code_not_present`: Vulnerable module/feature compiled out (e.g., disabled Cargo feature flag, OS-specific file excluded).
-- `vulnerable_code_not_in_execute_path`: Dependency is present (e.g., dev/test dependency or unimported subpackage), verified via import/call-graph check (`Production vs Test/Fixture` + zero call sites).
-- `vulnerable_code_cannot_be_controlled_by_adversary`: Vulnerable function receives only hardcoded compile-time constants; cite exact `file:line` call sites.
-- `inline_mitigations_already_exist`: Upstream guard completely neutralizes the vulnerable code path (cite exact `file:line` validation/sandbox).
+### Valid `not_affected` Justifications (OpenVEX -> CycloneDX 1.5 Mapping)
+- `component_not_present` -> CycloneDX `code_not_present`: Package/binary listed only in unused template/optional extras and absent from built artifact/lockfile.
+- `vulnerable_code_not_present` -> CycloneDX `code_not_present`: Vulnerable module/feature compiled out (e.g., disabled Cargo feature flag, OS-specific file excluded).
+- `vulnerable_code_not_in_execute_path` -> CycloneDX `code_not_reachable`: Dependency is present (e.g., dev/test dependency or unimported subpackage), verified via import/call-graph check (`Production vs Test/Fixture` + zero call sites).
+- `vulnerable_code_cannot_be_controlled_by_adversary` -> CycloneDX `requires_environment`: Vulnerable function receives only hardcoded compile-time constants or requires an unreachable deployment condition; cite exact `file:line` call sites.
+- `inline_mitigations_already_exist` -> CycloneDX `protected_by_mitigating_control`: Upstream guard completely neutralizes the vulnerable code path (cite exact `file:line` validation/sandbox).
+
+**Non-PURL product `@id` / `bom-ref` convention**: For SCA CVEs use the PURL (`pkg:<ecosystem>/<name>@<version>`, CycloneDX `type: "library"` + `purl`); for non-PURL SAST/file findings use the repo-relative file path (`<path/to/file>`, CycloneDX `type: "file"` with `"bom-ref": "<path/to/file>"`), or `"pkg:generic/<project-slug>"` (`type: "application"`) when no file path applies.
 
 ### Minimal OpenVEX JSON Template (`<state_dir>/artifacts/triage.openvex.json`)
 ```json
 {
   "@context": "https://openvex.dev/ns/v0.2.0",
-  "@id": "https://local.appsec-cockpit/vex/<project-slug>-<date>",
+  "@id": "urn:appsec-cockpit:vex:<project-slug>-<date>",
   "author": "appsec-triage-draft-requires-human-signoff",
   "timestamp": "<ISO-8601 UTC>",
   "version": 1,
@@ -58,12 +60,14 @@ Never mark a CVE or finding `not_affected` without verified reachability/mitigat
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
+  "serialNumber": "urn:uuid:<uuid-v4>",
   "version": 1,
   "components": [
     {
       "type": "library",
       "name": "<name>",
       "version": "<version>",
+      "purl": "pkg:<ecosystem>/<name>@<version>",
       "bom-ref": "pkg:<ecosystem>/<name>@<version>"
     }
   ],
