@@ -33,8 +33,8 @@ Detailed chapter-by-chapter reference and JSON report schema for `owasp-asvs-wst
 ### ASVS 4.0 (`asvs_v4`, `ASVS-Vx.y.z`)
 - `V1` Architecture (`WSTG-INFO`), `V2` AuthN (`WSTG-ATHN`/`IDNT`), `V3` Session (`WSTG-SESS`), `V4` Access Control (`WSTG-ATHZ`), `V5` Validation/Encoding (`WSTG-INPV`), `V6` Crypto (`WSTG-CRYP`), `V7` Errors/Logging (`WSTG-ERRH`), `V8` Data Protection (`WSTG-CRYP`/`CLNT`), `V9` Comms (`WSTG-CRYP`/`CONF`), `V10` Malicious Code (`WSTG-CONF`), `V11` Business Logic (`WSTG-BUSL`), `V12` Files/Resources (`WSTG-INPV`/`ATHZ`), `V13` API (`WSTG-APIT`), `V14` Config (`WSTG-CONF`/`CLNT`).
 
-### ASVS 5.0 (`asvs_v5`, `ASVS5-Vx.y.z`, 300 controls)
-- `V1` Encoding & Sanitization (incl. `ASVS5-V1.3.1` AI/MCP output defense)
+### ASVS 5.0 (`asvs_v5`, `ASVS5-Vx.y.z`, 345 requirements: 70 L1, 253 L2, 345 L3)
+- `V1` Encoding & Sanitization (incl. `ASVS5-V1.3.1` AI/MCP output defense in Cockpit's internal engine taxonomy; note upstream OWASP ASVS 5.0.0 assigns `V1.3.1` to WYSIWYG/rich-text HTML sanitization and covers AI controls under OWASP LLM Top 10 / AISVS)
 - `V2` Validation & Business Logic (`WSTG-INPV`/`BUSL`)
 - `V3` Web Frontend (`WSTG-CLNT`)
 - `V4` API & Web Service (`WSTG-APIT`)
@@ -69,13 +69,13 @@ Detailed chapter-by-chapter reference and JSON report schema for `owasp-asvs-wst
   "lens": "L2",
   "summary": { "evaluated": 12, "applicable": 15, "pass": 8, "fail": 2, "partial": 2, "not_applicable": 3, "not_tested": 0 },
   "controls": [
-    { "id": "ASVS5-V8.2.1", "level": "L1", "chapter": "V8", "wstg": "WSTG-ATHZ-04", "verdict": "fail", "evidence": ["src/routes/orders.ts:42"] }
+    { "id": "ASVS5-V8.2.2", "level": "L1", "chapter": "V8", "wstg": "WSTG-ATHZ-04", "verdict": "fail", "evidence": ["src/routes/orders.ts:42"] }
   ],
   "crosswalk": {
-    "nist_ssdf": [{ "control": "PW.4", "status": "gap", "mapped_asvs": ["ASVS5-V8.2.1"] }]
+    "nist_ssdf": [{ "control": "PW.8", "status": "gap", "mapped_asvs": ["ASVS5-V8.2.2"] }]
   },
   "findings": [
-    { "id": "ASVS-001", "severity": "High", "confidence": "confirmed", "cwe": "CWE-639", "owasp": "A01:2021", "asvs": "ASVS5-V8.2.1", "cvss": "N/A", "kev": false, "epss": "N/A", "location": "src/routes/orders.ts:42", "scope": "production", "verified_quote": "...", "remediation": "..." }
+    { "id": "ASVS-001", "severity": "High", "confidence": "confirmed", "cwe": "CWE-639", "owasp": "A01:2021", "asvs": "ASVS5-V8.2.2", "wstg": "WSTG-ATHZ-04", "cvss": "N/A", "kev": false, "epss": "N/A", "location": "src/routes/orders.ts:42", "scope": "production", "verified_quote": "...", "remediation": "..." }
   ]
 }
 ```

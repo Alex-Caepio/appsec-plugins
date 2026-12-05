@@ -30,4 +30,4 @@ Use this checklist alongside `iac-cicd-supply-chain` when auditing CI release pi
 - When `appsec_scan` reports `sca_cve` findings:
   1. Check **CISA KEV**, **FIRST EPSS**, and **CVSS** priority first.
   2. Check whether the vulnerable package is runtime vs `devDependencies`/`[dev-dependencies]`/`test` scope.
-  3. Search imports and call sites of the affected module/symbol in production code (`Production vs Test/Fixture`) before proposing either an upgrade or a human-reviewed OpenVEX `not_affected` draft (see `../appsec-cockpit/references/baseline-vex-triage.md`).
+  3. Search imports and call sites of the affected module/symbol in production code (`Production vs Test/Fixture`) before proposing either an upgrade or a human-reviewed OpenVEX `not_affected` draft (see [baseline-vex-triage.md](../../appsec-cockpit/references/baseline-vex-triage.md)).
